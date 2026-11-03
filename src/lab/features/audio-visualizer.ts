@@ -291,11 +291,19 @@ let unlisten: UnlistenFn | null = null
 let rafId: number | null = null
 /** 时间维度平滑缓存：按 canvas 分别维护，避免主视图与多个缩略图因密度不同而互相重置 */
 const prevBarsByCanvas = new Map<HTMLCanvasElement, number[]>()
+/** 重采样输出缓冲：按 canvas 复用，避免每帧 `new Array` 触发 GC 抖动 */
+const resampleBufByCanvas = new Map<HTMLCanvasElement, number[]>()
 
-/** 把后端 512 段原始 bins 重采样为 count 段（分桶取均值） */
-function resample(data: number[], count: number): number[] {
+/** 把后端 512 段原始 bins 重采样为 count 段（分桶取均值）；输出缓冲按 canvas 复用 */
+function resample(data: number[], count: number, canvas: HTMLCanvasElement): number[] {
+  let out = resampleBufByCanvas.get(canvas)
+  if (!out || out.length !== count) {
+    out = new Array<number>(count).fill(0)
+    resampleBufByCanvas.set(canvas, out)
+  } else {
+    out.fill(0)
+  }
   const n = data.length
-  const out = new Array<number>(count).fill(0)
   if (n === 0) return out
   for (let i = 0; i < count; i++) {
     const start = Math.floor((i * n) / count)
@@ -416,7 +424,7 @@ export function drawWith(canvas: HTMLCanvasElement | null, config: VizConfig): v
     return
   }
 
-  const bars = smooth(resample(raw, count), canvas, alpha)
+  const bars = smooth(resample(raw, count, canvas), canvas, alpha)
   const style = config.style
 
   // 柱状 / 镜像：逐柱绘制（横向渐变填充）
@@ -519,6 +527,7 @@ export function useAudioVisualizer() {
     unlisten = null
     bins.value = []
     prevBarsByCanvas.clear()
+    resampleBufByCanvas.clear()
   }
 
   /** 启动渲染循环（绑定到指定 canvas）；返回停止函数 */

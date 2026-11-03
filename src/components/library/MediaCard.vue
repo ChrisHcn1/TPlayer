@@ -70,6 +70,13 @@ function loadCoverArt(key: string | null | undefined): void {
   })
 }
 
+/** 封面加载失败（典型：asset scope 未放行缓存目录 / 文件被清理）：记录并回退占位图标 */
+function onCoverError(event: Event): void {
+  const src = (event.target as HTMLImageElement | null)?.src ?? ''
+  console.warn('[cover] 封面加载失败，回退占位图标:', props.coverKey, src)
+  coverUrl.value = null
+}
+
 onMounted(() => {
   if (typeof IntersectionObserver === 'undefined') {
     // 环境不支持观察器：直接加载（仍走模块缓存，代价可控）
@@ -118,6 +125,7 @@ watch(
         alt=""
         draggable="false"
         class="media-card__cover-img"
+        @error="onCoverError"
       />
       <Icon v-else class="media-card__cover-icon" :name="variantIcon" :size="36" />
       <span v-if="badge" class="media-card__badge">{{ badge }}</span>

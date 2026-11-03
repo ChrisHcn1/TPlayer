@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent};
+use tauri::{
+    AppHandle, Emitter, Listener, Manager, RunEvent, WebviewWindow,
+};
 
 pub mod commands;
 pub mod config;
@@ -56,6 +58,8 @@ pub struct AppState {
     pub deps_installing: Arc<std::sync::atomic::AtomicBool>,
     /// AppHandle（用于事件推送，命令层也可直接从参数获取）
     pub app: AppHandle,
+    /// 「真正退出」标志：托盘"退出"或"关闭即退出"置位；窗口关闭据此区分"隐藏/释放内存"与"真正退出"
+    pub should_quit: Arc<AtomicBool>,
 }
 
 /// lib 入口：构建 Tauri 应用并运行
@@ -157,6 +161,7 @@ pub fn run() {
                 converter: converter::ConverterState::new(),
                 deps_installing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 app: app_handle.clone(),
+                should_quit: should_quit.clone(),
             };
 
             app.manage(state);
@@ -263,7 +268,6 @@ pub fn run() {
                 tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
                     .expect("加载托盘图标失败");
 
-            let should_quit_for_tray = should_quit.clone();
             let tray = TrayIconBuilder::with_id("main-tray")
                 .icon(tray_icon)
                 .menu(&tray_menu)
@@ -301,11 +305,11 @@ pub fn run() {
                         }
                     }
                     "tray_show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
+                        // 主窗口可能已被「释放内存」销毁：存在则唤起，否则重建
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            show_or_create_main(app_clone).await
+                        });
                     }
                     "tray_quit" => {
                         let state = app.state::<AppState>();
@@ -313,7 +317,7 @@ pub fn run() {
                             player.save_state();
                         }
                         // 置位退出标志，避免窗口 CloseRequested 的 prevent_close() 拦截退出
-                        should_quit_for_tray.store(true, Ordering::SeqCst);
+                        state.should_quit.store(true, Ordering::SeqCst);
                         app.exit(0);
                     }
                     _ => {}
@@ -327,11 +331,11 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                        }
+                        // 主窗口可能已被「释放内存」销毁：存在则唤起，否则重建
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            show_or_create_main(app_clone).await
+                        });
                     }
                 })
                 .build(app)?;
@@ -411,37 +415,10 @@ pub fn run() {
                 }
             });
 
-            // 窗口关闭时保存播放状态，随后按设置决定"隐藏到托盘驻留"还是"直接退出"
-            // （托盘菜单"退出"始终真正退出，置位 should_quit 后不拦截）。
+            // 主窗口关闭行为（隐藏到托盘驻留 / 释放内存销毁 / 直接退出）抽到独立函数，
+            // 便于主窗口被「释放内存」销毁后重建时复用同一套逻辑。
             if let Some(window) = app.get_webview_window("main") {
-                let player_for_close = player_handle.clone();
-                let window_for_hide = window.clone();
-                let should_quit_for_close = should_quit.clone();
-                let app_for_close = app_handle.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        if let Ok(mut player) = player_for_close.lock() {
-                            player.save_state();
-                        }
-                        // 托盘"退出"已置位：不拦截，让应用真正退出
-                        if should_quit_for_close.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        // 开启"关闭即退出"：读取实时配置，直接退出，不驻留托盘
-                        let quit_on_close = app_for_close
-                            .state::<AppState>()
-                            .config
-                            .lock()
-                            .map(|c| c.quit_on_close)
-                            .unwrap_or(false);
-                        if quit_on_close {
-                            app_for_close.exit(0);
-                            return;
-                        }
-                        api.prevent_close();
-                        let _ = window_for_hide.hide();
-                    }
-                });
+                attach_main_close_handler(&app_handle, &window);
             }
 
             // Windows 系统媒体控制（任务栏/锁屏/耳机线控）
@@ -554,6 +531,16 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
+            // 仅剩托盘 / 悬浮歌词（无其它窗口）时保活：主窗口被「释放内存」销毁后若不想真正
+            // 退出，拦截 ExitRequested；仅当 should_quit 置位（托盘退出 / 关闭即退出）才允许退出。
+            if let RunEvent::ExitRequested { api, .. } = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    if !state.should_quit.load(Ordering::SeqCst) {
+                        api.prevent_exit();
+                    }
+                }
+                return;
+            }
             // 进程退出前的最后兜底：无论窗口关闭、托盘退出还是系统关机/注销
             // 走到运行循环收尾，都把播放状态（毫秒断点 + 队列 + 播放习惯）落盘。
             // 强杀（taskkill /F、断电）无法拦截，由播放中 5s 节流保存兜底。
@@ -637,4 +624,83 @@ fn copy_dir_all(src: &PathBuf, dst: &PathBuf) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// 主窗口关闭行为：保存播放状态后，按配置决定「隐藏到托盘驻留」「销毁释放内存」还是「直接退出」。
+///
+/// 抽成独立函数，便于主窗口被「释放内存」销毁、由托盘「显示主窗口」重建后复用同一套逻辑。
+///
+/// 优先级：托盘/关闭即退出置位 → 真正退出；否则实验室·释放内存（独立功能，与悬浮歌词解耦）
+/// 不拦截关闭、让 Tauri 默认销毁主窗口；悬浮歌词为独立窗口 `floating-lyrics`，无论是否启用
+/// 都不受影响；否则默认「隐藏到托盘驻留」（既有行为）。
+fn attach_main_close_handler(app: &AppHandle, window: &WebviewWindow) {
+    let app_for_close = app.clone();
+    let window_for_hide = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if let Some(state) = app_for_close.try_state::<AppState>() {
+                // 关闭时先落盘播放状态（断点 + 队列 + 播放习惯）
+                if let Ok(mut player) = state.player.lock() {
+                    player.save_state();
+                }
+                // 托盘"退出" / 关闭即退出 已置位：不拦截，让应用真正退出
+                if state.should_quit.load(Ordering::SeqCst) {
+                    return;
+                }
+                // 读取实时配置：关闭即退出 / 关闭到托盘释放内存
+                let (quit_on_close, release_memory) = state
+                    .config
+                    .lock()
+                    .map(|c| {
+                        let quit = c.quit_on_close;
+                        // 独立功能：仅由「关闭到托盘时释放主界面内存」开关决定，与悬浮歌词解耦
+                        let release = c.lab.is_enabled("tray-release-memory");
+                        (quit, release)
+                    })
+                    .unwrap_or((false, false));
+                // 开启"关闭即退出"：置位退出标志后真正退出，不驻留托盘
+                if quit_on_close {
+                    state.should_quit.store(true, Ordering::SeqCst);
+                    app_for_close.exit(0);
+                    return;
+                }
+                // 实验室·关闭到托盘释放主界面内存：不拦截关闭，让 Tauri 默认销毁主窗口，
+                // 释放其渲染进程内存（数百 MB 级）；悬浮歌词独立窗口不受影响。若销毁后仅剩
+                // 托盘，由 RunEvent::ExitRequested 保活、不退出应用。
+                if release_memory {
+                    return;
+                }
+                // 默认行为：隐藏到托盘驻留（既有行为）
+                api.prevent_close();
+                let _ = window_for_hide.hide();
+            }
+        }
+    });
+}
+
+/// 从托盘「显示主窗口」：主窗口存在则唤起；若此前被「释放内存」销毁，则按 tauri.conf.json
+/// 的 main 窗口参数重建，并重新挂接关闭行为。
+async fn show_or_create_main(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return;
+    }
+    let builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("TPlayer")
+    .inner_size(1200.0, 780.0)
+    .min_inner_size(960.0, 620.0)
+    .resizable(true)
+    .decorations(false)
+    .transparent(true)
+    .center();
+    match builder.build() {
+        Ok(win) => attach_main_close_handler(&app, &win),
+        Err(e) => eprintln!("[tray] 重建主窗口失败: {e}"),
+    }
 }

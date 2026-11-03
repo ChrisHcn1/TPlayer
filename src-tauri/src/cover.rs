@@ -9,6 +9,7 @@
 //!
 //! 不上传任何曲库信息：在线阶段仅以当前曲目标题/艺术家文本作为搜索关键词。
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use lofty::file::TaggedFileExt;
@@ -89,6 +90,45 @@ pub fn base64_encode(input: &[u8]) -> String {
 /// 二进制封面 → 可直接用于 `<img src>` 的 data URL
 pub fn to_data_url(mime: &str, data: &[u8]) -> String {
     format!("data:{};base64,{}", mime, base64_encode(data))
+}
+
+/// 展示用封面缩略图最大边长（px）。界面最多显示几百 px，而内嵌/下载封面常为 1000px+，
+/// 抓轨扫描图甚至 3000px+；按原样解码会让浏览器把每张都解码成大位图，撑大渲染进程内存
+/// 并拖慢专辑墙/艺术家墙滚动。缩放到此上限后：解码位图体积约按面积比下降（1000→512 ≈ 1/4），
+/// 磁盘缓存同样缩小。如需更省可下调；若某处有放大查看需求可上调。
+pub const COVER_THUMB_MAX: u32 = 512;
+
+/// 封面缩略化：边长超过 `max` 则等比缩放到 `max×max` 内并重编码；否则原样返回。
+/// 重编码策略：PNG（可能含透明通道）保留 PNG，其余统一转 JPEG（体积更小）；
+/// 解码/缩放/编码任一环节失败一律安全回退到原始字节，绝不影响取封面这一主路径。
+pub fn to_thumbnail(data: &[u8], mime: &str, max: u32) -> (String, Vec<u8>) {
+    let img = match image::load_from_memory(data) {
+        Ok(img) => img,
+        Err(_) => return (mime.to_string(), data.to_vec()),
+    };
+    if img.width() <= max && img.height() <= max {
+        return (mime.to_string(), data.to_vec());
+    }
+    let resized = img.resize(max, max, image::imageops::FilterType::Lanczos3);
+    let keep_png = mime.eq_ignore_ascii_case("image/png");
+    let format = if keep_png {
+        image::ImageFormat::Png
+    } else {
+        image::ImageFormat::Jpeg
+    };
+    let mut out = Vec::new();
+    if resized
+        .write_to(&mut Cursor::new(&mut out), format)
+        .is_err()
+    {
+        return (mime.to_string(), data.to_vec());
+    }
+    let new_mime = if keep_png {
+        "image/png".to_string()
+    } else {
+        "image/jpeg".to_string()
+    };
+    (new_mime, out)
 }
 
 /// 1. 内嵌标签封面：返回 (MIME, 字节)

@@ -552,19 +552,24 @@ export async function removeWallpaper(): Promise<void> {
  */
 export function useCustomWallpaper(): void {
   const lab = useLabStore()
+  // 记住被壁纸覆盖前的底纹模式，关闭时还原，避免误伤 theme-colors 的底纹/原生材质
+  let prevBackdrop: BackdropMode | null = null
   watch(
     () => lab.isEnabled('custom-wallpaper'),
     (on) => {
       if (on) {
         // 切到壁纸模式；loadWallpaper 会按来源（本地 / 每日）拉取图片并刷新 CSS 层
+        if (backdropMode.value !== 'wallpaper') prevBackdrop = backdropMode.value
         backdropMode.value = 'wallpaper'
         void loadWallpaper()
       } else {
         wallpaperPath.value = null
         clearWallpaperVars()
+        // 仅回落由本功能覆盖的底纹：还原到 theme-colors 期望的模式，而非无条件 'off'
         if (backdropMode.value === 'wallpaper') {
-          backdropMode.value = 'off'
+          backdropMode.value = prevBackdrop ?? 'solid'
         }
+        prevBackdrop = null
       }
     },
     { immediate: true },

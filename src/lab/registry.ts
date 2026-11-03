@@ -58,6 +58,15 @@ export const LAB_FEATURES: LabFeatureDef[] = [
     descriptionKey: 'lab.feature.floatingLyrics.description',
     defaultEnabled: false,
   },
+  {
+    // 独立功能：关闭主窗口到托盘时销毁主界面、释放其渲染进程内存（数百 MB 级）。
+    // 与「悬浮歌词」解耦——悬浮歌词为独立窗口，无论是否启用均不受影响；若仅留托盘，
+    // 由 RunEvent::ExitRequested 保活，可再次从托盘唤回主界面。
+    id: 'tray-release-memory',
+    nameKey: 'lab.feature.trayReleaseMemory.name',
+    descriptionKey: 'lab.feature.trayReleaseMemory.description',
+    defaultEnabled: false,
+  },
 ]
 
 /** 取某个功能定义（不存在返回 undefined） */

@@ -43,6 +43,10 @@ thiserror = "2"
 rodio = "0.19"
 # 元数据读取：标题/艺术家/专辑/时长/封面等标签
 lofty = "0.22"
+# 封面缩略图：展示用封面在落盘缓存前等比缩放至最大边长上限（见 cover.rs::COVER_THUMB_MAX），
+# 避免原图（常为 1000px+、抓轨扫描图可达 3000px+）被浏览器原样解码撑大渲染进程内存。
+# 仅启用常见封面格式的编解码器，不引入 GIF/TIFF 等无关格式以控制编译体积。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 # 稳定曲目 ID 生成（基于文件路径哈希）
 sha2 = "0.10"
 # SACD ISO 解析（按大端字节序读取 ISO-9660 / DSD 头部）

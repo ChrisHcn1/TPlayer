@@ -14,7 +14,7 @@ import { STORAGE_KEY_PREFIX } from '../../utils/platform'
 // 命名隔离（Linux 桌面端）：键前缀按平台分支——Linux 桌面端为 `tplayer.*`，
 // Windows 桌面端与浏览器预览保持历史前缀 `tplayer-next.*`（线上用户数据零影响，
 // 与 src/constants.ts 的持久化键同一策略，见 utils/platform）。
-const LOCAL_OVERRIDE_KEY = `${STORAGE_KEY_PREFIX}.compat.config.override`
+export const COMPAT_OVERRIDE_KEY = `${STORAGE_KEY_PREFIX}.compat.config.override`
 const LOCAL_URL_KEY = `${STORAGE_KEY_PREFIX}.compat.config.url`
 const LOCAL_CACHE_KEY = `${STORAGE_KEY_PREFIX}.compat.config.cache`
 const TTL_MS = 10 * 60 * 1000
@@ -63,7 +63,7 @@ function mergeConfig(partial: Partial<CompatConfig> | null): CompatConfig {
 
 /** 拉取并解析最终生效配置（绝不在本函数内抛出） */
 export async function loadCompatConfig(): Promise<CompatConfig> {
-  const override = readJson<Partial<CompatConfig>>(LOCAL_OVERRIDE_KEY)
+  const override = readJson<Partial<CompatConfig>>(COMPAT_OVERRIDE_KEY)
   if (override) {
     // 一键回滚：override 中 killSwitch=true 立即整体禁用
     return mergeConfig(override)
@@ -91,6 +91,11 @@ export async function loadCompatConfig(): Promise<CompatConfig> {
   if (cached && Date.now() - cached.ts < TTL_MS) return mergeConfig(cached.config)
 
   return { ...DEFAULT_COMPAT_CONFIG }
+}
+
+/** 读取本地 override/kill-switch 的签名（用于运行时检测开关变化），无则返回 null */
+export function readCompatOverrideSig(): string | null {
+  return readJson<string>(COMPAT_OVERRIDE_KEY)
 }
 
 /** 是否允许对某曲目启用兜底（综合总开关 / 回滚 / 灰度分流） */

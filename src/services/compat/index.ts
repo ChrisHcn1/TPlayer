@@ -26,11 +26,12 @@ import type {
   SleepTimerState,
 } from '../../types'
 
-import { loadCompatConfig, isFallbackAllowed } from './config'
+import { loadCompatConfig, isFallbackAllowed, readCompatOverrideSig } from './config'
 import { CompatCache } from './cache'
 import { Telemetry } from './telemetry'
 import { FallbackPlayer } from './fallback-player'
 import { detectFormat, isNativePlayable } from './magic'
+import { validateWavHeader } from './decoders'
 import { useToastStore } from '../../stores/toast'
 import { t } from '../../i18n'
 import type { CompatConfig, DecodeResponse, TrackMeta } from './types'
@@ -115,13 +116,51 @@ export class CompatPlayer implements IPlayer {
   private ffmpegReady = false
   /** core 未就绪时，因播放意图（手动/连播/续播）延后、待 core 就绪自动切播的曲目 */
   private pendingAuto: { trackId: string; meta: TrackMeta } | null = null
+  /** 空闲回收：worker/wasm 在 N 秒无新解码请求后自我释放，避免 32MB 常驻（优化方案 F） */
+  private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly idleTimeoutMs = 90_000
+  /** 上次读取的本地 override/kill-switch 签名，用于检测「关闭即释放」配置变化 */
+  private lastOverrideSig: string | null = null
 
   constructor(base: IPlayer, options: CompatOptions = {}) {
     this.base = base
     this.options = options
     this.fallback = new FallbackPlayer((e) => this.onFallbackEvent(e))
-    // 空闲时预热 FFmpeg core，消除首次播放的最大等待开销（32MB wasm 下载 + 实例化）
-    this.scheduleWarmup()
+    // 不再启动即预热 FFmpeg core：桌面端 ffmpeg.exe 已内置、冷门格式走后端管道解码，
+    // 前端 wasm 仅在「后端无 ffmpeg」时经 playCompat 懒加载。去掉启动预热可消除
+    // 32MB wasm 常驻内存与启动期无声等待（优化方案 A）。
+  }
+
+  /** 记录一次 worker/wasm 使用，重置空闲回收计时器（空闲 N 秒即 terminate，避免 32MB 常驻） */
+  private markWasmUsed(): void {
+    if (this.idleTimer !== null) clearTimeout(this.idleTimer)
+    this.idleTimer = setTimeout(() => this.releaseWasm(), this.idleTimeoutMs)
+  }
+
+  /** 释放 worker/wasm 占用的全部资源：空闲回收 / 配置关闭 / 应用退出统一入口（关闭即释放） */
+  private releaseWasm(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+    if (this.worker) {
+      this.worker.terminate()
+      this.worker = null
+    }
+    this.ffmpegReady = false
+    // 终止后，未决解码请求以失败结算，避免调用方永久挂起
+    this.pending.forEach((resolve, id) =>
+      resolve({ trackId: id, ok: false, level: 'none', error: 'wasm 已释放' }),
+    )
+    this.pending.clear()
+    const pa = this.pendingAuto
+    this.pendingAuto = null
+    if (pa) {
+      this.dispatch({
+        type: 'error',
+        payload: { message: t('compat.depsLoadFailed'), trackId: pa.trackId },
+      })
+    }
   }
 
   /** 延迟构造解码 Worker（避免首屏额外线程开销），并注册消息/错误处理 */
@@ -163,22 +202,14 @@ export class CompatPlayer implements IPlayer {
     }
   }
 
-  /** 预热：创建 Worker 并提前加载 FFmpeg core */
+  /**
+   * 懒加载 FFmpeg core：仅在真正需要（playCompat 触发、且后端无 ffmpeg）时调用。
+   * 不再于构造期预热，避免 32MB wasm 常驻与启动期无声等待（优化方案 A）。
+   */
   public warmup(): void {
     this.ensureWorker()
     this.worker!.postMessage({ preload: true })
-  }
-
-  private scheduleWarmup(): void {
-    const run = () => this.warmup()
-    // 双触发：优先空闲即加载（不阻塞首屏），setTimeout 兜底确保 ~1.5s 内必开始预热；
-    // 即便用户打开 app 立刻播放第一首需要 core 的曲目，core 也已提前加载或复用同一加载，
-    // 不会重复下载 32MB（worker 侧 loadingPromise 为单例）。
-    const ric = (globalThis as unknown as {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void
-    }).requestIdleCallback
-    if (typeof ric === 'function') ric(run, { timeout: 1500 })
-    setTimeout(run, 1500)
+    this.markWasmUsed()
   }
 
   /* ---------------- 事件 ---------------- */
@@ -219,10 +250,20 @@ export class CompatPlayer implements IPlayer {
   /* ---------------- 配置 / 遥测 ---------------- */
 
   private async ensureConfig(): Promise<CompatConfig> {
-    if (this.configLoaded && this.config) return this.config
+    // 运行时若本地 override / kill-switch 发生变化，则重新拉取配置，使「关闭即释放」即时生效
+    // （不依赖定时器；仅在播放意图时检测一次 localStorage 签名，开销可忽略）
+    if (this.configLoaded && this.config) {
+      const sig = readCompatOverrideSig()
+      if (sig === this.lastOverrideSig) return this.config
+    }
     this.config = await loadCompatConfig()
+    this.lastOverrideSig = readCompatOverrideSig()
     this.telemetry.setConfig(this.config)
     this.configLoaded = true
+    // 配置变化且兜底 / wasm 被禁用：立即释放已加载的 worker/wasm（关闭即释放）
+    if (!this.config.enabled || !this.config.ffmpegWasmEnabled) {
+      this.releaseWasm()
+    }
     return this.config
   }
 
@@ -385,14 +426,22 @@ export class CompatPlayer implements IPlayer {
           )
           return false
         }
+        // 白噪音防护（E）：解码产出的 WAV 必须是合法 16-bit PCM，否则视为解码失败，
+        // 绝不把畸形/非 PCM 数据交给 <audio> 播放（避免噪声甚至卡死）。
+        const v = validateWavHeader(res.wav)
+        if (!v) {
+          this.telemetry.record(
+            this.sample(trackId, false, res.level, start, 'WAV 产出校验失败（非 PCM/参数非法）'),
+          )
+          return false
+        }
+        sampleRate = v.sampleRate
+        channels = v.channels
         blob = new Blob([res.wav], { type: 'audio/wav' })
-        sampleRate = res.sampleRate ?? 44100
-        channels = res.channels ?? 2
-        durationMs = res.durationMs ?? 0
-        // 兜底：Worker 计算的 durationMs 为 0（pcm/channels/sampleRate 任一为 0），
-        // 直接从 WAV blob 头部 data chunk 计算真实时长
+        durationMs = await computeDurationFromWav(res.wav, v.sampleRate, v.channels)
+        // dataSize 兜底：极个别头部 dataSize 解析为 0 时按字节长度推算
         if (durationMs <= 0) {
-          durationMs = await computeDurationFromWav(res.wav!, sampleRate, channels)
+          durationMs = Math.round((v.dataSize / v.channels / v.sampleRate) * 1000)
         }
         level = res.level
         await this.cache.put(trackId, meta.fileSize, meta.modifiedAt, {
@@ -501,6 +550,7 @@ export class CompatPlayer implements IPlayer {
     allowFfmpeg: boolean,
   ): Promise<DecodeResponse> {
     this.ensureWorker()
+    this.markWasmUsed()
     return new Promise((resolve) => {
       this.pending.set(trackId, resolve)
       this.worker!.postMessage({
@@ -642,7 +692,7 @@ export class CompatPlayer implements IPlayer {
   }
 
   async dispose(): Promise<void> {
-    this.worker?.terminate()
+    this.releaseWasm()
     this.fallback.stop()
     await this.base.dispose()
   }

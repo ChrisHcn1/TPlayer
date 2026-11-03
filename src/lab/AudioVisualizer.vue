@@ -204,7 +204,9 @@ function syncCanvas(): void {
   const el = box.value
   const canvas = cv.value
   if (!el || !canvas) return
-  const dpr = window.devicePixelRatio || 1
+  // 限制 DPR 上限为 2：4K / 高缩放比屏（dpr 可达 2.25~3）下避免 backing store 过大，
+  // 否则每帧填充像素量成倍膨胀，重绘开销与 GPU 占用显著上升；2 已足够清晰。
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const width = Math.max(1, Math.round(el.clientWidth * dpr))
   const height = Math.max(1, Math.round(el.clientHeight * dpr))
   if (canvas.width !== width || canvas.height !== height) {

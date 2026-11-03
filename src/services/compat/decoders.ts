@@ -469,6 +469,28 @@ export function decodeWavL1(buffer: ArrayBuffer): {
   }
 }
 
+/**
+ * 校验由本管线产出的 WAV 是否为合法 16-bit PCM，作为播放前白噪音防护的最后一道闸。
+ * - 仅允许 formatTag === 1（PCM）；其余编码（含伪装 PCM 的压缩流）一律拒绝；
+ * - 校验声道数 ∈ [1,8]、采样率 ∈ (0, 384000]、data 长度 > 0 且未越界。
+ * 返回解析到的元信息；任一不合法返回 null（调用方据此拒绝播放，绝不输出噪声）。
+ */
+export function validateWavHeader(buffer: ArrayBuffer): {
+  channels: number
+  sampleRate: number
+  dataSize: number
+} | null {
+  const wav = scanWav(buffer)
+  if (!wav) return null
+  const { format, dataOffset, dataLength } = wav
+  if (format.formatTag !== 0x0001) return null // 非 PCM：绝不当 PCM 播放
+  if (format.channels < 1 || format.channels > 8) return null
+  if (format.sampleRate <= 0 || format.sampleRate > 384000) return null
+  if (dataLength <= 0) return null
+  if (dataOffset + dataLength > buffer.byteLength) return null
+  return { channels: format.channels, sampleRate: format.sampleRate, dataSize: dataLength }
+}
+
 /** 判断 L1 是否能处理某检测格式（仅 WAV 容器走 L1；其余交 L2） */
 export function isL1Capable(kind: string): boolean {
   return kind === 'wav'

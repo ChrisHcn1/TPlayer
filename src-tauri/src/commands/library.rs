@@ -1056,14 +1056,17 @@ fn read_disk_cache(cache_dir: &std::path::Path, cache_key: &str) -> Option<Strin
 
 /// 写磁盘缓存（内嵌/边车/在线任一来源成功后都落盘，下次启动免解析免联网）
 ///
-/// 缓存是纯优化：写失败（目录不可写 / 磁盘满）时静默返回，不影响本次取封面，
-/// 也不向控制台刷诊断输出。
+/// 缓存是纯优化：写失败（目录不可写 / 磁盘满）不影响本次取封面，但会打印一行诊断日志，
+/// 便于定位「封面文件缺失」类问题（历史上曾因缓存目录换名而 asset scope 未同步放行）。
 fn write_disk_cache(cache_dir: &std::path::Path, track_id: &str, mime: &str, data: &[u8]) {
-    if std::fs::create_dir_all(cache_dir).is_err() {
+    if let Err(e) = std::fs::create_dir_all(cache_dir) {
+        eprintln!("[cover] 创建封面缓存目录失败 {}: {e}", cache_dir.display());
         return;
     }
     let path = cache_dir.join(format!("{}.{}", cache_stem(track_id), cover::ext_for_mime(mime)));
-    let _ = std::fs::write(&path, data);
+    if let Err(e) = std::fs::write(&path, data) {
+        eprintln!("[cover] 写入封面缓存失败 {}: {e}", path.display());
+    }
 }
 
 ///
@@ -1115,8 +1118,10 @@ pub async fn library_cover(
     let result = cover::resolve_cover(&track, online_enabled).await;
     let url = match result {
         Some((mime, data)) => {
-            write_disk_cache(&cache_dir, &track_id, mime, &data);
-            Some(cover::to_data_url(mime, &data))
+            // 落盘前缩略化：展示用封面无需原图分辨率，缩放可大幅降低解码内存与磁盘占用
+            let (mime, data) = cover::to_thumbnail(&data, mime, cover::COVER_THUMB_MAX);
+            write_disk_cache(&cache_dir, &track_id, &mime, &data);
+            Some(cover::to_data_url(&mime, &data))
         }
         None => None,
     };
@@ -1128,13 +1133,16 @@ pub async fn library_cover(
     Ok(url)
 }
 
-/// 封面磁盘缓存目录：%APPDATA%/com.tplayer/cover-cache
+/// 封面磁盘缓存目录：%APPDATA%/com.tplayer/cover-cache-v2
+///
+/// 目录名带版本后缀：v2 起写入的是缩略图（见 cover::COVER_THUMB_MAX），与旧版全分辨率
+/// 缓存隔离，避免旧大图被继续读取；旧 `cover-cache` 目录变为孤儿，可手动清理。
 fn cover_cache_dir(state: &State<'_, AppState>) -> PathBuf {
     state
         .config_path
         .parent()
-        .map(|dir| dir.join("cover-cache"))
-        .unwrap_or_else(|| PathBuf::from("cover-cache"))
+        .map(|dir| dir.join("cover-cache-v2"))
+        .unwrap_or_else(|| PathBuf::from("cover-cache-v2"))
 }
 
 /// 分组封面路径内存缓存（含负缓存）；分组封面走 asset 文件 URL，不占 base64 内存
@@ -1213,8 +1221,18 @@ async fn load_group_cover_path(
     let resolved = cover::resolve_group_cover(&tracks, online_enabled).await;
     let path = match resolved {
         Some((mime, data)) => {
-            write_disk_cache(&cache_dir, group_key, mime, &data);
-            find_disk_cache_path(&cache_dir, group_key)
+            // 落盘前缩略化（与单曲封面一致），覆盖专辑/艺术家聚合封面
+            let (mime, data) = cover::to_thumbnail(&data, mime, cover::COVER_THUMB_MAX);
+            write_disk_cache(&cache_dir, group_key, &mime, &data);
+            let path = find_disk_cache_path(&cache_dir, group_key);
+            if path.is_none() {
+                // 落盘后仍找不到文件：多为目录不可写或扩展名映射不一致，打印以便定位
+                eprintln!(
+                    "[cover] 分组封面落盘后未找到缓存文件（group={group_key}, mime={mime}, dir={}）",
+                    cache_dir.display()
+                );
+            }
+            path
         }
         None => None,
     };

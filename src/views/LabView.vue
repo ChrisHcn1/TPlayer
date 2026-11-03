@@ -677,7 +677,8 @@ function onFitChange(fit: 'cover' | 'contain'): void {
           f.id !== 'enhanced-metadata' &&
           f.id !== 'cue-sacd-convert' &&
           f.id !== 'audio-visualizer' &&
-          f.id !== 'floating-lyrics'
+          f.id !== 'floating-lyrics' &&
+          f.id !== 'tray-release-memory'
         "
         class="lab__wip"
       >
