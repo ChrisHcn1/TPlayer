@@ -21,62 +21,19 @@
  *     窗口高度 < 560px 时底部组转图标行属 M1。
  */
 import { computed } from 'vue'
-import { RouterLink, useRoute, type RouteMeta } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 
-import { router } from '../../router'
 import { useLayout } from '../../composables/useLayout'
-import { NAV_GROUPS, resolveGroupLabel, resolveNavLabel } from '../../i18n/nav'
+import { useNavGroups } from '../../composables/useNavGroups'
+import { resolveNavLabel } from '../../i18n/nav'
 import { t } from '../../i18n'
 import Icon from '../common/Icon.vue'
 
-interface SideBarItem {
-  /** 路由 name：当前项判定与二级父项高亮的依据 */
-  name: string
-  path: string
-  /** 已解析的展示文案 */
-  label: string
-  /** §3.7 语义图标名（来自路由 meta.icon） */
-  icon: string
-}
-
-/** meta 为弱类型（RouteMeta 索引签名），逐字段守卫后再使用，避免脏 meta 直接进入渲染 */
-function metaString(meta: RouteMeta | undefined, key: string): string | undefined {
-  const value = meta?.[key]
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
 /**
- * 侧栏项判定（§1.1）：nav 分组 + titleKey + 导航图标，且非二级详情（meta.parent 为空）。
- * 说明：/search 在 §1.4 中归 library 分组，但按 §1.1 不占侧栏项（由标题栏搜索框承载），
- * 其 meta 未声明 icon，因此天然被排除——组件内无需维护例外名单。
- * 分组与组内顺序均取路由表声明顺序，与 §1.1 清单一致。
+ * 导航项由路由 meta 驱动生成，与 Android 顶部页签共用 useNavGroups，
+ * 组件内不维护导航项清单（§1.4）。
  */
-const sidebarGroups = computed(() =>
-  NAV_GROUPS.map((group) => ({
-    group,
-    label: resolveGroupLabel(group),
-    items: router.getRoutes().reduce<SideBarItem[]>((items, record) => {
-      if (typeof record.name !== 'string') return items
-      if (metaString(record.meta, 'nav') !== group) return items
-      if (metaString(record.meta, 'parent') !== undefined) return items
-      if (metaString(record.meta, 'icon') === undefined) return items
-      const titleKey = metaString(record.meta, 'titleKey')
-      if (titleKey === undefined) return items
-      const icon = metaString(record.meta, 'icon')
-      if (icon === undefined) return items
-      items.push({ name: record.name, path: record.path, label: resolveNavLabel(titleKey), icon })
-      return items
-    }, []),
-  })).filter((section) => section.items.length > 0),
-)
-
-/** 曲库组 / 工具组随可用高度滚动；底部固定组（§4.2）吸附侧栏底部，不随滚动位移 */
-const scrollGroups = computed(() =>
-  sidebarGroups.value.filter((section) => section.group !== 'bottom'),
-)
-const bottomItems = computed(
-  () => sidebarGroups.value.find((section) => section.group === 'bottom')?.items ?? [],
-)
+const { scrollSections: scrollGroups, bottomItems } = useNavGroups()
 
 const route = useRoute()
 // 折叠状态与切换方法均来自布局外壳（§2.3 折叠三原则 1）：本组件不持有折叠标志
@@ -84,7 +41,8 @@ const { isSidebarCollapsed, toggleSidebar } = useLayout()
 
 /** 当前项判定：命中自身，或命中其二级详情（详情路由的 meta.parent 指向本项，§1.4） */
 function isCurrent(name: string): boolean {
-  return route.name === name || metaString(route.meta, 'parent') === name
+  const parent = route.meta.parent
+  return route.name === name || (typeof parent === 'string' && parent === name)
 }
 
 /**

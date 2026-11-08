@@ -186,15 +186,17 @@ export const usePlayerStore = defineStore('player', () => {
       sleepTimer.value = await playerService.sleepTimerStatus()
       initialized.value = true
     })
-    // 系统媒体控制按钮（任务栏/锁屏/耳机线控）：仅桌面端生效，
-    // 浏览器预览无此事件，listen 失败静默忽略
-    listen<{ action: string }>('smtc://button', (e) => {
-      switch (e.payload.action) {
+    /** 统一的媒体控制指令分发（SMTC 与 Android 原生 MediaSession 共用） */
+    function applyMediaAction(action: string): void {
+      switch (action) {
         case 'play':
           void resume()
           break
         case 'pause':
           void pause()
+          break
+        case 'stop':
+          void stop()
           break
         case 'next':
           void next()
@@ -202,65 +204,80 @@ export const usePlayerStore = defineStore('player', () => {
         case 'previous':
           void previous()
           break
-        case 'stop':
-          void stop()
-          break
         default:
+          if (action.startsWith('seek:')) {
+            const ms = Number(action.slice(5))
+            if (Number.isFinite(ms)) void seek(Math.max(0, ms))
+          } else if (action.startsWith('volume:')) {
+            const v = Number(action.slice(7))
+            if (Number.isFinite(v)) void setVolume(clamp01(v / 100))
+          }
           break
       }
-    })
+    }
+
+    // 系统媒体控制按钮（任务栏/锁屏/耳机线控）：仅桌面端生效，
+    // 浏览器预览无此事件，listen 失败静默忽略
+    listen<{ action: string }>('smtc://button', (e) => applyMediaAction(e.payload.action))
       .then((unsub) => {
         smtcUnsub = unsub
       })
       .catch(() => {
         smtcUnsub = null
       })
+
+    // Android：原生 MediaSession 把蓝牙 / 线控指令经 WebView 事件回传前端
+    if (typeof window !== 'undefined') {
+      window.addEventListener('android-media-key', (ev) => {
+        const detail = (ev as CustomEvent<{ action: string }>).detail
+        if (detail && typeof detail.action === 'string') applyMediaAction(detail.action)
+      })
+    }
   }
 
   /** 播放单曲；context 缺省时后端按"曲库全量"作为上下文 */
-  async function play(trackId: string, context?: PlayContext): Promise<void> {
+  async function play(trackIdIn: string, context?: PlayContext): Promise<void> {
+    let trackId = trackIdIn
+    // 解析占位（可能改变 trackId）：复用统一错误处理，但不因解析失败阻断起播
     await execute(async () => {
-      // 两阶段懒加载 - 阶段二：占位轨道的处理。
-      // 旧做法「先解析再播放」会把点播卡在解析后面（CUE probe / SACD 提取 /
-      // 网络文件可能好几秒），用户明显觉得卡、甚至整个界面像卡死。
-      // 新做法：**先立即出声**——原生可播的占位（普通音频、CUE 整碟镜像）直接按
-      // 文件路径起播（占位已在播放器曲目缓存内，按路径解码，瞬时出声）；元数据 /
-      // CUE 分轨 / SACD 分轨解析放到**后台异步**进行，结果经 `tracks-resolved`
-      // 增量更新列表；若拆轨改变了当前曲目 id，由 `remapTrackIds` 平滑迁移到对应
-      // 分轨（同一物理文件），音频流不中断、用户无感。
-      // 唯一例外：SACD ISO 占位（.iso）引擎无法直接解码，仍需先解析出分轨再播。
       const libraryStore = useLibraryStore()
       const track = libraryStore.getTrack(trackId)
       const isIsoPlaceholder = !!track && /\.iso$/i.test(track.filePath)
       if (track?.metadataPending && !isIsoPlaceholder) {
-        // 后台补解析（不经 store 的 applyResolvedTracks）：后端完成后统一走
-        // `tracks-resolved` 事件，由 App.vue 合帧「移除占位 + remap」原子完成，
-        // 避免"正在播放"在解析完成的瞬间短暂悬空。
+        // 后台补解析：后端完成后统一走 `tracks-resolved` 事件增量更新，不阻塞起播
         void libraryService.resolveTrack(trackId).catch(() => {})
       } else if (track?.metadataPending) {
         // ISO 占位：必须先解析（整碟镜像，引擎不能直接播）
         const resolved = await libraryStore.resolveTrack(trackId)
-        if (resolved.length > 0) {
-          trackId = resolved[0].id
-        }
+        if (resolved.length > 0) trackId = resolved[0].id
       } else if (track && hasUnknownMetadata(track)) {
-        // 媒体播放：文本字段仍为未知占位时，后台重读文件头（标签 → 附属文件 →
-        // 文件名拆分），结果经 `tracks-resolved` 增量更新，不阻塞起播。
+        // 媒体播放：文本字段仍为未知占位时，后台重读文件头，不阻塞起播
         void libraryService.resolveTrack(trackId).catch(() => {})
       }
-      if (context) currentContext.value = context
-      // 切歌时同步重置进度，避免旧曲目进度残留到新曲目 Loading 窗口期
-      snapshot.value = {
-        ...snapshot.value,
-        status: 'loading',
-        trackId,
-        positionMs: 0,
-        durationMs: 0,
-        error: null,
-      }
+    })
+    if (context) currentContext.value = context
+    snapshot.value = {
+      ...snapshot.value,
+      status: 'loading',
+      trackId,
+      positionMs: 0,
+      durationMs: 0,
+      error: null,
+    }
+    try {
       await playerService.play(trackId, context)
       applySnapshot(await playerService.snapshot())
-    })
+    } catch (cause) {
+      // 解码失败（无可用解码器 / 文件损坏）：跳过当前曲目，继续播放下一首，
+      // 保证单曲异常不影响整体播放体验（Android 引入 ffmpeg 后的兜底路径）。
+      const raw = cause as { message?: string } | null
+      const msg = raw?.message || String(cause)
+      if (/DECODE|decode|解码|UNSUPPORTED|unsupported/i.test(msg)) {
+        void next()
+      } else {
+        snapshot.value = { ...snapshot.value, status: 'error', error: msg }
+      }
+    }
   }
 
   /**

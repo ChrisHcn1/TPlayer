@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use crate::error::{AppError, AppResult};
+// 仅桌面 SACD 分轨解码使用；Android 的路径已在上方 cfg 裁掉。
+#[cfg(not(target_os = "android"))]
 use crate::library::sacd::{cached_dsf_path, ensure_sacd_cache_fresh, SacdDisc};
 use crate::player::analyser::{AnalyserProcessor, AnalyserSource};
 
@@ -47,6 +49,9 @@ const NATIVE_EXT: &[&str] = &["mp3", "flac", "wav", "ogg", "oga", "opus", "aac",
 /// 关闭时播放链中 `AnalyserSource` 仅做直通（一次原子读），零成本；开启时由
 /// `lab_set_feature` 原子翻转，即时生效，无需重建播放链、无爆音。
 pub static AUDIO_VISUALIZER: AtomicBool = AtomicBool::new(false);
+
+/// 应用退到后台 / 息屏时挂起频谱分析（前端 visibilitychange 驱动，不写配置）。
+pub static VIZ_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// 启动期由 `run` 注入的全局 `AppHandle`，供播放链各 Source 发射实验室事件
 /// （如 `audio-analyser`）。以 `OnceLock` 持有，避免改动 `spawn_engine` 签名。
@@ -200,6 +205,16 @@ fn flac_head_channels(path: &Path) -> Option<u16> {
 }
 
 fn is_native_format(path: &Path) -> bool {
+    // Android 使用内置 symphonia 解码器（见 player::builtin）：容器自探测、
+    // 多声道自行下混，无需桌面版基于扩展名的深检与 ffmpeg 分流。
+    // 用 cfg! 而非 #[cfg]，让后续桌面判定与辅助函数仍参与编译，避免死代码告警。
+    if cfg!(target_os = "android") {
+        // 即使扩展名是 .wav/.flac，也要排除「伪装容器的压缩流」：DTS-in-WAV、
+        // WavPack-in-WAV、APE-in-WAV 经 symphonia 按 PCM 播放会输出白噪音，
+        // 必须路由到前端 FFmpeg.wasm（与桌面版 WAV 深检同一语义）。
+        return crate::player::builtin::is_builtin_format(path)
+            && !crate::player::builtin::needs_compat_container(path);
+    }
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -661,9 +676,18 @@ pub fn spawn_engine() -> EngineHandle {
             // 带超时轮询：无命令期间也能步进驱动淡入淡出。
             // 淡变进行中用 5ms 步进（与 rodio `periodic_access` 同频，音量阶跃
             // 足够细，听感不再有 20ms 阶梯造成的"沙沙"调制噪声）；
-            // 空闲时退回 20ms，避免空转唤醒。
+            // 播放中退回 20ms；**完全空闲（无链路、无淡变）时降到 250ms**——
+            // 停止后 50Hz 唤醒纯属空转，会持续阻止移动端 CPU 进入低功耗状态。
+            // 所有命令仍由 rx 立即唤醒，降频不影响任何播放响应。
             loop {
-                let tick_ms = if engine.fading_active() { 5 } else { 20 };
+                // 淡变期 10ms 足够覆盖 smoothstep 的人耳感知，唤醒较 5ms 减半。
+                let tick_ms = if engine.fading_active() {
+                    10
+                } else if engine.is_idle() {
+                    250
+                } else {
+                    20
+                };
                 match rx.recv_timeout(Duration::from_millis(tick_ms)) {
                     Ok(cmd) => match cmd {
                         EngineCommand::Play(path, gain, range, sacd, ack) => {
@@ -910,6 +934,15 @@ impl RodioEngine {
         self.fade_in_started.is_some() || self.fading_out.is_some()
     }
 
+    /// 完全空闲：没有播放链路、没有淡变、没有待命的连播预加载。
+    /// 此时 tick_fades 无副作用，引擎线程可安全降频。
+    fn is_idle(&self) -> bool {
+        // 暂停时 current 仍在（供恢复播放），但 sink 已暂停、tick_fades 无副作用；
+        // 若不算空闲，引擎线程在整段待机里仍以 20ms/次（50Hz）空转唤醒，
+        // 是移动端待机耗电的主要来源。恢复播放由 EngineCommand 立即唤醒 rx。
+        (self.current.is_none() || self.paused) && !self.fading_active()
+    }
+
     /// smoothstep 缓动，避免线性渐变在端点处可闻的台阶感
     fn ease(t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
@@ -1045,6 +1078,43 @@ impl RodioEngine {
         // - 非原生格式，或 CUE 分轨（range 有值，需从偏移处起播并限定时长）：走 ffmpeg
         //   的输入 seek（-ss 位于 -i 前）——起点/时长确定，规避 rodio try_seek 的竞态/卡死；
         // - 其余整曲（无区间）：rodio 原生解码，低延迟直连。
+        //
+        // Android：整条链路改由内置 symphonia 解码器提供（player::builtin），
+        // 无子进程、无外部可执行文件，桌面分支完全不参与编译。
+        #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
+        let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
+            if sacd_track_index.is_some() {
+                return Err(AppError::Player(
+                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+                ));
+            }
+            // 进程内 ffmpeg 解码：覆盖 symphonia 不支持的格式（APE/DSD 等），复用桌面端
+            // 已验证的 ffmpeg PCM 语义。start_ms/duration_ms（CUE 分轨）暂未实现 seek。
+            let source = crate::player::ffmpeg_decoder::FfmpegSource::open(path, 0, None)?;
+            sink.append(AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc));
+            (None, None)
+        };
+
+        #[cfg(all(target_os = "android", not(feature = "ffmpeg-decode")))]
+        let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
+            if sacd_track_index.is_some() {
+                return Err(AppError::Player(
+                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+                ));
+            }
+            // 纵深防御：正常路径由 handle::track_needs_compat 改道前端兼容层，
+            // 但播放 / seek 重建等入口若绕过该判定，也绝不能把压缩流按 PCM 播放成白噪。
+            if crate::player::builtin::needs_compat_container(path) {
+                return Err(AppError::Player(
+                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+                ));
+            }
+            let source = crate::player::builtin::BuiltinSource::open(path, start_ms, duration_ms)?;
+            sink.append(AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc));
+            (None, None)
+        };
+
+        #[cfg(not(target_os = "android"))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) =
             if let Some(idx) = sacd_track_index {
                 let (child, source, temp) = spawn_sacd_decoder(path, idx, &self.eq)?;
@@ -1118,6 +1188,38 @@ impl RodioEngine {
             .and_then(|(_, d)| if d > 0.0 { Some((d * 1000.0) as u64) } else { None });
 
         // 解码源路由（同 play）：CUE 分轨/非原生走 ffmpeg 输入 seek，确保起点/时长可靠
+        #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
+        let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
+            if sacd_track_index.is_some() {
+                return Err(AppError::Player(
+                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+                ));
+            }
+            let source = crate::player::ffmpeg_decoder::FfmpegSource::open(path, 0, None)?;
+            sink.append(AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc));
+            (None, None)
+        };
+
+        #[cfg(all(target_os = "android", not(feature = "ffmpeg-decode")))]
+        let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
+            if sacd_track_index.is_some() {
+                return Err(AppError::Player(
+                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+                ));
+            }
+            // 纵深防御：正常路径由 handle::track_needs_compat 改道前端兼容层，
+            // 但播放 / seek 重建等入口若绕过该判定，也绝不能把压缩流按 PCM 播放成白噪。
+            if crate::player::builtin::needs_compat_container(path) {
+                return Err(AppError::Player(
+                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+                ));
+            }
+            let source = crate::player::builtin::BuiltinSource::open(path, start_ms, duration_ms)?;
+            sink.append(AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc));
+            (None, None)
+        };
+
+        #[cfg(not(target_os = "android"))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) =
             if let Some(idx) = sacd_track_index {
                 let (child, source, temp) = spawn_sacd_decoder(path, idx, &self.eq)?;
@@ -1208,7 +1310,8 @@ impl RodioEngine {
         self.next_path = None;
 
         self.paused = false;
-        if is_native_format(path) {
+        // Android 内置解码器支持 start_ms 直接定位，无需「先播开头再 seek」的竞态路径。
+        if is_native_format(path) && !cfg!(target_os = "android") {
             self.play(path, gain, None, None)?;
             // sink 新建后混音线程可能还没拉到首帧；此时立即 seek 在个别时序下
             // 会让 Sink::try_seek 永久等待（引擎线程卡死、进度冻结）。
@@ -1281,10 +1384,10 @@ impl RodioEngine {
             return Ok(());
         }
 
-        if self.current_is_ffmpeg {
+        if self.current_is_ffmpeg || cfg!(target_os = "android") {
             // ffmpeg 后端：PCM 管道不可 seek，带 -ss 重启解码进程。
-            // CUE 分轨需叠加基址（cue_offset）并以剩余时长限长，避免越界到下一轨；
-            // 普通文件直接用相对位置（无基址）。
+            // Android 内置解码器同样以「重建源」实现 seek（容器级精确 seek），
+            // 复用同一套 CUE 基址 / 剩余时长计算，避免改写桌面链路。
             let path = self
                 .current_path
                 .clone()
@@ -1301,19 +1404,54 @@ impl RodioEngine {
                 }
                 None => (position_ms, None),
             };
-            let (child, source) =
-                spawn_ffmpeg_decoder(&path, abs_ms, dur_ms, &self.eq)?;
-            if let Some(old) = playback.ffmpeg_child.take() {
-                reap_child(old);
+
+            #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
+            {
+                let source = crate::player::ffmpeg_decoder::FfmpegSource::open(&path, abs_ms, dur_ms)?;
+                playback.sink.clear();
+                playback.sink.append(AnalyserSource::new(
+                    EqSource::new(source, &self.eq),
+                    &self.viz_proc,
+                ));
+                if !self.paused {
+                    playback.sink.play();
+                }
+                playback.sink.set_speed(self.rate);
+                self.fade_in_started = Some(Instant::now());
+                return Ok(());
             }
-            playback.ffmpeg_child = Some(child);
-            playback.sink.clear();
-            playback.sink.append(AnalyserSource::new(source, &self.viz_proc));
-            // 暂停态 seek 只重定位不出声（恢复播放由 resume 负责）
-            if !self.paused {
-                playback.sink.play();
+
+            #[cfg(all(target_os = "android", not(feature = "ffmpeg-decode")))]
+            {
+                let source = crate::player::builtin::BuiltinSource::open(&path, abs_ms, dur_ms)?;
+                playback.sink.clear();
+                playback.sink.append(AnalyserSource::new(
+                    EqSource::new(source, &self.eq),
+                    &self.viz_proc,
+                ));
+                if !self.paused {
+                    playback.sink.play();
+                }
+                playback.sink.set_speed(self.rate);
+                self.fade_in_started = Some(Instant::now());
+                return Ok(());
             }
-            playback.sink.set_speed(self.rate);
+
+            #[cfg(not(target_os = "android"))]
+            {
+                let (child, source) = spawn_ffmpeg_decoder(&path, abs_ms, dur_ms, &self.eq)?;
+                if let Some(old) = playback.ffmpeg_child.take() {
+                    reap_child(old);
+                }
+                playback.ffmpeg_child = Some(child);
+                playback.sink.clear();
+                playback.sink.append(AnalyserSource::new(source, &self.viz_proc));
+                // 暂停态 seek 只重定位不出声（恢复播放由 resume 负责）
+                if !self.paused {
+                    playback.sink.play();
+                }
+                playback.sink.set_speed(self.rate);
+            }
         } else {
             playback
                 .sink
@@ -1402,6 +1540,8 @@ impl Drop for RodioEngine {
 /// - ffmpeg 解码失败或无足够输出 → DSD 未被正确解码（DST/格式不支持）→ 拒绝；
 /// - `hf = Σ(x_i-x_{i-1})² / Σx_i²`：白噪≈2（相邻样本不相关），音乐远低于 2（相邻相关）；
 /// - 配合 `rms > 0.2` 过滤静音前导，避免误伤；两者同时成立才判定为异常音频。
+// SACD ISO 分轨依赖 sacd_extract / ffmpeg 外部进程，Android 完全不提供该路径。
+#[cfg(not(target_os = "android"))]
 fn guard_sacd_dsf(dsf_path: &Path) -> AppResult<()> {
     let ffmpeg = resolve_ffmpeg().ok_or_else(|| {
         AppError::DependencyMissing(
@@ -1453,6 +1593,7 @@ fn guard_sacd_dsf(dsf_path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 fn spawn_sacd_decoder(
     iso_path: &Path,
     track_index: u32,

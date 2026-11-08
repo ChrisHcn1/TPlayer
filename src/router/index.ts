@@ -16,6 +16,7 @@
  * meta.nav + meta.titleKey 驱动，该兼容字段已删除——避免路由与组件两处维护同一文案。
  */
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
+import { PLATFORM_CAPS } from '../utils/platform'
 
 /**
  * 侧栏导航分组（DESIGN §1.4）：分组键与顺序定义在 src/i18n/nav（导航文案映射模块，
@@ -137,13 +138,18 @@ const routes: RouteRecordRaw[] = [
     meta: { nav: 'library', titleKey: 'nav.search', keepAlive: false },
   },
 
-  /* ---- 工具（不占侧栏项：入口在设置页"工具"页签，命令面板亦可直达） ---- */
-  {
-    path: '/converter',
-    name: 'converter',
-    component: () => import('../views/ConverterView.vue'),
-    meta: { titleKey: 'nav.converter' },
-  },
+  /* ---- 工具：仅桌面。Android 已移除音频转码功能，不注册该路由；
+         即便手动输入 /converter 也会由末尾兜底规则回到曲库首页 ---- */
+  ...(PLATFORM_CAPS.audioConverter
+    ? ([
+        {
+          path: '/converter',
+          name: 'converter',
+          component: () => import('../views/ConverterView.vue'),
+          meta: { titleKey: 'nav.converter' },
+        },
+      ] as RouteRecordRaw[])
+    : []),
   {
     path: '/stats',
     name: 'stats',

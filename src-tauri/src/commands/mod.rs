@@ -9,7 +9,10 @@
 
 pub mod app;
 pub mod compat_fs;
+// Android 已移除音频转码与第三方解码包，命令模块整体不编译。
+#[cfg(desktop)]
 pub mod converter;
+#[cfg(desktop)]
 pub mod deps;
 pub mod floating_lyrics;
 pub mod lab;

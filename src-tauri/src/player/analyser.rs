@@ -140,7 +140,11 @@ where
 
     /// 把逐样本 i16 转为单声道 f32 并喂给处理器（仅在可视化开启时）。
     fn tap(&mut self, s: i16, ch: usize) {
-        if !AUDIO_VISUALIZER.load(Ordering::Relaxed) {
+        // 应用退到后台/息屏时由前端挂起：停止 43Hz FFT 与跨语言事件洪泛，
+        // 不改变用户的实验室开关配置，回到前台立即恢复。
+        if !AUDIO_VISUALIZER.load(Ordering::Relaxed)
+            || crate::player::engine::VIZ_SUSPENDED.load(Ordering::Relaxed)
+        {
             return;
         }
         let v = s as f32 / 32768.0;

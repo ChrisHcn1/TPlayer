@@ -193,6 +193,21 @@ function onCheckboxClick(event: MouseEvent): void {
   grid-template-columns: 40px 40px minmax(0, 3fr) minmax(0, 2fr) 64px 40px;
 }
 
+/* 窄屏（Android 手机）：与表头同步收起「专辑」列，列宽保持一致不错位 */
+@media (max-width: 720px) {
+  .track-row {
+    grid-template-columns: 32px 32px minmax(0, 1fr) minmax(0, 0.72fr) 56px 36px;
+  }
+
+  .track-row--no-artist {
+    grid-template-columns: 32px 32px minmax(0, 1fr) 56px 36px;
+  }
+
+  .track-row__album {
+    display: none;
+  }
+}
+
 /* 左缘播放指示条 */
 .track-row__indicator {
   position: absolute;
@@ -432,5 +447,15 @@ function onCheckboxClick(event: MouseEvent): void {
 .track-row__more:hover {
   color: var(--color-text-primary);
   background-color: var(--color-bg-active);
+}
+
+/* 触摸设备（无 hover）：始终显示「更多」操作按钮并放大热区，
+   否则靠 hover 显隐的上下文菜单在 Android 上完全不可达。 */
+@media (hover: none) {
+  .track-row__more {
+    opacity: 1;
+    width: 40px;
+    height: 40px;
+  }
 }
 </style>

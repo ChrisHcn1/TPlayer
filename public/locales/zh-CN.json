@@ -1,4 +1,32 @@
 {
+  "android": {
+    "library": {
+      "dirTitle": "系统音乐目录",
+      "dirDesc": "通过 Android 系统目录选择器授权音乐文件夹。授权后的音频会镜像到应用内部存储再建立曲库；移除目录会同时撤销系统授权并清理镜像。",
+      "pickTree": "选择音乐目录",
+      "picked": "已添加「{name}」，共 {count} 个音频文件",
+      "syncFailed": "同步系统目录失败：",
+      "syncing": "正在同步系统目录…",
+      "syncingHint": "首次添加需要把音频镜像到应用内部存储，文件较多时可能需要几分钟，请保持应用在前台。",
+      "scanning": "正在建立曲库…",
+      "scanProgress": "已处理 {processed} / {total}",
+      "pickFailed": "添加目录失败：",
+      "syncInProgress": "正在同步其它目录，请稍后再试"
+    },
+    "decode": {
+      "title": "内置无损解码",
+      "desc": "应用已内置音频解码器，下列格式无需任何配置、也无需安装第三方解码组件即可直接播放；多声道无损音轨会自动下混为立体声。",
+      "failed": "内置解码器无法打开该音频，请确认文件完整且格式受支持",
+      "unsupported": "该格式暂不支持内置解码"
+    },
+    "ui": {
+      "home": "返回主页",
+      "homeHint": "返回曲库首页，也可使用系统返回手势",
+      "playbackOptions": "播放选项",
+      "backToOptions": "返回播放选项",
+      "loadingTracks": "正在加载曲目…"
+    }
+  },
   "nav": {
     "group": {
       "library": "曲库",
@@ -564,7 +592,46 @@
       "audioVisualizer": {
         "name": "音频可视化",
         "description": "随音频实时渲染频谱/波形，适配不同音频源"
+      },
+      "touchUi": {
+        "name": "触屏交互界面（移动端）",
+        "description": "为手机和平板重新设计的操作方式：底部导航、悬浮迷你播放条与全屏播放页。原界面保持不变，可随时关闭对比"
       }
+    },
+    "touchUi": {
+      "navMore": "更多",
+      "navHome": "首页",
+      "librarySection": "音乐库",
+      "toolsSection": "工具",
+      "settingsSection": "设置",
+      "allFunctions": "全部功能",
+      "allFunctionsHint": "这里可以打开原界面的每一个页面与功能",
+      "searchHint": "搜索歌曲、专辑与艺术家",
+      "openPlayer": "展开播放页",
+      "closePlayer": "收起播放页",
+      "nothingPlaying": "还没有播放的曲目",
+      "nothingPlayingHint": "从曲库里选一首开始收听",
+      "miniPlay": "播放",
+      "miniPause": "暂停",
+      "miniNext": "下一首",
+      "expandHint": "点按展开播放页，向上滑动可查看更多操作",
+      "swipeHint": "向下滑动收起",
+      "queueAndLyrics": "队列与歌词",
+      "playbackTools": "播放工具",
+      "appearance": "外观",
+      "themeToggle": "切换深浅色",
+      "coverView": "全屏封面",
+      "trackInfo": "曲目信息",
+      "stats": "收听报告",
+      "compareTip": "这是实验室的触屏界面。前往 设置 → 实验室 可随时关闭并回到原界面",
+      "moreSheetClose": "关闭面板",
+      "tabletNavLabel": "主导航",
+      "tabLibrary": "曲库",
+      "tabSearch": "搜索",
+      "tabPlayer": "播放",
+      "tabMore": "更多",
+      "backToClassic": "返回原界面",
+      "backToClassicHint": "关闭本实验功能并回到原界面"
     },
     "audioVisualizer": {
       "desc": "开启后实时渲染音频频谱/波形，自动适配不同音频源。",
@@ -949,6 +1016,7 @@
     "needsDeps": "该曲目需加载解码组件，正在后台准备，稍后自动播放",
     "depsLoadFailed": "解码组件加载失败，无法播放该曲目",
     "fallbackFailed": "兜底解码失败，无法播放该曲目",
+    "fileTooLarge": "该曲目文件过大，超出移动端整文件解码上限，请改用较短的单曲或转换为 FLAC",
     "channelError": "兜底播放通道异常",
     "startFailed": "兜底播放启动失败"
   },

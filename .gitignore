@@ -78,6 +78,12 @@ website/
 build/
 tplayer.zip
 
+# Android FFmpeg 依赖（体积大且按需生成，见 scripts/setup-ffmpeg-prebuilt.ps1
+# 与 scripts/build-ffmpeg-android.ps1；不要随仓库提交）
+src-tauri/ffmpeg-prebuilt/
+src-tauri/ffmpeg-android/
+thirdparty/
+
 # 编辑器
 .vscode/*
 !.vscode/extensions.json

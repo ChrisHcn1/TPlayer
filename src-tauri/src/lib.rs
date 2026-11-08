@@ -3,18 +3,32 @@
 //! 业务装配（状态注入、命令注册、插件初始化）集中于此，main.rs 仅调用 run()。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(mobile))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+// 系统托盘与菜单 API 仅桌面端存在（Android / iOS 无这些模块），移动端排除导入。
+#[cfg(not(mobile))]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(not(mobile))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{
-    AppHandle, Emitter, Listener, Manager, RunEvent, WebviewWindow,
-};
+use tauri::{AppHandle, Manager, RunEvent};
+// Emitter::emit 仅用于桌面托盘 / SACD 校正线程，移动端该线程已门控。
+#[cfg(not(mobile))]
+use tauri::Emitter;
+// Listener::listen 仅用于桌面托盘块的 playback://event 同步，移动端不编译该块。
+#[cfg(not(mobile))]
+use tauri::Listener;
+#[cfg(not(mobile))]
+use tauri::WebviewWindow;
 
 pub mod commands;
 pub mod config;
 pub mod util;
+// 音频转换器依赖 FFmpeg 外部进程，Android 已改由内置解码器直接播放，
+// 不再编译该模块（deps 领域层仍保留，tools.rs 定位桌面工具时会用到）。
+#[cfg(desktop)]
 pub mod converter;
 pub mod cover;
 pub mod deps;
@@ -32,7 +46,9 @@ pub mod watch;
 
 use config::AppConfig;
 use library::store::LibraryStore;
-use player::{spawn_progress_clock, PlaybackStatus, PlayerHandle};
+use player::{spawn_progress_clock, PlayerHandle};
+#[cfg(not(mobile))]
+use player::PlaybackStatus;
 
 /// 应用全局状态：命令通过 `State<AppState>` 访问
 pub struct AppState {
@@ -52,9 +68,11 @@ pub struct AppState {
     pub lyrics_offsets_path: PathBuf,
     /// 目录自动监控管理器
     pub watch: watch::WatchManager,
-    /// 音频转换器状态（running/cancel 原子标志）
+    /// 音频转换器状态（running/cancel 原子标志）：仅桌面
+    #[cfg(desktop)]
     pub converter: converter::ConverterState,
-    /// 解码组件安装互斥标志（同一时刻只允许一个安装任务）
+    /// 解码组件安装互斥标志（同一时刻只允许一个安装任务）：仅桌面
+    #[cfg(desktop)]
     pub deps_installing: Arc<std::sync::atomic::AtomicBool>,
     /// AppHandle（用于事件推送，命令层也可直接从参数获取）
     pub app: AppHandle,
@@ -66,6 +84,16 @@ pub struct AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
+
+    // Android 曲库走系统目录访问框架（SAF）+ 系统栏占位查询：注册 Kotlin 插件桥接，
+    // 桌面端不编译。
+    #[cfg(target_os = "android")]
+    {
+        builder = builder
+            .plugin(crate::library::saf::init())
+            .plugin(crate::library::insets::init());
+    }
+
     builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init());
@@ -74,6 +102,8 @@ pub fn run() {
     // 但经 Microsoft Store 分发的版本**不能**自带更新器（Store 政策要求更新只能走 Store），
     // 否则审核会被拒。因此仅在「未打包进 MSIX / 非 Store 版」时注册更新器插件——
     // 普通 NSIS 安装版保留 GitHub Releases 升级通道，Store 版由 Store 统一更新。
+    // 更新器插件仅桌面端可用（Android / iOS 无此通道），移动端跳过注册。
+    #[cfg(desktop)]
     if !is_packaged_msix() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
@@ -158,7 +188,9 @@ pub fn run() {
                 library_path,
                 lyrics_offsets_path,
                 watch: watch::WatchManager::new(),
+                #[cfg(desktop)]
                 converter: converter::ConverterState::new(),
+                #[cfg(desktop)]
                 deps_installing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 app: app_handle.clone(),
                 should_quit: should_quit.clone(),
@@ -170,6 +202,8 @@ pub fn run() {
             // 延迟 2s 再执行：让主窗口先呈现出来，避免浏览器窗口直接盖住应用。
             // 「至多一次」由应用数据目录下的标记文件保证（见 crate::website）；
             // 设 TPLAYER_SKIP_WELCOME=1 可跳过（开发 / 自动化环境自用）。
+            // 移动端跳过首次打开官网线程：否则打开失败却已写入「已完成」标记，永不重试。
+            #[cfg(not(mobile))]
             {
                 let data_dir = app_data_dir.clone();
                 std::thread::spawn(move || {
@@ -184,6 +218,8 @@ pub fn run() {
             // 目录自动监控：按配置启动监听（默认开启，曲库目录白名单变化时增量同步）
             // 注意：config 两项必须先取出再调用（同一表达式里两次 lock 同一 Mutex
             // 会因临时 MutexGuard 存活到语句结束而自死锁，卡死主线程）
+            // 目录自动监控：移动端不支持 inotify 监听（沙箱限制），仅桌面端启动。
+            #[cfg(not(mobile))]
             {
                 let state = app.state::<AppState>();
                 let (dirs, watch_enabled) = {
@@ -198,6 +234,8 @@ pub fn run() {
             // 按字节推算入库的值会一直留在库里，必须重扫才会更新。这里在启动后
             // 重新探测并就地改 duration，升级即修正，无需用户手动重扫。
             // 探测在曲库锁外进行（每碟几十毫秒），只在收集/写回时短暂持锁。
+            // 移动端无 sacd_extract 可执行文件，曲库也不会含桌面 ISO 路径，跳过该后台线程。
+            #[cfg(not(mobile))]
             {
                 let app_bg = app_handle.clone();
                 std::thread::spawn(move || {
@@ -234,6 +272,8 @@ pub fn run() {
 
             // 显式给主窗口设置图标：Linux/X11·Wayland 下若不设置，窗口与任务栏
             // 会回退为系统默认（齿轮）图标；安装版另由 .desktop 提供图标。
+            // 移动端无窗口装饰概念，跳过（Android / iOS 上设置窗口图标无意义）。
+            #[cfg(not(mobile))]
             if let Some(window) = app.get_webview_window("main") {
                 if let Ok(icon) =
                     tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
@@ -242,7 +282,9 @@ pub fn run() {
                 }
             }
 
-            // ---- 系统托盘 ----
+            // ---- 系统托盘（仅桌面端；Android / iOS 无系统托盘概念）----
+            #[cfg(not(mobile))]
+            {
             // 菜单：播放/暂停、上一首、下一首 | 显示主窗口、退出
             let toggle_item = MenuItem::with_id(app, "tray_toggle", "播放", true, None::<&str>)?;
             let prev_item = MenuItem::with_id(app, "tray_prev", "上一首", true, None::<&str>)?;
@@ -414,9 +456,12 @@ pub fn run() {
                     _ => {}
                 }
             });
+            } // #[cfg(not(mobile))] 系统托盘块结束
 
             // 主窗口关闭行为（隐藏到托盘驻留 / 释放内存销毁 / 直接退出）抽到独立函数，
             // 便于主窗口被「释放内存」销毁后重建时复用同一套逻辑。
+            // 仅桌面端挂接（移动端窗口关闭即退出应用，无托盘驻留概念）。
+            #[cfg(not(mobile))]
             if let Some(window) = app.get_webview_window("main") {
                 attach_main_close_handler(&app_handle, &window);
             }
@@ -500,6 +545,7 @@ pub fn run() {
             // 实验室（功能开关，与主设置解耦）
             commands::lab::lab_get,
             commands::lab::lab_set_feature,
+            commands::lab::lab_set_visualizer_suspended,
             // 实验室·窗口底纹（原生材质运行时切换，免重启）
             commands::lab::lab_window_set_effect,
             // 实验室·窗口底纹（自定义壁纸：导入 / 查询 / 移除）
@@ -511,32 +557,55 @@ pub fn run() {
             commands::lab::lab_clear_daily_wallpaper,
             // 目录监控
             commands::watch::watcher_status,
-            // 音频转换
+            // 音频转换 / 第三方解码包：仅桌面注册，Android 上这些命令根本不存在，
+            // 前端亦无入口，避免对缺失后端发起无效 IPC。
+            #[cfg(desktop)]
             commands::converter::converter_start,
+            #[cfg(desktop)]
             commands::converter::converter_cancel,
+            #[cfg(desktop)]
             commands::converter::converter_probe_files,
             // 自动更新：本机构建是否支持应用内更新（非 MSIX / 非 Store 版）
             updater_available,
-            // 解码组件（FFmpeg / FFprobe / SACD Extract）管理
+            #[cfg(desktop)]
             commands::deps::deps_status,
+            #[cfg(desktop)]
             commands::deps::deps_install,
+            #[cfg(desktop)]
             commands::deps::deps_install_local,
+            #[cfg(desktop)]
             commands::deps::deps_open_folder,
+            #[cfg(desktop)]
             commands::deps::deps_remove,
-            // 实验室·悬浮歌词：独立窗口（脱离主窗口）
+            // 实验室·悬浮歌词：独立窗口（脱离主窗口）。移动端不支持独立窗口，仅桌面端提供命令。
+            #[cfg(desktop)]
             commands::floating_lyrics::floating_lyrics_open,
+            #[cfg(desktop)]
             commands::floating_lyrics::floating_lyrics_close,
+            #[cfg(desktop)]
             commands::floating_lyrics::floating_lyrics_is_open,
+            // Android 系统目录访问（SAF）：选目录 / 重同步 / 撤销授权
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_pick_library_tree,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_sync_library,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_release_library_tree,
+            // Android 系统栏占位（状态栏 / 手势条避让）
+            #[cfg(target_os = "android")]
+            crate::library::insets::android_window_insets,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             // 仅剩托盘 / 悬浮歌词（无其它窗口）时保活：主窗口被「释放内存」销毁后若不想真正
             // 退出，拦截 ExitRequested；仅当 should_quit 置位（托盘退出 / 关闭即退出）才允许退出。
-            if let RunEvent::ExitRequested { api, .. } = event {
+            if let RunEvent::ExitRequested { api: _api, .. } = event {
+                // 仅桌面端在「无窗口且不应退出」时保活（托盘驻留）；移动端窗口关闭即退出。
+                #[cfg(not(mobile))]
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     if !state.should_quit.load(Ordering::SeqCst) {
-                        api.prevent_exit();
+                        _api.prevent_exit();
                     }
                 }
                 return;
@@ -571,7 +640,8 @@ fn is_packaged_msix() -> bool {
     Package::Current().and_then(|p| p.Id()).is_ok()
 }
 
-#[cfg(not(windows))]
+// 桌面非 Windows 才需要该兜底；移动端既不注册 updater 也不查询 MSIX 状态。
+#[cfg(all(not(windows), not(mobile)))]
 fn is_packaged_msix() -> bool {
     false
 }
@@ -583,7 +653,16 @@ fn is_packaged_msix() -> bool {
 /// 避免对不存在的 updater 插件发起无效 IPC 与日志噪声。
 #[tauri::command]
 fn updater_available() -> bool {
-    !is_packaged_msix()
+    // 移动端从未注册 updater 插件（见 run()），必须显式返回 false，
+    // 否则前端会对不存在的插件发起 IPC 并把「检查更新」入口暴露给用户。
+    #[cfg(mobile)]
+    {
+        false
+    }
+    #[cfg(not(mobile))]
+    {
+        !is_packaged_msix()
+    }
 }
 
 /// 一次性迁移旧版本（identifier = com.tplayer.next，数据目录 %APPDATA%\TPlayer Next）的数据到当前目录。
@@ -633,6 +712,7 @@ fn copy_dir_all(src: &PathBuf, dst: &PathBuf) -> std::io::Result<()> {
 /// 优先级：托盘/关闭即退出置位 → 真正退出；否则实验室·释放内存（独立功能，与悬浮歌词解耦）
 /// 不拦截关闭、让 Tauri 默认销毁主窗口；悬浮歌词为独立窗口 `floating-lyrics`，无论是否启用
 /// 都不受影响；否则默认「隐藏到托盘驻留」（既有行为）。
+#[cfg(not(mobile))]
 fn attach_main_close_handler(app: &AppHandle, window: &WebviewWindow) {
     let app_for_close = app.clone();
     let window_for_hide = window.clone();
@@ -680,14 +760,17 @@ fn attach_main_close_handler(app: &AppHandle, window: &WebviewWindow) {
 
 /// 从托盘「显示主窗口」：主窗口存在则唤起；若此前被「释放内存」销毁，则按 tauri.conf.json
 /// 的 main 窗口参数重建，并重新挂接关闭行为。
+/// 仅桌面端（托盘存在）调用，移动端无系统托盘概念。
+#[cfg(not(mobile))]
 async fn show_or_create_main(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
+        #[cfg(not(mobile))]
         let _ = window.unminimize();
         let _ = window.set_focus();
         return;
     }
-    let builder = tauri::WebviewWindowBuilder::new(
+    let mut builder = tauri::WebviewWindowBuilder::new(
         &app,
         "main",
         tauri::WebviewUrl::App("index.html".into()),
@@ -696,9 +779,13 @@ async fn show_or_create_main(app: AppHandle) {
     .inner_size(1200.0, 780.0)
     .min_inner_size(960.0, 620.0)
     .resizable(true)
-    .decorations(false)
     .transparent(true)
     .center();
+    // 原生窗口装饰仅桌面端有意义（Android / iOS 无标题栏概念，且无此 API）
+    #[cfg(not(mobile))]
+    {
+        builder = builder.decorations(false);
+    }
     match builder.build() {
         Ok(win) => attach_main_close_handler(&app, &win),
         Err(e) => eprintln!("[tray] 重建主窗口失败: {e}"),

@@ -1,0 +1,396 @@
+package com.tplayer
+
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import android.webkit.JavascriptInterface
+
+/**
+ * 前端 WebView 可调用的 JS 桥：把当前曲目与播放状态推给原生 MediaSession，
+ * 使蓝牙耳机 / 系统锁屏能显示歌名、艺术家与控制状态；并管理音频焦点。
+ *
+ * 命名为 `AndroidMediaBridge`，前端通过 `window.AndroidMediaBridge.xxx(...)` 调用。
+ */
+class AndroidMediaBridge(private val controller: MediaSessionController) {
+    /**
+     * addJavascriptInterface 的方法运行在 WebView 的 JavaBridge 线程，而非主线程。
+     * MediaSession / 通知 / 音频焦点都在主线程维护，统一 post 过去避免竞态与
+     * 「只在主线程有效」的 API 被误用。已在主线程时立即执行，减少一次调度。
+     */
+    private val main = Handler(Looper.getMainLooper())
+
+    private fun onMain(block: () -> Unit) {
+        // JavaBridge 线程上的未捕获异常会直接终止进程（真机表现为随机闪退）。
+        // 媒体控制只是附加能力，任何一次调用失败都只记录、不影响播放。
+        val safe: () -> Unit = {
+            runCatching { block() }
+                .onFailure { Log.w("TPlayerMedia", "media bridge call failed", it) }
+            Unit
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) safe()
+        else main.post(safe)
+    }
+
+    @JavascriptInterface
+    fun updateMetadata(title: String?, artist: String?) {
+        val t = title ?: ""
+        val a = artist ?: ""
+        onMain { controller.updateMetadata(t, a) }
+    }
+
+    @JavascriptInterface
+    fun updatePlayback(playing: Boolean) {
+        onMain { controller.updatePlayback(playing) }
+    }
+
+    /** 播放彻底停止（非暂停）时调用：放弃音频焦点，允许其他应用接管媒体流 */
+    @JavascriptInterface
+    fun abandonFocus() {
+        onMain { controller.abandonFocus() }
+    }
+
+    /** 当前歌词行变化（毫秒级滚动）时调用：推送到原生 MediaSession，供锁屏 / 通知显示 */
+    @JavascriptInterface
+    fun updateLyric(line: String?) {
+        val value = line ?: ""
+        onMain { controller.updateLyric(value) }
+    }
+
+    /**
+     * 播放位置 / 总时长（毫秒）。由前端以低频（约 1s）推送，原生只记录一次基准，
+     * 之后锁屏进度条由系统按 playbackSpeed 自行推算，**不产生持续 IPC**。
+     */
+    @JavascriptInterface
+    fun updateProgress(positionMs: Long, durationMs: Long) {
+        onMain { controller.updateProgress(positionMs, durationMs) }
+    }
+
+    /** 播放列表彻底清空 / 停止时调用：退出前台服务，避免后台常驻耗电 */
+    @JavascriptInterface
+    fun stopForegroundPlayback() {
+        onMain { controller.stopForegroundPlayback() }
+    }
+}
+
+/** 通知与锁屏展示用的轻量状态快照（供 [MediaPlaybackService] 构建通知） */
+data class MediaSnapshot(
+    val title: String = "",
+    val artist: String = "",
+    val lyric: String = "",
+    val playing: Boolean = false,
+    val artwork: Bitmap? = null,
+)
+
+/**
+ * Android 媒体会话 + 音频焦点管理。
+ *
+ * 解决两个核心问题：
+ *  1. 蓝牙耳机 / 线控 / 锁屏控制（[MediaSession]）；
+ *  2. 来电等音频焦点抢占后自动恢复（[AudioManager] + [AudioFocusRequest]）。
+ *
+ * 音频焦点恢复闭环：
+ *  - 开始/恢复播放（updatePlayback(true)）→ requestAudioFocus(AUDIOFOCUS_GAIN)；
+ *  - 短暂停失（来电 AUDIOFOCUS_LOSS_TRANSIENT）→ 暂停并记录 needResume，等待回归；
+ *  - 焦点回归（AUDIOFOCUS_GAIN，通话结束）→ 若 needResume，则恢复播放；
+ *  - 永久丢失（AUDIOFOCUS_LOSS）→ 暂停，不再自动恢复；
+ *  - 暂停（updatePlayback(false)）**不**立即放弃焦点：保留焦点才能在未来来电结束后
+ *    仍能收到 GAIN 并自动恢复，避免"声道/状态无法回落"导致的无法继续播放。
+ *  - 彻底停止（abandonFocus）才释放焦点。
+ *
+ * 兼容性：AudioFocusRequest 需 API 26+，低版本走旧 [AudioManager.requestAudioFocus] 重载。
+ */
+class MediaSessionController(
+    private val context: android.content.Context,
+    private val webView: android.webkit.WebView?,
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private val session: MediaSession = MediaSession(context, "TPlayer")
+    private val audioManager =
+        context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    private var focusRequest: AudioFocusRequest? = null
+    private var hasFocus = false
+    /** 最近一次已知播放态：用于区分"来电打断了正在播放"还是"本就暂停" */
+    private var lastPlaying = false
+    /** 因短暂丢失焦点而暂停，通话结束需自动恢复 */
+    private var needResume = false
+
+    /** 播放进度基准：只在低频推送时更新，系统据此自行推算锁屏进度条 */
+    private var positionMs = 0L
+    private var durationMs = 0L
+
+    /** 通知 / 锁屏状态快照（主线程读写，JS 桥与前台服务均在主线程访问） */
+    @Volatile
+    var snapshot: MediaSnapshot = MediaSnapshot()
+        private set
+
+    /** 供 MediaStyle 通知绑定会话 */
+    val token get() = session.sessionToken
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                // 永久丢失（其他应用长期占用）：暂停且不再自动恢复
+                if (lastPlaying) dispatchToWebView("pause")
+                needResume = false
+                abandonFocus()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                // 短暂丢失（来电 / 其他 App 短暂播放）：暂停，记待恢复
+                if (lastPlaying) {
+                    dispatchToWebView("pause")
+                    needResume = true
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                // 可降音量（导航播报等）：保持播放，由系统压低 STREAM_MUSIC 音量
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                // 焦点回归（通话结束）：若因短暂丢失暂停，则自动恢复
+                if (needResume) {
+                    needResume = false
+                    dispatchToWebView("play")
+                }
+            }
+        }
+    }
+
+    init {
+        session.setFlags(
+            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS,
+        )
+        session.setCallback(MediaCallback(), handler)
+        // 点击锁屏 / 通知里的媒体卡片回到应用
+        val launchIntent = context.packageManager
+            .getLaunchIntentForPackage(context.packageName)
+            ?: Intent(context, MainActivity::class.java)
+        val launch = PendingIntent.getActivity(
+            context,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        session.setSessionActivity(launch)
+        // 会话从创建起保持活跃：过去在 Activity.onStop() 里置 false，
+        // 一到后台锁屏 / 蓝牙控制就消失。是否显示由播放状态决定，而非 Activity 生命周期。
+        session.isActive = true
+        updatePlayback(false)
+        instance = this
+    }
+
+    fun release() {
+        handler.removeCallbacks(degradeForeground)
+        abandonFocus()
+        MediaPlaybackService.stop(context)
+        session.isActive = false
+        session.release()
+        if (instance === this) instance = null
+    }
+
+    // ---- 音频焦点 ----
+
+    fun requestFocus() {
+        if (hasFocus) return
+        val result = if (Build.VERSION.SDK_INT >= 26) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setOnAudioFocusChangeListener(focusListener)
+                .build()
+            focusRequest = req
+            audioManager.requestAudioFocus(req)
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                focusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN,
+            )
+        }
+        hasFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    fun abandonFocus() {
+        if (!hasFocus) return
+        if (Build.VERSION.SDK_INT >= 26) {
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusListener)
+        }
+        hasFocus = false
+        needResume = false
+    }
+
+    // ---- 媒体会话 ----
+
+    /** 缓存最后已知的曲目信息，供前端尚未推送时也能显示正确状态 */
+    private var lastTitle: String = ""
+    private var lastArtist: String = ""
+
+    fun updateMetadata(title: String, artist: String) {
+        lastTitle = title
+        lastArtist = artist
+        snapshot = snapshot.copy(title = title, artist = artist)
+        publishMetadata()
+        MediaPlaybackService.update(context)
+    }
+
+    private fun publishMetadata() {
+        val meta = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, lastTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, lastArtist)
+            .apply {
+                if (snapshot.lyric.isNotEmpty()) {
+                    putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, snapshot.lyric)
+                }
+                if (durationMs > 0) {
+                    putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
+                }
+            }
+            .build()
+        session.setMetadata(meta)
+    }
+
+    /**
+     * 当前歌词行推送到媒体会话元数据。Android 锁屏 / 媒体通知会以
+     * [MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE] 形式展示，实现歌词实时同步。
+     * 保留已缓存的标题 / 艺术家，避免覆盖。
+     */
+    fun updateLyric(line: String) {
+        snapshot = snapshot.copy(lyric = line)
+        publishMetadata()
+        MediaPlaybackService.update(context)
+    }
+
+    private val degradeForeground = Runnable {
+        // 只移除前台态与通知，保留服务实例：恢复播放时无需重新拉起服务，
+        // 也就不会再次触碰 startForegroundService() 的 5s 前台化倒计时。
+        if (!lastPlaying) MediaPlaybackService.demote()
+    }
+
+    fun updatePlayback(playing: Boolean) {
+        handler.removeCallbacks(degradeForeground)
+        lastPlaying = playing
+        // 开始/恢复播放 → 申请焦点；暂停 → 保留焦点（便于来电后自动恢复）
+        if (playing) requestFocus()
+        snapshot = snapshot.copy(playing = playing)
+        publishPlaybackState()
+        if (playing) {
+            MediaPlaybackService.start(context)
+        } else {
+            // 暂停 30s 后放弃前台优先级：MediaSession 仍 active，锁屏/蓝牙控制保留，
+            // 但进程不再以 full foreground 优先级阻止 CPU 深睡。恢复播放会取消该任务。
+            handler.postDelayed(degradeForeground, 30_000L)
+        }
+        MediaPlaybackService.update(context)
+    }
+
+    /**
+     * 低频进度基准（前端约 1s 一次）。
+     *
+     * `setState(state, position, speed, updateTime)` 会让系统按 speed 自行外推当前位置，
+     * 锁屏进度条持续更新却不需要任何持续 IPC，显著优于每 50ms 推一次事件。
+     */
+    fun updateProgress(position: Long, duration: Long) {
+        positionMs = position.coerceAtLeast(0)
+        durationMs = duration.coerceAtLeast(0)
+        publishMetadata()
+        publishPlaybackState()
+    }
+
+    /** 播放列表清空：结束前台服务，避免后台常驻耗电 */
+    fun stopForegroundPlayback() {
+        lastPlaying = false
+        snapshot = snapshot.copy(playing = false)
+        publishPlaybackState()
+        MediaPlaybackService.stop(context)
+        abandonFocus()
+    }
+
+    private fun publishPlaybackState() {
+        val actions =
+            (
+                PlaybackState.ACTION_PLAY or
+                    PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_SKIP_TO_NEXT or
+                    PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+                    PlaybackState.ACTION_STOP or
+                    PlaybackState.ACTION_SEEK_TO
+            ).toLong()
+        val state = if (lastPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        val speed = if (lastPlaying) 1f else 0f
+        val ps = PlaybackState.Builder()
+            .setActions(actions)
+            .setState(state, positionMs, speed, SystemClock.elapsedRealtime())
+            .build()
+        session.setPlaybackState(ps)
+    }
+
+    private inner class MediaCallback : MediaSession.Callback() {
+        override fun onPlay() = dispatchToWebView("play")
+
+        override fun onPause() = dispatchToWebView("pause")
+
+        override fun onStop() = dispatchToWebView("stop")
+
+        override fun onSkipToNext() = dispatchToWebView("next")
+
+        override fun onSkipToPrevious() = dispatchToWebView("previous")
+
+        override fun onSeekTo(pos: Long) = dispatchToWebView("seek:$pos")
+
+        // 音量：蓝牙耳机的硬件音量键经 AVRCP 调整系统 STREAM_MUSIC，由 Android 直接处理，
+        // 无需 app 干预即准确响应；此处不 override onSetVolumeTo，避免低 compileSdk 报错。
+    }
+
+    /** 把线控指令回传前端（detail.action 与 Windows SMTC 同一套语义） */
+    private fun dispatchToWebView(action: String) {
+        val view = webView ?: return
+        // action 仅来自受控常量，不含用户输入；转义以防未来扩展引入注入风险
+        val safe = action.replace(Regex("[^a-zA-Z0-9:-]"), "")
+        val script =
+            "window.dispatchEvent(new CustomEvent('android-media-key',{detail:{action:'$safe'}}))"
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.evaluateJavascript(script, null)
+        } else {
+            view.post { view.evaluateJavascript(script, null) }
+        }
+    }
+
+    companion object {
+        @Volatile
+        var instance: MediaSessionController? = null
+            private set
+
+        /** 供 [MediaPlaybackService] 通知按钮转发；服务与会话同进程，无 IPC 开销 */
+        fun dispatch(action: String) {
+            val controller = instance ?: return
+            // 通知按钮 / 蓝牙线控回到 WebView 时，WebView 可能已销毁；不让回调异常杀进程。
+            val safe: () -> Unit = {
+                runCatching { controller.dispatchToWebView(action) }
+                    .onFailure { Log.w("TPlayerMedia", "dispatch failed", it) }
+                Unit
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) safe()
+            else controller.handler.post(safe)
+        }
+    }
+}

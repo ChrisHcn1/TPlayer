@@ -242,6 +242,18 @@ function onPointerDown(e: PointerEvent): void {
   e.preventDefault()
 }
 
+/** 后台/息屏时停掉 300ms 兜底定时器（它不受 WebView 的 rAF 节流约束） */
+function syncPoll(): void {
+  if (document.visibilityState === 'hidden') {
+    if (poll !== null) {
+      clearInterval(poll)
+      poll = null
+    }
+  } else if (poll === null) {
+    poll = setInterval(schedule, 300)
+  }
+}
+
 onMounted(() => {
   applyRect()
   syncCanvas()
@@ -253,8 +265,8 @@ onMounted(() => {
   window.addEventListener('resize', schedule)
   // 捕获阶段监听所有滚动容器（内容区 / 侧栏），让停靠矩形跟随滚动同步
   document.addEventListener('scroll', schedule, true)
-  // 兜底：切换路由/视图时工具条元素被替换，无需依赖具体事件也能在 300ms 内复位
-  poll = setInterval(schedule, 300)
+  document.addEventListener('visibilitychange', syncPoll)
+  syncPoll()
 })
 
 onBeforeUnmount(() => {
@@ -263,6 +275,7 @@ onBeforeUnmount(() => {
   observer = null
   window.removeEventListener('resize', schedule)
   document.removeEventListener('scroll', schedule, true)
+  document.removeEventListener('visibilitychange', syncPoll)
   if (poll !== null) {
     clearInterval(poll)
     poll = null

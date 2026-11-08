@@ -8,6 +8,7 @@
 import { computed, ref } from 'vue'
 
 import { useLibraryStore } from '../stores/library'
+import { PLATFORM_CAPS } from '../utils/platform'
 import { useTrackActions } from '../composables/useTrackActions'
 import { useTrackSelection } from '../composables/useTrackSelection'
 import ListToolbar from '../components/library/ListToolbar.vue'
@@ -20,6 +21,7 @@ import { t } from '../i18n'
 
 const libraryStore = useLibraryStore()
 const { playTracks } = useTrackActions()
+const caps = PLATFORM_CAPS
 
 const keyword = ref('')
 
@@ -49,6 +51,17 @@ function playAll(): void {
 
 <template>
   <section class="view">
+    <!-- Android：仅在加载 / 扫描时显示状态条；返回主页入口统一由顶栏提供 -->
+    <div
+      v-if="!caps.desktopLayout && (libraryStore.loading || libraryStore.isScanning)"
+      class="songs-mobile-bar"
+    >
+      <span class="songs-mobile-bar__status" role="status" aria-live="polite">
+        <Icon name="loader" :size="16" spin />
+        {{ t('android.ui.loadingTracks') }}
+      </span>
+    </div>
+
     <ListToolbar
       :title="t('nav.songs')"
       :subtitle="t('common.trackCount', { count: displayedTracks.length })"
@@ -95,5 +108,23 @@ function playAll(): void {
   flex-direction: column;
   min-height: 100%;
   color: var(--color-text-primary);
+}
+
+.songs-mobile-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex: 0 0 auto;
+  margin-bottom: var(--space-3);
+  min-width: 0;
+}
+
+.songs-mobile-bar__status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
 }
 </style>

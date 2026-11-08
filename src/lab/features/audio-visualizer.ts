@@ -502,7 +502,7 @@ export function startThumbLoop(canvas: HTMLCanvasElement | null, config: VizConf
   let id = 0
   const loop = () => {
     if (stopped) return
-    drawWith(canvas, config)
+    if (document.visibilityState === 'visible') drawWith(canvas, config)
     id = requestAnimationFrame(loop)
   }
   id = requestAnimationFrame(loop)
@@ -535,7 +535,7 @@ export function useAudioVisualizer() {
     let stopped = false
     const loop = () => {
       if (stopped) return
-      draw(canvas)
+      if (document.visibilityState === 'visible') draw(canvas)
       rafId = requestAnimationFrame(loop)
     }
     if (canvas) void ensureListen().then(() => loop())

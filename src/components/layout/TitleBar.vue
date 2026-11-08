@@ -22,7 +22,7 @@
  *   --color-focus-ring · --font-size-sm/-2xs · --font-weight-semibold · --transition-colors
  */
 import { computed } from 'vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 
 import { useCommandPalette } from '../../composables/useCommandPalette'
@@ -35,9 +35,29 @@ import { windowService } from '../../services/window'
 import { useLibraryStore } from '../../stores/library'
 import SearchBox from '../common/SearchBox.vue'
 import Icon from '../common/Icon.vue'
+import { PLATFORM_CAPS } from '../../utils/platform'
+
+const caps = PLATFORM_CAPS
+/** Android 使用单排大触摸区顶栏；桌面保留完整搜索框与窗口控制 */
+const isMobile = !caps.desktopLayout
 
 const { open: openCommandPalette } = useCommandPalette()
 const { theme, toggleTheme } = useTheme()
+const route = useRoute()
+
+/** 当前页面标题（Android 顶栏随路由变化） */
+const pageTitle = computed(() => resolveNavLabel(String(route.meta.titleKey ?? 'nav.songs')))
+
+/** 是否已在曲库主页：主页不再显示「返回主页」，避免出现两个同语义入口 */
+const isHomeRoute = computed(() => route.name === 'songs')
+
+function goHome(): void {
+  void router.push('/songs')
+}
+
+function goSearch(): void {
+  void router.push('/search')
+}
 
 /**
  * 曲库后台补解析指示器（「后台解析 128/540」）。
@@ -57,8 +77,9 @@ const themeLabel = computed(() =>
   theme.value === 'dark' ? t('settings.themeToLight') : t('settings.themeToDark'),
 )
 
-/** 窗口控制是否渲染：非 Tauri 环境（浏览器调试）不渲染，避免出现无响应按钮（§4.3） */
-const hasWindowControls = computed(() => isTauriRuntime())
+/** 窗口控制是否渲染：仅桌面 Tauri 环境渲染；浏览器调试与 Android 均不渲染
+ *  （Android 无桌面窗口管理概念，相关按钮无意义且会挤压标题栏） */
+const hasWindowControls = computed(() => isTauriRuntime() && caps.windowControls)
 
 function handleSearchQuery(query: string) {
   const keyword = query.trim()
@@ -72,7 +93,7 @@ function handleSearchQuery(query: string) {
  * 落在按钮/链接/输入框/标记 .u-no-drag 的容器上不触发。
  */
 function handleDragMouseDown(event: MouseEvent) {
-  if (event.button !== 0) return
+  if (!caps.windowControls || event.button !== 0) return
   const target = event.target as HTMLElement | null
   if (target?.closest('.u-no-drag, button, a, input, [role="button"]')) return
   void windowService.startDragging()
@@ -80,6 +101,7 @@ function handleDragMouseDown(event: MouseEvent) {
 
 /** 双击标题栏空白处：最大化 / 还原（Windows 惯例） */
 function handleDragDoubleClick(event: MouseEvent) {
+  if (!caps.windowControls) return
   const target = event.target as HTMLElement | null
   if (target?.closest('.u-no-drag, button, a, input, [role="button"]')) return
   void windowService.toggleMaximize()
@@ -88,11 +110,62 @@ function handleDragDoubleClick(event: MouseEvent) {
 
 <template>
   <header
-    class="title-bar u-drag-region"
+    class="title-bar"
+    :class="{ 'title-bar--mobile': isMobile, 'u-drag-region': caps.windowControls }"
     role="banner"
     @mousedown="handleDragMouseDown"
     @dblclick="handleDragDoubleClick"
   >
+    <!-- Android：单排大触摸区，只保留「返回主页 + 搜索 / 主题 / 设置」。
+         系统状态栏避让由外壳的 --app-inset-top 提供，避免与系统图标争热区。 -->
+    <template v-if="isMobile">
+      <div class="title-bar__mobile-left">
+        <!-- 已在主页时不显示「返回主页」，改回品牌标识，避免两个同语义入口 -->
+        <button
+          v-if="!isHomeRoute"
+          type="button"
+          class="title-bar__home"
+          :aria-label="t('android.ui.home')"
+          :title="t('android.ui.homeHint')"
+          @click="goHome"
+        >
+          <Icon name="back" :size="20" />
+          <span>{{ t('android.ui.home') }}</span>
+        </button>
+        <img v-else src="/logo.svg" alt="TPlayer" class="title-bar__mobile-logo" />
+        <span class="title-bar__mobile-title">{{ pageTitle }}</span>
+      </div>
+      <div class="title-bar__mobile-actions">
+        <button
+          type="button"
+          class="title-bar__mobile-btn"
+          :aria-label="t('common.search')"
+          :title="t('common.search')"
+          @click="goSearch"
+        >
+          <Icon name="search" :size="18" />
+        </button>
+        <button
+          type="button"
+          class="title-bar__mobile-btn"
+          :aria-label="themeLabel"
+          :title="themeLabel"
+          @click="toggleTheme()"
+        >
+          <Icon :name="themeIcon" :size="18" />
+        </button>
+        <RouterLink
+          class="title-bar__mobile-btn"
+          to="/settings"
+          :aria-label="resolveNavLabel('nav.settings')"
+          :title="resolveNavLabel('nav.settings')"
+        >
+          <Icon name="settings" :size="18" />
+        </RouterLink>
+      </div>
+    </template>
+
+    <template v-else>
     <!-- 左：Logo + 品牌名 -->
     <div class="title-bar__left">
       <img src="/logo.svg" alt="TPlayer" class="title-bar__logo" />
@@ -112,15 +185,15 @@ function handleDragDoubleClick(event: MouseEvent) {
       role="button"
       :aria-label="t('player.globalSearchHint')"
       :title="t('player.globalSearchHint')"
-      @click="openCommandPalette"
-      @focusin="openCommandPalette"
+      @click="caps.globalShortcuts && openCommandPalette()"
+      @focusin="caps.globalShortcuts && openCommandPalette()"
     >
       <SearchBox
         variant="titlebar"
         :placeholder="t('player.searchPlaceholder')"
         @submit="handleSearchQuery"
       />
-      <span class="title-bar__shortcut" aria-hidden="true">Ctrl K</span>
+      <span v-if="caps.globalShortcuts" class="title-bar__shortcut" aria-hidden="true">Ctrl K</span>
     </div>
 
     <!-- 右：主题切换 + 设置 + 窗口控制（可交互区域，需排除窗口拖拽）。
@@ -170,6 +243,7 @@ function handleDragDoubleClick(event: MouseEvent) {
         </button>
       </template>
     </div>
+    </template>
   </header>
 </template>
 
@@ -294,8 +368,92 @@ function handleDragDoubleClick(event: MouseEvent) {
   height: var(--size-icon-sm);
 }
 
+/* ---- Android 顶栏：单排、40px 以上触摸区、不放置桌面搜索框与窗口控制 ---- */
+.title-bar--mobile {
+  gap: var(--space-2);
+  padding: 0 var(--space-2);
+}
+
+.title-bar__mobile-left,
+.title-bar__mobile-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.title-bar__mobile-left {
+  flex: 1 1 auto;
+}
+
+.title-bar__mobile-actions {
+  flex: 0 0 auto;
+}
+
+.title-bar__home {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  min-height: 40px;
+  padding: 0 var(--space-2);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-hover);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-full);
+  cursor: pointer;
+}
+
+.title-bar__home:active {
+  background-color: var(--color-bg-selected);
+}
+
+.title-bar__mobile-logo {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+}
+
+.title-bar__mobile-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title-bar__mobile-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  color: var(--color-text-secondary);
+  background-color: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  text-decoration: none;
+  transition: var(--transition-colors);
+}
+
+.title-bar__mobile-btn:active {
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-hover);
+}
+
+.title-bar__mobile-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--color-focus-ring);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .title-bar__btn {
+  .title-bar__btn,
+  .title-bar__mobile-btn {
     transition: none;
   }
 }

@@ -1,4 +1,32 @@
 {
+  "android": {
+    "library": {
+      "dirTitle": "System music folders",
+      "dirDesc": "Grant access to music folders with the Android system picker. Audio files are mirrored into app-private storage before indexing; removing a folder revokes the permission and clears its mirror.",
+      "pickTree": "Choose music folder",
+      "picked": "Added {name} with {count} audio files",
+      "syncFailed": "Failed to sync system folders: ",
+      "syncing": "Syncing system folders…",
+      "syncingHint": "The first import mirrors audio into app-private storage. Large libraries may take a few minutes — please keep the app in the foreground.",
+      "scanning": "Building library…",
+      "scanProgress": "Processed {processed} / {total}",
+      "pickFailed": "Could not add folder: ",
+      "syncInProgress": "Another folder sync is in progress, please try again shortly"
+    },
+    "decode": {
+      "title": "Built-in lossless decoding",
+      "desc": "An audio decoder is built into the app. The formats below play directly with no setup and no third-party decoder packs; multichannel lossless tracks are downmixed to stereo.",
+      "failed": "The built-in decoder could not open this file. Check that it is intact and in a supported format",
+      "unsupported": "This format is not supported by the built-in decoder"
+    },
+    "ui": {
+      "home": "Back to library",
+      "homeHint": "Go to the library home; the system back gesture works too",
+      "playbackOptions": "Playback options",
+      "backToOptions": "Back to playback options",
+      "loadingTracks": "Loading tracks…"
+    }
+  },
   "nav": {
     "group": {
       "library": "Library",
@@ -560,7 +588,46 @@
       "audioVisualizer": {
         "name": "Audio Visualizer",
         "description": "Real-time spectrum/waveform rendering, adapts to audio sources"
+      },
+      "touchUi": {
+        "name": "Touch UI (mobile)",
+        "description": "A touch-first layout for phones and tablets: bottom navigation, a floating mini player and a full-screen now-playing page. The original UI stays available and can be restored at any time"
       }
+    },
+    "touchUi": {
+      "navMore": "More",
+      "navHome": "Home",
+      "librarySection": "Library",
+      "toolsSection": "Tools",
+      "settingsSection": "Settings",
+      "allFunctions": "All features",
+      "allFunctionsHint": "Every page and feature from the original UI is available here",
+      "searchHint": "Search tracks, albums and artists",
+      "openPlayer": "Open now playing",
+      "closePlayer": "Close now playing",
+      "nothingPlaying": "Nothing is playing yet",
+      "nothingPlayingHint": "Pick a track from your library to start listening",
+      "miniPlay": "Play",
+      "miniPause": "Pause",
+      "miniNext": "Next track",
+      "expandHint": "Tap to open now playing, swipe up for more actions",
+      "swipeHint": "Swipe down to close",
+      "queueAndLyrics": "Queue & lyrics",
+      "playbackTools": "Playback tools",
+      "appearance": "Appearance",
+      "themeToggle": "Toggle light / dark",
+      "coverView": "Full-screen cover",
+      "trackInfo": "Track info",
+      "stats": "Listening report",
+      "compareTip": "This is the experimental touch UI. Go to Settings → Lab to turn it off and return to the original UI",
+      "moreSheetClose": "Close panel",
+      "tabletNavLabel": "Main navigation",
+      "tabLibrary": "Library",
+      "tabSearch": "Search",
+      "tabPlayer": "Player",
+      "tabMore": "More",
+      "backToClassic": "Return to original UI",
+      "backToClassicHint": "Turn off this lab feature and restore the original UI"
     },
     "audioVisualizer": {
       "desc": "When enabled, renders audio spectrum/waveform in real time, adapting to sources.",
@@ -945,6 +1012,7 @@
     "needsDeps": "This track requires decoder components. Preparing in the background; it will play automatically when ready.",
     "depsLoadFailed": "Failed to load decoder components; this track cannot be played.",
     "fallbackFailed": "Fallback decoding failed; this track cannot be played.",
+    "fileTooLarge": "This file exceeds the mobile whole-file decoding limit. Use a shorter track or convert it to FLAC.",
     "channelError": "Fallback playback channel error",
     "startFailed": "Fallback playback failed to start"
   },

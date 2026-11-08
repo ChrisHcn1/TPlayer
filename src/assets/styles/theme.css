@@ -167,6 +167,15 @@
   --size-icon-lg: 24px;
   --size-control-h: 32px;
   --size-control-h-lg: 40px;
+
+  /* Android 系统栏避让：由 services/androidInsets.ts 用原生 insets 覆写。
+     原生插件不可用时至少保留状态栏高度兜底，避免顶部按钮被系统图标压住。 */
+  --app-inset-top: max(env(safe-area-inset-top, 0px), 24px);
+  --app-inset-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
+  --app-inset-left: env(safe-area-inset-left, 0px);
+  --app-inset-right: env(safe-area-inset-right, 0px);
+  /* 播放条高度供 Teleport 到 body 的辅助面板定位（与 .app-shell--mobile 保持一致） */
+  --app-playerbar-h: 160px;
   --size-scrollbar: 10px;
 
   /* ---- 层叠 ---- */
@@ -279,6 +288,45 @@
     --duration-slower: 1ms;
     --transition-transform: none;
     --transition-opacity: none;
+  }
+}
+
+/* ---- 响应式：手机 / 平板（视口断点，覆盖桌面默认尺寸） ----
+   项目另有基于 data-layout 的容器断点机制（DESIGN §2.8），但当前未由 JS 驱动；
+   这里用视口 @media 直接适配，与 TitleBar 现有做法一致，保证 Android 手机 / 平板
+   不沿用 Windows 桌面尺寸、避免五区 Grid 被侧栏 + 面板挤爆、元素重叠与无法操作。 */
+@media (max-width: 1024px) {
+  :root {
+    /* 窄屏（含平板）强制侧栏折叠，把空间让给内容区 */
+    --size-sidebar-w: var(--size-sidebar-collapsed);
+    --size-titlebar-h: 44px;
+    --size-playerbar-h: 84px;
+  }
+}
+
+/* 手机：关闭右面板（避免挤压内容），并进一步收紧播放条高度 */
+@media (max-width: 768px) {
+  :root {
+    --size-panel-w: 0px;
+    --size-playerbar-h: 88px;
+  }
+}
+
+@media (max-width: 640px) {
+  :root {
+    --size-toolbar-h: 52px;
+    --size-titlebar-h: 44px;
+  }
+}
+
+/* 小屏手机：放大基础字号与行高，提升列表 / 正文的阅读理解（刻意不动 --size-row-h，
+   该 token 由虚拟滚动按挂载时读取并写入 item-size，改它会导致行高与 item-size 错位）。 */
+@media (max-width: 480px) {
+  :root {
+    --font-size-sm: 14px;
+    --line-height-sm: 21px;
+    --font-size-xs: 13px;
+    --line-height-xs: 19px;
   }
 }
 

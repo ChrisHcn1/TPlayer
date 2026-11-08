@@ -101,8 +101,16 @@ function onContextMenu(album: Album, event: MouseEvent): void {
 
 .media-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
-  gap: var(--space-2);
+  grid-template-columns: repeat(auto-fill, minmax(var(--size-card-min, 168px), 1fr));
+  gap: var(--space-3);
   padding: var(--space-2) 0 var(--space-6);
+}
+
+/* 小屏手机：收窄卡片最小宽度并收紧间距，保证至少两列网格 */
+@media (max-width: 480px) {
+  .media-grid {
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+    gap: var(--space-2);
+  }
 }
 </style>

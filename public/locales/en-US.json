@@ -534,7 +534,46 @@
       "cueSacdConvert": {
         "name": "CUE/SACD Track Splitting",
         "description": "Split a full album or disc image into individual tracks for easier playback and management"
+      },
+      "touchUi": {
+        "name": "Touch UI (mobile)",
+        "description": "A touch-first layout for phones and tablets: bottom navigation, a floating mini player and a full-screen now-playing page. The original UI stays available and can be restored at any time"
       }
+    },
+    "touchUi": {
+      "navMore": "More",
+      "navHome": "Home",
+      "librarySection": "Library",
+      "toolsSection": "Tools",
+      "settingsSection": "Settings",
+      "allFunctions": "All features",
+      "allFunctionsHint": "Every page and feature from the original UI is available here",
+      "searchHint": "Search tracks, albums and artists",
+      "openPlayer": "Open now playing",
+      "closePlayer": "Close now playing",
+      "nothingPlaying": "Nothing is playing yet",
+      "nothingPlayingHint": "Pick a track from your library to start listening",
+      "miniPlay": "Play",
+      "miniPause": "Pause",
+      "miniNext": "Next track",
+      "expandHint": "Tap to open now playing, swipe up for more actions",
+      "swipeHint": "Swipe down to close",
+      "queueAndLyrics": "Queue & lyrics",
+      "playbackTools": "Playback tools",
+      "appearance": "Appearance",
+      "themeToggle": "Toggle light / dark",
+      "coverView": "Full-screen cover",
+      "trackInfo": "Track info",
+      "stats": "Listening report",
+      "compareTip": "This is the experimental touch UI. Go to Settings → Lab to turn it off and return to the original UI",
+      "moreSheetClose": "Close panel",
+      "tabletNavLabel": "Main navigation",
+      "tabLibrary": "Library",
+      "tabSearch": "Search",
+      "tabPlayer": "Player",
+      "tabMore": "More",
+      "backToClassic": "Return to original UI",
+      "backToClassicHint": "Turn off this lab feature and restore the original UI"
     },
     "wallpaper": {
       "title": "Custom Wallpaper",

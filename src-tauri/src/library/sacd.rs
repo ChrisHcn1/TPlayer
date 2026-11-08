@@ -865,6 +865,7 @@ fn read_u16_be(buf: &[u8], off: usize) -> u16 {
 /// 用于缓存自校验：v6 起抽取按真实音频包组装，载荷长度**无法预先精确预测**，
 /// 故不再与 `exported_dsf_len` 的估算值比对，而是校验「文件实际大小 == 其自身 DSF 头
 /// 声明的大小」，既准确又只需读 20 字节。
+#[cfg(not(target_os = "android"))]
 pub(crate) fn dsf_declared_file_size(path: &Path) -> Option<u64> {
     use std::io::Read;
     let mut f = File::open(path).ok()?;

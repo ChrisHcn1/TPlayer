@@ -31,7 +31,7 @@ import { CompatCache } from './cache'
 import { Telemetry } from './telemetry'
 import { FallbackPlayer } from './fallback-player'
 import { detectFormat, isNativePlayable } from './magic'
-import { validateWavHeader } from './decoders'
+import { looksLikeWhiteNoise, readWavInfo, validateWavHeader } from './decoders'
 import { useToastStore } from '../../stores/toast'
 import { t } from '../../i18n'
 import type { CompatConfig, DecodeResponse, TrackMeta } from './types'
@@ -73,6 +73,11 @@ export async function computeDurationFromWav(
   fallbackChannels?: number,
 ): Promise<number> {
   const ab = wav instanceof Blob ? await wav.arrayBuffer() : wav
+  // 标准产物按真实 fmt/data chunk 解析（chunk 顺序可变，不能用固定偏移 22/24/40）
+  const info = readWavInfo(ab)
+  if (info) {
+    return Math.round((info.dataSize / 2 / info.channels / info.sampleRate) * 1000)
+  }
   try {
     const dv = new DataView(ab)
     const channels = dv.getUint16(22, true) || fallbackChannels || 2
@@ -169,12 +174,25 @@ export class CompatPlayer implements IPlayer {
     this.worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
     this.worker.onmessage = (e: MessageEvent<DecodeResponse>) => {
       const res = e.data
-      if (res.preloaded) {
-        this.ffmpegReady = true
+      if (res.preloaded !== undefined) {
         const pa = this.pendingAuto
         this.pendingAuto = null
-        // core 就绪：自动切播先前因 core 未就绪而被延后的曲目
-        if (pa) void this.runFallback(pa.trackId, pa.meta)
+        if (res.preloaded && res.ok) {
+          this.ffmpegReady = true
+          // core 就绪：自动切播先前因 core 未就绪而被延后的曲目
+          if (pa) void this.runFallback(pa.trackId, pa.meta)
+        } else {
+          // 预热失败：明确报错并把后端从 stage_compat 的 Loading 态拉出来，
+          // 否则「正在后台准备」永不消失、也没有任何失败提示。
+          this.ffmpegReady = false
+          if (pa) {
+            this.dispatch({
+              type: 'error',
+              payload: { message: t('compat.depsLoadFailed'), trackId: pa.trackId },
+            })
+            void this.base.stop().catch(() => {})
+          }
+        }
         return
       }
       const resolve = this.pending.get(res.trackId)
@@ -224,6 +242,13 @@ export class CompatPlayer implements IPlayer {
   }
 
   private dispatch(e: PlaybackEvent): void {
+    // 任一失败结算都要把后端从 stage_compat 的 Loading 态拉出来：
+    // 该状态无超时、无自愈，仅靠一次性 compat-play 事件驱动，失败后 UI 会永久停在
+    // 「正在后台准备」。统一在此兜底，覆盖预热失败 / worker.onerror / 空闲回收三条路径。
+    if (e.type === 'error' && this.pendingAuto) {
+      this.pendingAuto = null
+      void this.base.stop().catch(() => {})
+    }
     this.listeners.forEach((l) => l(e))
   }
 
@@ -347,11 +372,13 @@ export class CompatPlayer implements IPlayer {
     compatLog('[compat] playCompat fallback ok=', ok, '→', trackId)
     if (!ok) {
       // L1/L2 解码失败：置错误态。不回退 base.play——原生对该格式必败，
-      // 且会再次触发 stage_compat → compat-play 接管回环
+      // 且会再次触发 stage_compat → compat-play 接管回环。
+      // 主动 stop 让后端 Loading 落回 Stopped，避免「正在后台准备」残留。
       this.dispatch({
         type: 'error',
         payload: { message: t('compat.fallbackFailed'), trackId },
       })
+      void this.base.stop().catch(() => {})
     }
   }
 
@@ -402,7 +429,14 @@ export class CompatPlayer implements IPlayer {
       let channels = 0
       let durationMs = 0
 
-      if (cached) {
+      // 缓存是「旧版本或漏检时写入的白噪 WAV」唯一绕过校验的路径：命中缓存
+      // 也必须先做与实时解码同样的头校验 + 内容级白噪复核。
+      const cachedRaw = cached ? await cached.wav.arrayBuffer() : null
+      const cachedValid =
+        cachedRaw !== null &&
+        validateWavHeader(cachedRaw) !== null &&
+        !looksLikeWhiteNoise(cachedRaw)
+      if (cached && cachedRaw && cachedValid) {
         blob = cached.wav
         sampleRate = cached.sampleRate
         channels = cached.channels
@@ -429,9 +463,11 @@ export class CompatPlayer implements IPlayer {
         // 白噪音防护（E）：解码产出的 WAV 必须是合法 16-bit PCM，否则视为解码失败，
         // 绝不把畸形/非 PCM 数据交给 <audio> 播放（避免噪声甚至卡死）。
         const v = validateWavHeader(res.wav)
-        if (!v) {
+        if (!v || looksLikeWhiteNoise(res.wav)) {
+          // 头合法但内容是宽带白噪（L1 误判压缩流 / L2 异常产物）同样拒绝，
+          // 绝不把噪声交给 <audio>；worker 侧已优先降级到 L2 重解。
           this.telemetry.record(
-            this.sample(trackId, false, res.level, start, 'WAV 产出校验失败（非 PCM/参数非法）'),
+            this.sample(trackId, false, res.level, start, 'WAV 产出校验失败（非 PCM/参数非法/白噪）'),
           )
           return false
         }
@@ -536,7 +572,13 @@ export class CompatPlayer implements IPlayer {
       if (!bytes || bytes.byteLength === 0) return null
       return bytes
     } catch (err) {
-      compatLog('[compat] readBytes failed:', typeof err === 'string' ? err : JSON.stringify(err))
+      const raw = typeof err === 'string' ? err : JSON.stringify(err)
+      compatLog('[compat] readBytes failed:', raw)
+      // 稳定错误码：整文件兜底解码有内存上限，超限必须说明原因，
+      // 否则用户只看到笼统的「解码失败」，且容易误以为是格式不支持。
+      if (raw.includes('COMPAT_FILE_TOO_LARGE')) {
+        useToastStore().error(t('compat.fileTooLarge'))
+      }
       return null
     }
   }

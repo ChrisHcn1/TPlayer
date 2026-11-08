@@ -38,7 +38,20 @@ const DTS_SYNC_WORDS: number[] = [
   0xe8001fff, // 14-bit little-endian
   0x0180fe7f, // 16-bit little-endian
   0x64582025, // DTS-HD（XLL / 扩展子流 "dX %"）
+  0xfe7f0180, // 16-bit LE 变体（与 Rust 侧 needs_compat_container 表一致）
+  0x1fffe800, // 14-bit BE 变体
 ]
+
+/** WAV 容器内封装压缩流的魔数 → 真实格式（命中后不得走 L1 的 PCM 直读） */
+const WRAPPED_MAGICS: Record<string, DetectedFormat> = {
+  wvpk: { kind: 'wv', description: 'WAV 容器封装 WavPack' },
+  'MAC ': { kind: 'ape', description: "WAV 容器封装 Monkey's Audio" },
+  fLaC: { kind: 'flac', description: 'WAV 容器封装 FLAC' },
+  tBaK: { kind: 'tak', description: 'WAV 容器封装 TAK' },
+  TTA1: { kind: 'tta', description: 'WAV 容器封装 TTA' },
+  'DTS ': { kind: 'dts', description: 'WAV 容器封装 DTS' },
+  OggS: { kind: 'ogg', description: 'WAV 容器封装 Ogg' },
+}
 
 /** offset 处 4 字节是否命中 DTS 同步字表 */
 function isDtsSync(bytes: Uint8Array, offset: number): boolean {
@@ -68,9 +81,9 @@ function riffDataOffset(bytes: Uint8Array): number | null {
   return null
 }
 
-/** data chunk 起始小窗口内扫描 DTS 同步字（容忍极端帧对齐偏移） */
+/** data chunk 起始 1KB 内扫描 DTS 同步字（容忍封装器填充与帧对齐偏移） */
 function dataStartsWithDts(bytes: Uint8Array, dataOffset: number): boolean {
-  const end = Math.min(bytes.length, dataOffset + 16)
+  const end = Math.min(bytes.length, dataOffset + 1024)
   for (let i = dataOffset; i + 4 <= end; i++) {
     if (isDtsSync(bytes, i)) return true
   }
@@ -97,8 +110,12 @@ export function detectFormat(buffer: ArrayBuffer): DetectedFormat {
       if (dataStartsWithDts(bytes, dataOff)) {
         return { kind: 'dts', description: 'WAV 容器封装 DTS (DTS-in-WAV)' }
       }
-      if (ascii(bytes, dataOff, 4) === 'wvpk') {
-        return { kind: 'wv', description: 'WAV 容器封装 WavPack' }
+      // 压缩流魔数不一定紧贴 data 起点：1KB 内全窗口扫描，命中即按真实编码返回，
+      // 避免后续 L1 把压缩比特流按 PCM 直读成白噪音。
+      const end = Math.min(n - 4, dataOff + 1024)
+      for (let i = dataOff; i <= end; i++) {
+        const wrapped = WRAPPED_MAGICS[ascii(bytes, i, 4)]
+        if (wrapped) return wrapped
       }
     }
     if (form === 'WAVE') return { kind: 'wav', description: 'WAV (RIFF/WAVE)' }

@@ -405,11 +405,14 @@ function isDtsSync(bytes: Uint8Array, off: number): boolean {
     const b = bytes[i + 1]
     const c = bytes[i + 2]
     const d = bytes[i + 3]
-    // 16-bit BE 0x7FFE8001 / LE 0xFE7F0180；14-bit BE 0x1FFFE800 / LE 0xFF1F00E8
-    if (a === 0x7f && b === 0xfe && c === 0x80 && d === 0x01) return true
-    if (a === 0xfe && b === 0x7f && c === 0x01 && d === 0x80) return true
-    if (a === 0x1f && b === 0xff && c === 0xe8 && d === 0x00) return true
-    if (a === 0xff && b === 0x1f && c === 0x00 && d === 0xe8) return true
+    // 与 Rust needs_compat_container / magic.ts 同一张 7 项表
+    if (a === 0x7f && b === 0xfe && c === 0x80 && d === 0x01) return true // 0x7FFE8001
+    if (a === 0xff && b === 0x1f && c === 0x00 && d === 0xe8) return true // 0xFF1F00E8
+    if (a === 0xe8 && b === 0x00 && c === 0x1f && d === 0xff) return true // 0xE8001FFF
+    if (a === 0x01 && b === 0x80 && c === 0xfe && d === 0x7f) return true // 0x0180FE7F
+    if (a === 0x64 && b === 0x58 && c === 0x20 && d === 0x25) return true // 0x64582025 DTS-HD
+    if (a === 0xfe && b === 0x7f && c === 0x01 && d === 0x80) return true // 0xFE7F0180
+    if (a === 0x1f && b === 0xff && c === 0xe8 && d === 0x00) return true // 0x1FFFE800
   }
   return false
 }
@@ -431,13 +434,16 @@ export function decodeWavL1(buffer: ArrayBuffer): {
   try {
     switch (format.formatTag) {
       case 0x0001: {
-        // 「假 PCM」防护：DTS 等压缩流常封装在 WAV 里却把 fmt.wFormatTag 标成 PCM。
-        // 若 data 块开头是 DTS 同步字，L1 无法处理，返回 null 交 L2（FFmpeg）解码。
-        const dtsHit = isDtsSync(bytes, dataOffset)
-        if (dtsHit) return null
+        // 「假 PCM」防护：DTS / WavPack / APE 等压缩流常封装在 WAV 里却把
+        // fmt.wFormatTag 标成 PCM。直提会输出宽带白噪音，必须交 L2 解码。
+        if (isCompressedPayload(bytes, dataOffset)) return null
         // PCM（8/16/24/32-bit 整数）
         const pcm = decodePcm(view, format, dataOffset, dataLength)
-        return pcm ? { pcm, sampleRate: format.sampleRate, channels: format.channels } : null
+        if (!pcm) return null
+        // 内容级复核：若结果仍呈白噪（伪装流魔数未命中 / 数据损坏），
+        // 交 L2 重解，绝不把噪声送给 <audio>。
+        if (pcmLooksLikeWhiteNoise(pcm, format.channels)) return null
+        return { pcm, sampleRate: format.sampleRate, channels: format.channels }
       }
       case 0x0003: {
         // 32-bit IEEE float PCM（常见于 DAW 导出 / 高保真 WAV）
@@ -475,20 +481,111 @@ export function decodeWavL1(buffer: ArrayBuffer): {
  * - 校验声道数 ∈ [1,8]、采样率 ∈ (0, 384000]、data 长度 > 0 且未越界。
  * 返回解析到的元信息；任一不合法返回 null（调用方据此拒绝播放，绝不输出噪声）。
  */
-export function validateWavHeader(buffer: ArrayBuffer): {
+export interface WavInfo {
   channels: number
   sampleRate: number
+  bitsPerSample: number
+  dataOffset: number
   dataSize: number
-} | null {
+}
+
+/**
+ * 严格解析本管线产出的标准 16-bit PCM WAV。
+ * 除容器合法性外还校验位深与块对齐：24/32-bit 或块对齐不符的产物若被
+ * `<audio>` 按 16-bit 立体声解释，会直接表现为宽带白噪音。
+ */
+export function readWavInfo(buffer: ArrayBuffer): WavInfo | null {
   const wav = scanWav(buffer)
   if (!wav) return null
   const { format, dataOffset, dataLength } = wav
   if (format.formatTag !== 0x0001) return null // 非 PCM：绝不当 PCM 播放
   if (format.channels < 1 || format.channels > 8) return null
   if (format.sampleRate <= 0 || format.sampleRate > 384000) return null
-  if (dataLength <= 0) return null
-  if (dataOffset + dataLength > buffer.byteLength) return null
-  return { channels: format.channels, sampleRate: format.sampleRate, dataSize: dataLength }
+  if (format.bitsPerSample !== 16) return null
+  if (format.blockAlign !== format.channels * 2) return null
+  if (dataLength <= 0 || dataOffset + dataLength > buffer.byteLength) return null
+  if (dataLength % format.blockAlign !== 0) return null
+  return {
+    channels: format.channels,
+    sampleRate: format.sampleRate,
+    bitsPerSample: 16,
+    dataOffset,
+    dataSize: dataLength,
+  }
+}
+
+export function validateWavHeader(buffer: ArrayBuffer): {
+  channels: number
+  sampleRate: number
+  dataSize: number
+} | null {
+  const info = readWavInfo(buffer)
+  return info
+    ? { channels: info.channels, sampleRate: info.sampleRate, dataSize: info.dataSize }
+    : null
+}
+
+/**
+ * 相邻样本差分能量比：按声道分别计算，避免 L/R 差异干扰。
+ * 440Hz 正弦 ≈0.004，正常音乐一般 <1.0，宽带白噪音 ≈2.0。
+ * 只在信号足够响（rms>700，约 2% FS）时判定，静音/极轻段落不误报。
+ */
+function noiseScore(pcm: Int16Array, channels: number): boolean {
+  const frames = Math.min(Math.floor(pcm.length / channels), 32768)
+  if (frames < 256) return false
+  let sumSq = 0
+  let sumDiff = 0
+  let count = 0
+  const prev = new Array<number>(channels).fill(0)
+  for (let f = 0; f < frames; f++) {
+    for (let c = 0; c < channels; c++) {
+      const x = pcm[f * channels + c]
+      sumSq += x * x
+      if (f > 0) {
+        const d = x - prev[c]
+        sumDiff += d * d
+      }
+      prev[c] = x
+      count++
+    }
+  }
+  const rms = Math.sqrt(sumSq / count)
+  if (rms < 700) return false
+  return sumDiff / (sumSq + 1e-9) > 1.55
+}
+
+/** 对 L1 解码出的原始 PCM 做内容级白噪检测（无需先封装 WAV） */
+export function pcmLooksLikeWhiteNoise(pcm: Int16Array, channels: number): boolean {
+  return noiseScore(pcm, channels)
+}
+
+/** 对最终 WAV 产物做内容级白噪检测，作为送进 `<audio>` 之前的最后一道闸 */
+export function looksLikeWhiteNoise(buffer: ArrayBuffer): boolean {
+  const info = readWavInfo(buffer)
+  if (!info) return false
+  const n = Math.min(info.dataSize / 2, 65536)
+  const view = new DataView(buffer)
+  const pcm = new Int16Array(n)
+  for (let i = 0; i < n; i++) {
+    pcm[i] = view.getInt16(info.dataOffset + i * 2, true)
+  }
+  return noiseScore(pcm, info.channels)
+}
+
+/** data 负载开头是否为压缩流（DTS 之外的 APE/WavPack/FLAC/TAK/TTA/ADTS 等） */
+function isCompressedPayload(bytes: Uint8Array, off: number): boolean {
+  if (isDtsSync(bytes, off)) return true
+  const MAGICS = [
+    'wvpk', 'MAC ', 'fLaC', 'tBaK', 'TTA1', 'OggS', 'DTS ', 'MPCK', 'ID3', 'DSD ', 'FRM8',
+  ]
+  // 封装器可能在压缩流前填充/对齐：在 data 起始 1KB 内全窗口扫描，
+  // 旧实现只查起点 4 字节，漏检即把压缩比特流当 PCM 直读 → 宽带白噪音。
+  const end = Math.min(bytes.length - 4, off + 1024)
+  for (let i = off; i <= end; i++) {
+    const tag = String.fromCharCode(bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3])
+    if (MAGICS.includes(tag)) return true
+  }
+  return bytes[off] === 0xff && (bytes[off + 1] & 0xf0) === 0xf0
 }
 
 /** 判断 L1 是否能处理某检测格式（仅 WAV 容器走 L1；其余交 L2） */

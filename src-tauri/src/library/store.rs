@@ -2165,6 +2165,8 @@ mod tests {
             sacd_dsd_rate: None,
             metadata_pending: false,
             iso_placeholder: false,
+            codec: None,
+            codec_profile: None,
         };
         store.apply_scan(&[track], &[]).expect("apply_scan");
 

@@ -36,12 +36,17 @@ macro_rules! sdbg {
 pub(crate) static ENHANCED_METADATA: AtomicBool = AtomicBool::new(false);
 
 /// 扫描支持的扩展名（索引范围 ≥ 播放范围：dsd/dts/ape 等可入库展示，
-/// 播放时若引擎无法解码会以明确错误事件反馈）
+/// 播放时若引擎无法解码会以明确错误事件反馈）。
+///
+/// 与 [crate::player::builtin::BUILTIN_EXT] 对齐：过去漏了 wave/caf/mp4/mkv/webm，
+/// 这些格式明明能由内置解码器播放，却因扫描不收录而根本进不了曲库。
+/// 后半段为需 FFmpeg.wasm 兜底的冷门无损格式，随包 core 已含对应解码器。
 pub(crate) const SUPPORTED_EXT: &[&str] = &[
-    // 可直接解码播放（rodio/symphonia）
-    "mp3", "flac", "wav", "ogg", "oga", "opus", "aac", "m4a",
-    // 可索引（lofty 读取标签或回退文件名），播放需后续解码后端
-    "wma", "aif", "aiff", "ape", "wv", "tta", "tak", "dsf", "dff", "dts",
+    // 可直接解码播放（symphonia 内置 / 桌面 rodio + ffmpeg）
+    "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "aac", "m4a", "mp4",
+    "aif", "aiff", "caf", "mkv", "webm",
+    // 可索引（lofty 读取标签或回退文件名），播放走 FFmpeg.wasm 兜底
+    "wma", "ape", "wv", "tta", "tak", "dsf", "dff", "dts", "thd", "mlp",
 ];
 
 /// 增量扫描结果
@@ -223,12 +228,21 @@ pub(crate) fn list_cue_files(dir: &Path) -> Vec<PathBuf> {
 /// 递归发现目录下所有 .iso 文件（用于 SACD ISO 分轨；Release 也启用，不限 debug）。
 /// 普通音频 parse_track 误入库；其中能成功解析为 SACD 的才进一步拆出虚拟分轨，
 /// 非 SACD 镜像（系统盘 / 游戏 ISO）静默忽略。
-#[cfg(target_os = "linux")]
+///
+/// **Android 端已明确放弃 SACD ISO 支持**：分区存储下整盘 ISO 需镜像到内部存储
+/// （动辄数 GB）才能读取，且引擎层本就返回 DECODE_UNSUPPORTED。这里直接返回空，
+/// 避免扫描阶段白白递归遍历大 ISO、生成永远无法播放的占位轨。桌面端行为不变。
+#[cfg(target_os = "android")]
+fn discover_sacd_files(_root: &Path) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
 fn discover_sacd_files(root: &Path) -> Vec<PathBuf> {
     without_junk(super::scan_linux::discover_files_checked(root, &["iso"]).files)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn discover_sacd_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -541,6 +555,14 @@ pub(crate) fn parse_track(path: &Path) -> Option<Track> {
     // 专辑稳定 ID 与 Album 聚合同规则（主艺术家 = artists[0]）
     let first_artist = artists.first().map(String::as_str).unwrap_or("");
     let album_id = Some(album_id_of(&album, first_artist));
+
+    // 过滤过短曲目（通知音 / 提示音等，时长 < 10s）：不进入播放列表，避免干扰连播。
+    // 仅当时长已被探明（>0）时过滤；未知时长的格式（duration=0）保持原样，
+    // 待 ffprobe 兜底探测后再判定，避免误删正常短曲。
+    if duration > 0.0 && duration < 10.0 {
+        eprintln!("[scan] 跳过过短音频(<10s): {}", path.display());
+        return None;
+    }
 
     Some(Track {
         id,
@@ -1310,7 +1332,11 @@ pub(crate) fn collect_import_tracks(paths: &[PathBuf]) -> Vec<Track> {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_lowercase());
             match ext.as_deref() {
+                // Android 端放弃 SACD ISO：单文件导入也不再解析
+                #[cfg(not(target_os = "android"))]
                 Some("iso") => iso.push(raw.clone()),
+                #[cfg(target_os = "android")]
+                Some("iso") => {}
                 Some("cue") => {
                     cue.push(raw.clone());
                 }

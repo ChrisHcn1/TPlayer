@@ -108,44 +108,88 @@ onBeforeUnmount(cancelTimer)
 <style scoped>
 .list-toolbar {
   display: flex;
+  /* 空间不足时筛选区整体换到第二行，而不是与主操作区互相挤压 */
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  column-gap: var(--space-4);
+  row-gap: var(--space-3);
   min-height: var(--size-toolbar-h);
   padding: var(--space-2) var(--space-5);
+  /* 以工具条自身（即内容区）宽度为响应基准：窗口最小 960px，但侧栏 + 右面板
+     展开后内容区可能仅 400px，基于视口的 @media 无法覆盖这种「窗口没变小、
+     内容区变窄」的场景，而容器查询可以。 */
+  container-type: inline-size;
 }
 
 .list-toolbar__left {
   display: flex;
   align-items: center;
   gap: var(--space-3);
+  /* 基础宽度足够容纳标题 / 副标题 / 主操作按钮；可伸展但不允许被压到重叠 */
+  flex: 1 1 280px;
   min-width: 0;
 }
 
 .list-toolbar__title {
+  flex: 0 1 auto;
+  min-width: 0;
   margin: 0;
+  overflow: hidden;
   font-size: var(--font-size-xl);
   font-weight: var(--font-weight-semibold);
   color: var(--color-text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .list-toolbar__subtitle {
   flex: 0 0 auto;
   font-size: var(--font-size-sm);
   color: var(--color-text-tertiary);
+  white-space: nowrap;
 }
 
 .list-toolbar__actions {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  flex: 0 0 auto;
   margin-left: var(--space-2);
 }
 
 .list-toolbar__right {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-2);
-  flex: 0 0 auto;
+  /* 可收缩，但设最小宽度避免搜索框被压没 */
+  flex: 0 1 260px;
+  min-width: 200px;
+}
+
+/* 窄内容区：两区各占一整行，搜索框铺满，彻底消除横向争位与点击区域冲突。
+   用 @container 而非 @media —— 判定基准是内容区而非视口，因此右面板 / 侧栏
+   展开导致内容区变窄时同样生效（手机 / 平板 / 桌面窄窗均统一处理）。 */
+@container (max-width: 620px) {
+  .list-toolbar__left,
+  .list-toolbar__right {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  /* 左区内部（标题 / 副标题 / 主操作按钮）同样允许换行，避免窄屏挤压溢出 */
+  .list-toolbar__left {
+    flex-wrap: wrap;
+    row-gap: var(--space-2);
+  }
+
+  .list-toolbar__right {
+    justify-content: flex-start;
+  }
+
+  .list-toolbar__right :deep(.search-box--inline) {
+    max-width: none;
+  }
 }
 </style>

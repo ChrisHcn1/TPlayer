@@ -67,6 +67,15 @@ export const LAB_FEATURES: LabFeatureDef[] = [
     descriptionKey: 'lab.feature.trayReleaseMemory.description',
     defaultEnabled: false,
   },
+  {
+    // 移动端专属：一套面向触屏的替代外壳（底部导航 + 悬浮迷你播放器 + 全屏播放页
+    // + 底部抽屉）。仅替换导航与呈现层，全部路由 / 视图 / 播放功能原样复用；
+    // 关闭后回到原界面，便于 A/B 对比。仅移动端生效，桌面端保持原外壳。
+    id: 'touch-ui',
+    nameKey: 'lab.feature.touchUi.name',
+    descriptionKey: 'lab.feature.touchUi.description',
+    defaultEnabled: false,
+  },
 ]
 
 /** 取某个功能定义（不存在返回 undefined） */

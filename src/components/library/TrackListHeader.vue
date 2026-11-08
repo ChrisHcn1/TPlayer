@@ -71,7 +71,12 @@ function sortIconFor(field: TrackSortField, sortField: TrackSortField | null, so
       <Icon :name="sortIconFor('artist', sortField, sortDir)" :size="13" />
     </button>
 
-    <button v-if="showAlbum" type="button" class="track-header__cell" @click="emit('sort', 'album')">
+    <button
+      v-if="showAlbum"
+      type="button"
+      class="track-header__cell track-header__cell--album"
+      @click="emit('sort', 'album')"
+    >
       <span>{{ t('track.album') }}</span>
       <Icon :name="sortIconFor('album', sortField, sortDir)" :size="13" />
     </button>
@@ -177,5 +182,28 @@ function sortIconFor(field: TrackSortField, sortField: TrackSortField | null, so
 
 .track-header__spacer {
   width: 100%;
+}
+
+/* 表头文案不换行：中文列表头在窄屏曾被压成竖排（「艺/术/家」） */
+.track-header__cell span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 窄屏（Android 手机）：收起「专辑」列，把宽度让给标题与艺术家，避免逐字换行 */
+@media (max-width: 720px) {
+  .track-header {
+    grid-template-columns: 32px 32px minmax(0, 1fr) minmax(0, 0.72fr) 56px 36px;
+  }
+
+  .track-header--no-artist {
+    grid-template-columns: 32px 32px minmax(0, 1fr) 56px 36px;
+  }
+
+  .track-header__cell--album {
+    display: none;
+  }
 }
 </style>

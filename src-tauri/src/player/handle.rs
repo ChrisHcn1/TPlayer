@@ -21,6 +21,20 @@ use super::state::{
 /// 播放中持久化节流的间隔（毫秒）：最多丢失 5s 进度
 const STATE_SAVE_INTERVAL_MS: u64 = 5000;
 
+/// 进度事件推送间隔。
+///
+/// 过去时钟每 50ms 就 emit 一次 Progress（20Hz），前端每次都要跑一遍 Vue
+/// 响应式更新、歌词行计算、播放条重绘；移动端这是持续唤醒 CPU 的主要来源。
+/// 进度条 4Hz 已完全平滑，而自动连播换曲判定仍由 50ms 的 tick 独立保证精度。
+const PROGRESS_EMIT_INTERVAL_MS: u64 = 250;
+
+/// 非播放态的时钟步进。停止 / 暂停时没有位置变化，无需 50ms 唤醒，
+/// 放宽到 500ms 后仍能在恢复播放时立即由命令驱动的 tick 校正。
+const IDLE_CLOCK_INTERVAL_MS: u64 = 500;
+
+/// 播放态的时钟步进：自动连播的换曲判定精度直接决定续播间隔。
+const ACTIVE_CLOCK_INTERVAL_MS: u64 = 50;
+
 /// 一次播放操作中连续跳过无法播放曲目的上限（避免全队列不可播时长时间静默尝试）
 const MAX_AUTO_SKIP: usize = 20;
 
@@ -108,6 +122,8 @@ pub struct PlayerHandle {
     pending_restore: Option<PersistedPlayback>,
     /// 上次持久化时间（tick 节流用）
     last_state_save: Instant,
+    /// 上次推送 Progress 事件的时间（进度事件节流用）
+    last_progress_emit: Instant,
     /// 恢复断点后引擎尚未装载曲目：首次 resume/seek 需先装载再定位
     needs_engine_load: bool,
     /// 连续"异常秒切"次数（sink 提前排空，如解码器缺失）；达到阈值停止并报错，
@@ -143,6 +159,7 @@ impl PlayerHandle {
             positions_dirty: false,
             pending_restore: None,
             last_state_save: Instant::now(),
+            last_progress_emit: Instant::now(),
             needs_engine_load: false,
             abrupt_end_streak: 0,
             preloaded_track_id: None,
@@ -366,6 +383,22 @@ impl PlayerHandle {
         // Linux：rodio 0.19 无 aac/m4a/opus 解码器，这三个扩展名不属原生
         // （ffmpeg 可用时经 ffmpeg_formats 补入，见 engine::FFMPEG_EXT）；
         // Windows：保持原表，行为零变化。
+        // Android：内置 symphonia 直接解码的格式 + 随包 FFmpeg.wasm 可兜底的
+        // 冷门无损格式。能力表只用于前端展示/放行判断，实际解码路由由
+        // track_needs_compat() 决定；必须把兜底格式列入，否则这些曲目即使已经
+        // 扫描入库，前端也会以「不支持的格式」拦下，用户完全无法验证播放。
+        #[cfg(target_os = "android")]
+        let mut formats: Vec<String> = crate::player::builtin::BUILTIN_EXT
+            .iter()
+            .map(|ext| ext.to_string())
+            .chain(
+                [
+                    "wma", "ape", "wv", "tta", "tak", "dsf", "dff", "dts", "thd", "mlp",
+                ]
+                .iter()
+                .map(|ext| ext.to_string()),
+            )
+            .collect();
         #[cfg(target_os = "linux")]
         let mut formats = vec![
             "mp3".to_string(),
@@ -374,7 +407,7 @@ impl PlayerHandle {
             "ogg".to_string(),
             "oga".to_string(),
         ];
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(not(target_os = "linux"), not(target_os = "android")))]
         let mut formats = vec![
             "mp3".to_string(),
             "flac".to_string(),
@@ -385,7 +418,7 @@ impl PlayerHandle {
             "aac".to_string(),
             "m4a".to_string(),
         ];
-        if super::engine::ffmpeg_available() {
+        if !cfg!(target_os = "android") && super::engine::ffmpeg_available() {
             formats.extend(super::engine::ffmpeg_formats());
         }
         EngineCapabilities {
@@ -544,12 +577,20 @@ impl PlayerHandle {
                 // 时长兜底：曲库中时长为 0（lofty 无法解析的旧数据）时用 ffprobe 探测，
                 // 否则进度条不推进、自动连播失效
                 if self.snapshot.duration_ms == 0 {
-                    // 探测失败（文件不可读 / 格式不支持）时保持 0：进度条按
-                    // 「未知时长」渲染，不影响播放本身
-                    if let Some(secs) =
-                        super::engine::probe_duration(std::path::Path::new(&track.file_path))
-                    {
-                        self.snapshot.duration_ms = (secs * 1000.0) as u64;
+                    // 先用 loptr 探测；失败（APE / DTS / DSD 等 symphonia 不支持的
+                    // 容器）再回退到 ffmpeg 进程内探测，避免进度条恒为 0 不动
+                    let mut probed: Option<u64> = super::engine::probe_duration(
+                        std::path::Path::new(&track.file_path),
+                    )
+                    .map(|s| (s * 1000.0) as u64);
+                    #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
+                    if probed.is_none() {
+                        probed = crate::player::ffmpeg_decoder::FfmpegSource::probe_duration(
+                            std::path::Path::new(&track.file_path),
+                        );
+                    }
+                    if let Some(d) = probed {
+                        self.snapshot.duration_ms = d;
                     }
                 }
                 self.position_offset_ms = resume_ms;
@@ -570,6 +611,9 @@ impl PlayerHandle {
                         },
                     );
                     emit(app, PlaybackEvent::Status { status: PlaybackStatus::Playing });
+                    // 切歌后立刻广播新位置：避免节流窗口内前端仍显示上一首的进度
+                    self.last_progress_emit = Instant::now();
+                    emit(app, PlaybackEvent::Progress { position_ms: self.snapshot.position_ms });
                     self.save_state();
                 }
             }
@@ -874,6 +918,9 @@ impl PlayerHandle {
         self.is_paused = false;
         self.snapshot.status = PlaybackStatus::Playing;
         emit(app, PlaybackEvent::Status { status: PlaybackStatus::Playing });
+        // 空闲态时钟已降频，恢复播放时主动广播一次，避免进度条短暂停滞
+        self.last_progress_emit = Instant::now();
+        emit(app, PlaybackEvent::Progress { position_ms: self.snapshot.position_ms });
         Ok(())
     }
 
@@ -1135,7 +1182,12 @@ impl PlayerHandle {
         if self.snapshot.status == PlaybackStatus::Playing {
             let pos = self.current_position();
             self.snapshot.position_ms = pos;
-            emit(app, PlaybackEvent::Progress { position_ms: pos });
+            // 20Hz → 4Hz：位置本身每次 tick 都更新（换曲判定需要精确值），
+            // 但只在节流窗口到期时广播给前端，避免持续唤醒 WebView。
+            if self.last_progress_emit.elapsed().as_millis() as u64 >= PROGRESS_EMIT_INTERVAL_MS {
+                self.last_progress_emit = Instant::now();
+                emit(app, PlaybackEvent::Progress { position_ms: pos });
+            }
 
             // 播放习惯与断点的节流持久化（崩溃/强退时最多丢失一个间隔的进度）
             if self.last_state_save.elapsed().as_millis() as u64 >= STATE_SAVE_INTERVAL_MS {
@@ -1503,11 +1555,35 @@ impl PlayerHandle {
         let Some(track) = self.track_map.get(id) else {
             return false;
         };
+        // 启用进程内 FFmpeg 后，APE / DTS / DSD / WavPack / TTA / TAK 及伪装 WAV
+        // 全部由 FfmpegSource 解成 s16 PCM，不再需要前端 wasm 整文件兜底。
+        if cfg!(all(target_os = "android", feature = "ffmpeg-decode")) {
+            return false;
+        }
         let ext = std::path::Path::new(&track.file_path)
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
+        // Android：内置解码器覆盖的格式一律进原生引擎，不触发前端 WASM 兜底。
+        // 其余格式（ape/wv/tta/tak/dsd…）仍可走随包内置的 FFmpeg.wasm，
+        // 但全程不涉及任何「安装第三方解码组件」的用户操作。
+        #[cfg(target_os = "android")]
+        {
+            let p = std::path::Path::new(&track.file_path);
+            // 伪装容器的压缩流（DTS/WavPack/APE in WAV、非 PCM 的 EXTENSIBLE、
+            // RF64）必须显式改道前端 FFmpeg.wasm。这里若只写「确认原生才 return
+            // false」，遇到 .wav 会继续落到下面的 native 分支而返回 false，
+            // 引擎无条件用 BuiltinSource 按 PCM 直读压缩比特流 —— 正是白噪音来源。
+            if crate::player::builtin::needs_compat_container(p) {
+                return true;
+            }
+            // 其余内置格式（flac/wav/aiff/m4a/mp3…）走原生 symphonia；
+            // 不落到下面桌面版的 NATIVE_EXT 白名单，避免 m4a/aac 等被误判为需兜底。
+            if crate::player::builtin::is_builtin_format(p) {
+                return false;
+            }
+        }
         let native = matches!(
             ext.as_str(),
             "mp3" | "flac" | "ogg" | "oga" | "opus" | "aac" | "m4a" | "wav"
@@ -1600,8 +1676,10 @@ impl Default for PlayerHandle {
 
 /// 启动进度时钟线程。
 ///
-/// 步进 50ms：自动连播的换曲判定精度直接决定续播间隔（250ms 步进会在曲末留下
-/// 可感知的静音），50ms 已低于人耳对「接缝」的感知阈值，开销可忽略。
+/// 播放态步进 50ms：自动连播的换曲判定精度直接决定续播间隔（250ms 步进会在
+/// 曲末留下可感知的静音），50ms 已低于人耳对「接缝」的感知阈值。
+/// 非播放态降到 500ms：暂停/停止时位置不变，50ms 唤醒纯属空转，移动端会
+/// 持续阻止 CPU 进入低功耗状态。恢复播放由命令立即驱动，不依赖时钟唤醒。
 pub fn spawn_progress_clock(
     handle: Arc<Mutex<PlayerHandle>>,
     app: AppHandle,
@@ -1612,13 +1690,24 @@ pub fn spawn_progress_clock(
         // 最近播放，异常退出后的回退点也最多落后 5 分钟。
         let mut last_snapshot = std::time::Instant::now();
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let playing = handle
+                .lock()
+                .map(|h| h.snapshot.status == PlaybackStatus::Playing)
+                .unwrap_or(false);
+            let interval = if playing {
+                ACTIVE_CLOCK_INTERVAL_MS
+            } else {
+                IDLE_CLOCK_INTERVAL_MS
+            };
+            std::thread::sleep(std::time::Duration::from_millis(interval));
             {
                 if let Ok(mut h) = handle.lock() {
                     h.tick(&app);
                 }
             }
-            if last_snapshot.elapsed() >= std::time::Duration::from_secs(300) {
+            // 只在播放态做 5 分钟快照心跳：整夜待机时不再周期性唤醒 CPU 与闪存写盘。
+            // 曲库变更在扫描/编辑时已有独立快照路径，退出时也会落盘。
+            if playing && last_snapshot.elapsed() >= std::time::Duration::from_secs(300) {
                 last_snapshot = std::time::Instant::now();
                 if let Some(state) = app.try_state::<crate::AppState>() {
                     if let Ok(library) = state.library.lock() {

@@ -116,7 +116,15 @@ pub struct WatchConfig {
 
 impl Default for WatchConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        // Android 曲库来自 SAF 镜像缓存：文件变化由应用自身的同步产生，
+        // 且用户新增音乐后仍需重新走一次 SAF 同步（分区存储无法被 notify 感知）。
+        // 常驻 notify 线程 + 150ms 轮询在这里只带来耗电与重复扫描，默认关闭；
+        // 桌面端保持开启（用户可直接往受监控目录放歌）。
+        #[cfg(target_os = "android")]
+        let enabled = false;
+        #[cfg(not(target_os = "android"))]
+        let enabled = true;
+        Self { enabled }
     }
 }
 

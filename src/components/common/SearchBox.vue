@@ -78,9 +78,12 @@ function onSubmit() {
   border-radius: var(--radius-sm);
 }
 
-/* 视图工具条变体（§2.4 / §4.4）：标准控件高、宽 260px */
+/* 视图工具条变体（§2.4 / §4.4）：标准控件高；宽度弹性（窄内容区可收缩，
+   上限 260px 维持桌面观感），配合 ListToolbar 的 @container 在窄区铺满 */
 .search-box--inline {
-  width: 260px;
+  width: 100%;
+  min-width: 0;
+  max-width: 260px;
   height: var(--size-control-h);
   padding: 0 var(--space-3);
   font-size: var(--font-size-sm);

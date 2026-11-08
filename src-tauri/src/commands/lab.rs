@@ -17,6 +17,8 @@ use crate::error::{AppError, AppResult};
 use crate::AppState;
 
 /// `WindowEffectsConfig` 未在 `tauri::window` 公开再导出，需经 `tauri::utils::config` 取用。
+/// 仅在桌面端清除窗口特效时使用（移动端无此 API，导入即未使用）。
+#[cfg(not(mobile))]
 use tauri::utils::config::WindowEffectsConfig;
 
 /// 读取当前实验室配置（各功能开关 + 生命周期状态）
@@ -61,6 +63,13 @@ pub fn lab_set_feature(
     Ok(())
 }
 
+/// 应用前后台切换时挂起/恢复频谱分析：只翻转原子，不写配置、不改用户开关。
+#[tauri::command]
+pub fn lab_set_visualizer_suspended(suspended: bool) {
+    crate::player::engine::VIZ_SUSPENDED
+        .store(suspended, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// 实验室·窗口底纹：设置主窗口的**原生材质**（运行时切换，无需重启）。
 ///
 /// `mode` 取值：
@@ -83,6 +92,8 @@ pub fn lab_window_set_effect(app: AppHandle, mode: String) -> AppResult<bool> {
     };
 
     if mode != "native" {
+        // 窗口特效（毛玻璃）仅桌面端生效；移动端无此 API。
+        #[cfg(not(mobile))]
         window
             .set_effects(None::<WindowEffectsConfig>)
             .map_err(|e| AppError::Config(format!("清除窗口特效失败: {e}")))?;

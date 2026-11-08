@@ -21,20 +21,30 @@ use crate::AppState;
 pub async fn player_init(app: AppHandle) -> AppResult<Option<PlayContext>> {
     // 初始化会读全库并可能加载当前曲目（引擎打开/ffmpeg/SACD 提取会阻塞），
     // 放到阻塞线程池，避免卡住主线程。
-    tauri::async_runtime::spawn_blocking(move || {
+    let app_bg = app.clone();
+    let restored = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
         let tracks = state.library.lock().unwrap_or_else(|e| e.into_inner()).tracks();
         let mut player = state.player.lock().unwrap();
         player.set_tracks(tracks);
-        let restored = player.apply_pending_restore();
-        // 断点存在且已定位：从断点位置自动续播；失败则从当前断点曲目起按队列尝试
-        if player.snapshot.track_id.is_some() && player.resume(&app).is_err() {
-            let _ = player.play_current_or_skip(&app);
-        }
-        Ok(restored)
+        player.apply_pending_restore()
     })
     .await
-    .map_err(|e| AppError::Player(format!("播放器初始化任务失败: {e}")))?
+    .map_err(|e| AppError::Player(format!("播放器初始化任务失败: {e}")))?;
+
+    // 自动续播移到后台执行：避免在初始化命令内同步触发「打开文件 + 解码」，
+    // 否则在 Android 单进程下会抢占 WebView 主线程，表现为「开屏无响应但音乐已响」。
+    // 初始化命令立即返回 → 前端 appReady 翻转 → UI 可交互，续播稍后于后台开始。
+    if restored.is_some() {
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_bg.state::<AppState>().inner();
+            let mut player = state.player.lock().unwrap();
+            if player.resume(&app_bg).is_err() {
+                let _ = player.play_current_or_skip(&app_bg);
+            }
+        });
+    }
+    Ok(restored)
 }
 
 /// 查询当前引擎能力

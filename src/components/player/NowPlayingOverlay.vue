@@ -200,7 +200,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 .now-overlay__close {
   position: absolute;
-  top: var(--space-5);
+  /* 沉浸式层铺满全窗，需自行避让 Android 状态栏（外壳注入的 --app-inset-top） */
+  top: calc(var(--space-5) + var(--app-inset-top, 0px));
   right: var(--space-5);
   z-index: 2;
   display: flex;

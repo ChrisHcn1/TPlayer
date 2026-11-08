@@ -113,6 +113,24 @@ pub fn compat_read_full(state: State<'_, AppState>, path: String) -> AppResult<R
     // Linux：还原非 UTF-8 文件名的容错编码路径（合法路径零成本直连）
     #[cfg(target_os = "linux")]
     let path = real_path(&path);
+
+    // 兜底解码是「整文件读入内存 → wasm 内产出整段 PCM WAV」。
+    // 无上限时一张高解析度 DSD/长录音会同时占住 Rust Vec + IPC 副本 +
+    // WebView ArrayBuffer + wasm 堆，移动端直接 OOM 黑屏。
+    // 这里先按元数据长度挡一道，返回稳定错误码交前端给出明确提示。
+    // Android 内存更紧，阈值低于桌面。
+    #[cfg(target_os = "android")]
+    const MAX_COMPAT_BYTES: u64 = 256 * 1024 * 1024;
+    #[cfg(not(target_os = "android"))]
+    const MAX_COMPAT_BYTES: u64 = 512 * 1024 * 1024;
+
+    let size = std::fs::metadata(&path)
+        .map_err(|e| AppError::Library(format!("无法读取音频文件 {}: {}", path.display(), e)))?
+        .len();
+    if size > MAX_COMPAT_BYTES {
+        return Err(AppError::Library("COMPAT_FILE_TOO_LARGE".into()));
+    }
+
     let bytes = std::fs::read(&path)
         .map_err(|e| AppError::Library(format!("无法读取音频文件 {}: {}", path.display(), e)))?;
     Ok(Response::new(bytes))

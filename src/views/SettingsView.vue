@@ -15,7 +15,7 @@
  *  - 在线模块默认关闭；即使开启，allowLibraryUpload 仍需单独同意（privacy-first）。
  *  - 支持 /settings/:tab 直达（外观 / 播放 / 媒体库 / 歌词 / 工具 / 更新 / 关于）。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 import pkg from '../../package.json'
 import { useSettingsStore } from '../stores/settings'
@@ -34,6 +34,14 @@ import ConverterView from './ConverterView.vue'
 import StatsView from './StatsView.vue'
 import LabView from './LabView.vue'
 import { useLayout } from '../composables/useLayout'
+import { PLATFORM_CAPS } from '../utils/platform'
+import {
+  pickLibraryTree,
+  syncLibraryTrees,
+  releaseLibraryTree,
+  forgetTree,
+  isPickerCancelled,
+} from '../services/androidLibrary'
 import { useUpdaterStore } from '../stores/updater'
 import { useDepsStore } from '../stores/deps'
 import { useRoute, useRouter } from 'vue-router'
@@ -85,7 +93,11 @@ const TAB_GROUPS: ReadonlyArray<TabGroup> = [
     key: 'service',
     labelKey: 'settings.group.service',
     tabs: [
-      { key: 'tools', labelKey: 'settings.tools', icon: 'swap' },
+      // Android 端音频转码与第三方解码包功能已移除：无损格式改由内置解码器
+      // 直接播放，因此「工具」页签在 Android 上连定义都不生成。
+      ...(PLATFORM_CAPS.desktopLayout
+        ? [{ key: 'tools' as const, labelKey: 'settings.tools', icon: 'swap' }]
+        : []),
       { key: 'report', labelKey: 'settings.report', icon: 'clock' },
       { key: 'lab', labelKey: 'settings.lab', icon: 'settings' },
     ],
@@ -94,7 +106,9 @@ const TAB_GROUPS: ReadonlyArray<TabGroup> = [
     key: 'system',
     labelKey: 'settings.group.system',
     tabs: [
-      { key: 'update', labelKey: 'settings.update', icon: 'download' },
+      ...(PLATFORM_CAPS.updater
+        ? [{ key: 'update' as const, labelKey: 'settings.update', icon: 'download' }]
+        : []),
       { key: 'about', labelKey: 'settings.about', icon: 'info' },
     ],
   },
@@ -107,6 +121,27 @@ const TAB_KEYS = new Set<SettingsTab>(
 function isSettingsTab(value: unknown): value is SettingsTab {
   return typeof value === 'string' && TAB_KEYS.has(value as SettingsTab)
 }
+
+/** 平台能力表：所有入口显隐、命令分支均以它为准，不再散落 isAndroid() 判断 */
+const caps = PLATFORM_CAPS
+
+/** Android 内置解码器覆盖的格式（技术标识，不属于需翻译的自然语言文案） */
+const builtinDecodeFormats = [
+  'FLAC',
+  'ALAC',
+  'WAV',
+  'AIFF',
+  'CAF',
+  'AAC',
+  'MP3',
+  'Vorbis',
+  'ADPCM',
+]
+
+/** 页签分组已按平台构造，这里只过滤理论上可能出现的空组 */
+const visibleTabGroups = computed<ReadonlyArray<TabGroup>>(() =>
+  TAB_GROUPS.filter((group) => group.tabs.length > 0),
+)
 
 const settingsStore = useSettingsStore()
 const libraryStore = useLibraryStore()
@@ -128,6 +163,38 @@ const DEFAULT_TAB: SettingsTab = 'appearance'
 const activeTab = ref<SettingsTab>(DEFAULT_TAB)
 const scanning = ref(false)
 
+/**
+ * 媒体库长任务阶段（Android）。
+ *
+ * 过去「SAF 同步 + 全量扫描」合在一个 scanning 布尔里，界面只有一个转圈按钮，
+ * 既看不出在做什么、也无法判断卡在哪一步；同步本身还跑在主线程，WebView 直接黑屏。
+ * 现在显式区分阶段并显示进度，用户随时能判断进度；同步/扫描均已异步化，不会冻结 UI。
+ */
+type LibraryStage = 'idle' | 'picking' | 'syncing' | 'scanning'
+const libraryStage = ref<LibraryStage>('idle')
+
+const stageLabel = computed(() => {
+  switch (libraryStage.value) {
+    case 'picking':
+    case 'syncing':
+      return t('android.library.syncing')
+    case 'scanning':
+      return t('android.library.scanning')
+    default:
+      return ''
+  }
+})
+
+const scanProgressLabel = computed(() => {
+  const { processed, total } = libraryStore.scanProgress
+  if (libraryStage.value !== 'scanning' || total <= 0) return ''
+  return t('android.library.scanProgress', { processed, total })
+})
+
+function isSyncInProgressError(error: unknown): boolean {
+  return /sync already in progress/i.test(String(error ?? ''))
+}
+
 /** 目录自动监控状态（仅 Tauri 运行时后端提供；浏览器预览为 null） */
 const watcherStatus = ref<WatcherStatus | null>(null)
 let unlistenWatcher: (() => void) | null = null
@@ -139,32 +206,43 @@ async function refreshWatcherStatus(): Promise<void> {
 }
 
 onMounted(() => {
-  // 支持 /settings/:tab 直达
+  // 支持 /settings/:tab 直达；目标平台不存在的页签（Android 的 tools/update）
+  // 已被 TAB_KEYS 排除，自动回落到默认页
   if (isSettingsTab(route.params.tab)) {
     activeTab.value = route.params.tab
   }
-  void refreshWatcherStatus()
-  // 增量同步发生后实时更新状态展示
-  unlistenWatcher = subscribeWatcher((payload) => {
-    watcherStatus.value = {
-      enabled: watcherStatus.value?.enabled ?? true,
-      dirs: watcherStatus.value?.dirs ?? [],
-      last_event_at: payload.at,
-      last_event_desc: payload.desc,
-    }
-  })
-  // 解码组件：进入设置页时检测一次；订阅安装进度事件
-  void depsStore.refresh()
-  void depsService.onProgress((progress) => depsStore.onProgress(progress)).then((unlisten) => {
-    unlistenDeps = unlisten
-  })
+  // Android 横向页签：进入页面即把当前页签滚到中间
+  centerActiveTab()
+  // Android 无 notify 目录监听、无 FFmpeg 解码组件，跳过对应轮询与事件订阅
+  if (caps.directoryWatcher) {
+    void refreshWatcherStatus()
+    // 增量同步发生后实时更新状态展示
+    unlistenWatcher = subscribeWatcher((payload) => {
+      watcherStatus.value = {
+        enabled: watcherStatus.value?.enabled ?? true,
+        dirs: watcherStatus.value?.dirs ?? [],
+        last_event_at: payload.at,
+        last_event_desc: payload.desc,
+      }
+    })
+  }
+  if (caps.nativeDeps) {
+    // 解码组件：进入设置页时检测一次；订阅安装进度事件
+    void depsStore.refresh()
+    void depsService.onProgress((progress) => depsStore.onProgress(progress)).then((unlisten) => {
+      unlistenDeps = unlisten
+    })
+  }
 })
 
 // 浏览器前进/后退或地址栏变化时同步页签
 watch(
   () => route.params.tab,
   (tab) => {
-    if (isSettingsTab(tab)) activeTab.value = tab
+    if (isSettingsTab(tab)) {
+      activeTab.value = tab
+      centerActiveTab()
+    }
   },
 )
 
@@ -189,15 +267,74 @@ const themeToggleLabel = computed(() =>
 const isTauri = computed(() => isTauriRuntime())
 const appVersion = computed(() => pkg.version)
 
-function selectTab(tab: SettingsTab): void {
+/**
+ * 把指定页签滚动到横向滚动条的中间。
+ * Android 顶部页签条窄于全部页签，如果不主动居中，用户点完靠后的页签后
+ * 只能看到它右侧空余区域，还要手动拖动才能点到相邻项。
+ */
+function scrollTabIntoView(target: EventTarget | null): void {
+  if (caps.desktopLayout) return
+  if (!(target instanceof HTMLElement)) return
+  // 事件回调返回后 currentTarget 会被置空，先固定节点引用
+  const node = target
+  void nextTick(() => {
+    node.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' })
+  })
+}
+
+/** 当前激活页签居中（首次进入 / 路由直达时对齐，不依赖用户点击） */
+function centerActiveTab(): void {
+  if (caps.desktopLayout) return
+  void nextTick(() => {
+    document
+      .querySelector<HTMLElement>('.settings__nav-item--active')
+      ?.scrollIntoView({ block: 'nearest', inline: 'center' })
+  })
+}
+
+function selectTab(tab: SettingsTab, event?: MouseEvent): void {
   activeTab.value = tab
   // 同步到地址栏，便于直达与分享
   if (route.params.tab !== tab) {
     void router.replace({ name: 'settings-tab', params: { tab } })
   }
+  scrollTabIntoView(event?.currentTarget ?? null)
+}
+
+/** Android：镜像目录是内部缓存路径，列表里只展示系统返回的目录名 */
+function displayDir(dir: string): string {
+  if (!caps.safLibrary) return dir
+  return dir.split(/[\\/]/).filter(Boolean).pop() ?? dir
 }
 
 async function addLibraryDir(): Promise<void> {
+  // Android 走系统目录访问框架：选目录 → 持久化授权 → 镜像到内部缓存目录
+  if (caps.safLibrary) {
+    libraryStage.value = 'picking'
+    try {
+      const root = await pickLibraryTree()
+      if (!root) return // 用户主动取消，静默返回
+      if (settingsStore.libraryDirs.includes(root.rootPath)) {
+        toastStore.info(t('settings.dirExists'))
+        return
+      }
+      await persistLibraryDir(
+        () => settingsStore.addLibraryDir(root.rootPath),
+        t('android.library.picked', { name: root.displayName, count: root.fileCount }),
+      )
+    } catch (cause) {
+      // 授权被回收 / 插件异常 / 镜像失败：过去被吞成「点了没反应」，现在明确提示
+      if (isPickerCancelled(cause)) return
+      toastStore.error(
+        (isSyncInProgressError(cause)
+          ? t('android.library.syncInProgress')
+          : t('android.library.pickFailed')) + normalizeError(cause).message,
+      )
+    } finally {
+      libraryStage.value = 'idle'
+    }
+    return
+  }
   const picked = await pickDirectory()
   if (picked) {
     await persistLibraryDir(() => settingsStore.addLibraryDir(picked), t('settings.dirAdded'))
@@ -247,21 +384,56 @@ async function persistLibraryDir(action: () => Promise<void>, successText: strin
 async function removeLibraryDir(dir: string): Promise<void> {
   const confirmed = await dialogStore.confirm({
     title: t('settings.removeDirDialogTitle'),
-    message: t('settings.removeDirDialogMessage', { dir }),
+    message: t('settings.removeDirDialogMessage', { dir: displayDir(dir) }),
     confirmText: t('settings.removeConfirm'),
   })
   if (!confirmed) return
+  // Android：同时撤销系统目录授权并清理镜像缓存
+  if (caps.safLibrary) {
+    const uri = forgetTree(dir)
+    if (uri) {
+      try {
+        await releaseLibraryTree(uri)
+      } catch {
+        // 授权可能已被系统回收，继续移除本地白名单即可
+      }
+    }
+  }
   await persistLibraryDir(() => settingsStore.removeLibraryDir(dir), t('settings.dirRemoved'))
 }
 
 async function scanNow(): Promise<void> {
   scanning.value = true
   try {
+    // Android：先用 SAF 重新同步所有已授权目录（新增/删除的音乐由此进入曲库），
+    // 并按系统当前授权校正本地白名单，再复用既有 library_scan 增量扫描。
+    if (caps.safLibrary) {
+      libraryStage.value = 'syncing'
+      const synced = await syncLibraryTrees()
+      const roots = synced.roots.map((root) => root.rootPath)
+      for (const stale of settingsStore.libraryDirs.filter((dir) => !roots.includes(dir))) {
+        await settingsStore.removeLibraryDir(stale)
+        forgetTree(stale)
+      }
+      for (const root of roots) {
+        if (!settingsStore.libraryDirs.includes(root)) {
+          await settingsStore.addLibraryDir(root)
+        }
+      }
+    }
     // 智能扫描：曲目自上次扫描未变更时直接复用曲库 DB（瞬时），否则增量刷新
+    libraryStage.value = 'scanning'
     await libraryStore.scan(false)
     if (libraryStore.error) toastStore.error(t('settings.scanFailed') + libraryStore.error)
     else toastStore.success(t('settings.scanDone'))
+  } catch (cause) {
+    toastStore.error(
+      (isSyncInProgressError(cause)
+        ? t('android.library.syncInProgress')
+        : t('android.library.syncFailed')) + normalizeError(cause).message,
+    )
   } finally {
+    libraryStage.value = 'idle'
     scanning.value = false
   }
 }
@@ -431,10 +603,10 @@ async function copyVersionInfo(): Promise<void> {
 </script>
 
 <template>
-  <section class="settings">
-    <!-- 左侧分组页签 -->
+  <section class="settings" :class="{ 'settings--mobile': !caps.desktopLayout }">
+    <!-- 桌面：左侧分组页签；Android：顶部横向可滚动页签（Material 风格单栏） -->
     <nav class="settings__nav" :aria-label="t('settings.navLabel')">
-      <template v-for="group in TAB_GROUPS" :key="group.key">
+      <template v-for="group in visibleTabGroups" :key="group.key">
         <p class="settings__nav-group">{{ t(group.labelKey) }}</p>
         <button
           v-for="tab in group.tabs"
@@ -442,7 +614,7 @@ async function copyVersionInfo(): Promise<void> {
           type="button"
           class="settings__nav-item"
           :class="{ 'settings__nav-item--active': activeTab === tab.key }"
-          @click="selectTab(tab.key)"
+          @click="selectTab(tab.key, $event)"
         >
           <Icon :name="tab.icon" :size="17" />
           {{ t(tab.labelKey) }}
@@ -497,7 +669,7 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <section class="setting-card">
+        <section v-if="caps.tray" class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.windowCloseTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.windowCloseDesc') }}</p>
           <label class="setting-row">
@@ -574,6 +746,17 @@ async function copyVersionInfo(): Promise<void> {
 
       <!-- 播放：交叉淡化 / 音量归一化 -->
       <div v-else-if="activeTab === 'playback'" class="panel">
+        <!-- Android：替代原「工具 → 第三方解码包」的内置无损解码能力说明 -->
+        <section v-if="caps.safLibrary" class="setting-card">
+          <h2 class="setting-card__title">{{ t('android.decode.title') }}</h2>
+          <p class="setting-card__desc">{{ t('android.decode.desc') }}</p>
+          <div class="decode-formats">
+            <span v-for="fmt in builtinDecodeFormats" :key="fmt" class="decode-formats__chip">
+              {{ fmt }}
+            </span>
+          </div>
+        </section>
+
         <section class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.crossfadeTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.crossfadeDesc') }}</p>
@@ -617,7 +800,7 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <section class="setting-card">
+        <section class="setting-card" v-if="caps.desktopLayout">
           <h2 class="setting-card__title">{{ t('settings.normalizeTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.normalizeDesc') }}</p>
           <label class="setting-row">
@@ -655,12 +838,16 @@ async function copyVersionInfo(): Promise<void> {
       <!-- 媒体库：曲库目录 / 启动行为 / 目录自动监控 -->
       <div v-else-if="activeTab === 'library'" class="panel">
         <section class="setting-card">
-          <h2 class="setting-card__title">{{ t('settings.dirTitle') }}</h2>
-          <p class="setting-card__desc">{{ t('settings.dirDesc') }}</p>
+          <h2 class="setting-card__title">
+            {{ caps.safLibrary ? t('android.library.dirTitle') : t('settings.dirTitle') }}
+          </h2>
+          <p class="setting-card__desc">
+            {{ caps.safLibrary ? t('android.library.dirDesc') : t('settings.dirDesc') }}
+          </p>
           <ul v-if="settingsStore.libraryDirs.length > 0" class="dir-list">
             <li v-for="dir in settingsStore.libraryDirs" :key="dir" class="dir-list__item">
               <Icon name="folder" :size="17" />
-              <span class="dir-list__path" :title="dir">{{ dir }}</span>
+              <span class="dir-list__path" :title="dir">{{ displayDir(dir) }}</span>
               <button
                 type="button"
                 class="dir-list__remove"
@@ -674,13 +861,18 @@ async function copyVersionInfo(): Promise<void> {
           </ul>
           <p v-else class="panel__empty">{{ t('settings.noDir') }}</p>
           <div class="panel__actions">
-            <BaseButton variant="primary" size="sm" @click="addLibraryDir">
+            <BaseButton
+              variant="primary"
+              size="sm"
+              :disabled="libraryStage !== 'idle'"
+              @click="addLibraryDir"
+            >
               <Icon name="folder-plus" :size="15" />
-              {{ t('settings.addDir') }}
+              {{ caps.safLibrary ? t('android.library.pickTree') : t('settings.addDir') }}
             </BaseButton>
             <BaseButton variant="subtle" size="sm" :disabled="scanning" @click="scanNow">
               <Icon name="refresh" :size="15" />
-              {{ scanning ? t('settings.scanning') : t('settings.scanNow') }}
+              {{ stageLabel || (scanning ? t('settings.scanning') : t('settings.scanNow')) }}
             </BaseButton>
             <BaseButton
               v-if="scanning"
@@ -692,6 +884,25 @@ async function copyVersionInfo(): Promise<void> {
               <Icon name="close" :size="15" />
               {{ t('settings.cancelScan') }}
             </BaseButton>
+          </div>
+
+          <!-- 长任务阶段与进度。SAF 同步无逐文件进度，用不确定进度条 + 阶段文案；
+               进入 Rust 扫描阶段后展示 library://scan-progress 的真实计数。
+               role="status" + aria-live 保证读屏也能感知当前状态，避免「黑屏/无响应」错觉。 -->
+          <div
+            v-if="libraryStage !== 'idle'"
+            class="library-progress"
+            role="status"
+            aria-live="polite"
+          >
+            <div class="library-progress__bar" aria-hidden="true"><span></span></div>
+            <p class="library-progress__label">{{ stageLabel }}</p>
+            <p v-if="scanProgressLabel" class="library-progress__count u-tabular">
+              {{ scanProgressLabel }}
+            </p>
+            <p v-else-if="libraryStage === 'syncing' || libraryStage === 'picking'" class="library-progress__hint">
+              {{ t('android.library.syncingHint') }}
+            </p>
           </div>
         </section>
 
@@ -709,7 +920,7 @@ async function copyVersionInfo(): Promise<void> {
               @change="settingsStore.setScanOnStartup(($event.target as HTMLInputElement).checked)"
             />
           </label>
-          <label class="setting-row">
+          <label v-if="caps.directoryWatcher" class="setting-row">
             <span class="setting-row__text">
               <span class="setting-row__label">{{ t('settings.watchEnable') }}</span>
               <span class="setting-row__hint">{{ t('settings.watchEnableHint') }}</span>
@@ -721,7 +932,7 @@ async function copyVersionInfo(): Promise<void> {
               @change="settingsStore.setWatchEnabled(($event.target as HTMLInputElement).checked)"
             />
           </label>
-          <div v-if="isTauri && watcherStatus" class="setting-row setting-row--static">
+          <div v-if="caps.directoryWatcher && isTauri && watcherStatus" class="setting-row setting-row--static">
             <span class="setting-row__text">
               <span class="setting-row__label">{{ t('settings.watchStatus') }}</span>
               <span class="setting-row__hint">
@@ -736,7 +947,7 @@ async function copyVersionInfo(): Promise<void> {
               </span>
             </span>
           </div>
-          <div v-if="isTauri && !watcherStatus" class="setting-row setting-row--static">
+          <div v-if="caps.directoryWatcher && isTauri && !watcherStatus" class="setting-row setting-row--static">
             <span class="setting-row__text">
               <span class="setting-row__label">{{ t('settings.watchStatus') }}</span>
               <span class="setting-row__hint">{{ t('settings.watchUnavailable') }}</span>
@@ -750,11 +961,11 @@ async function copyVersionInfo(): Promise<void> {
         <StatsView embedded />
       </div>
 
-      <!-- 工具：音频转换器 + 解码组件（可选依赖工具归并至此，避免散落在"更新"中） -->
-      <div v-else-if="activeTab === 'tools'" class="settings__tools">
+      <!-- 工具：仅桌面。Android 已移除音频转码与第三方解码包，无损格式由内置解码器直接播放 -->
+      <div v-else-if="activeTab === 'tools' && caps.audioConverter" class="settings__tools">
         <ConverterView />
 
-        <!-- 解码组件（第三方可选依赖）：检测 / 安装 / 更新 / 打开目录 -->
+        <!-- 解码组件（第三方可选依赖）：仅桌面提供安装体系 -->
         <section class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.depsTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.depsDesc') }}</p>
@@ -849,7 +1060,7 @@ async function copyVersionInfo(): Promise<void> {
       </div>
 
       <!-- 更新 -->
-      <div v-else-if="activeTab === 'update'" class="panel">
+      <div v-else-if="activeTab === 'update' && caps.updater" class="panel">
         <section class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.updateTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.updateDesc', { version: appVersion }) }}</p>
@@ -980,7 +1191,7 @@ async function copyVersionInfo(): Promise<void> {
               <Icon name="external-link" :size="15" />
               {{ t('settings.openOfficial') }}
             </BaseButton>
-            <BaseButton variant="subtle" size="sm" @click="checkUpdates">
+            <BaseButton v-if="caps.updater" variant="subtle" size="sm" @click="checkUpdates">
               <Icon name="refresh" :size="15" />
               {{ t('settings.checkUpdate') }}
             </BaseButton>
@@ -991,8 +1202,8 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <!-- 键盘快捷键（当前已接线的布局快捷键） -->
-        <section class="setting-card">
+        <!-- 键盘快捷键（当前已接线的布局快捷键）：Android 无物理键盘，隐藏 -->
+        <section v-if="caps.globalShortcuts" class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.shortcutsTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.shortcutsDesc') }}</p>
           <dl class="about__shortcuts">
@@ -1044,6 +1255,136 @@ async function copyVersionInfo(): Promise<void> {
   grid-template-columns: 200px minmax(0, 1fr);
   gap: var(--space-5);
   /* 内外边距由外壳 .app-shell__view-pad 统一提供，避免双倍留白 */
+}
+
+/* ---- Android / 移动布局：单列 + 顶部横向可滚动页签（Material 风格） ---- */
+.settings--mobile {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.settings--mobile .settings__nav {
+  flex-direction: row;
+  flex-wrap: nowrap;
+  gap: var(--space-1);
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: var(--space-2);
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.settings--mobile .settings__nav::-webkit-scrollbar {
+  display: none;
+}
+
+/* 横向页签里分组标题不再占据垂直空间 */
+.settings--mobile .settings__nav-group {
+  display: none;
+}
+
+.settings--mobile .settings__nav-item {
+  flex: 0 0 auto;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-subtle);
+  border-left-width: 1px;
+  border-radius: 999px;
+  white-space: nowrap;
+  background: var(--color-bg-elevated);
+}
+
+.settings--mobile .settings__nav-item--active {
+  border-color: var(--color-brand);
+  background: var(--color-bg-selected);
+}
+
+.settings--mobile .settings__content,
+.settings--mobile .settings__tools,
+.settings--mobile .setting-card,
+.settings--mobile .panel__actions {
+  width: 100%;
+  min-width: 0;
+}
+
+.settings--mobile .panel {
+  max-width: 100%;
+}
+
+.settings--mobile .setting-card {
+  padding: var(--space-4);
+}
+
+.settings--mobile .setting-card__title,
+.settings--mobile .setting-card__desc,
+.settings--mobile .setting-row__text,
+.settings--mobile .dir-list__path,
+.settings--mobile .about__row dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.settings--mobile .setting-row {
+  flex-wrap: wrap;
+}
+
+.settings--mobile .lang-select,
+.settings--mobile .select {
+  width: 100%;
+  min-width: 0;
+}
+
+.settings--mobile .about__row dt {
+  flex: 0 0 auto;
+  min-width: 88px;
+}
+
+/* Android 内置解码格式标签 */
+.decode-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.decode-formats__chip {
+  padding: 2px var(--space-2);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
+
+/* 桌面端窗口过窄时同样退化为单栏，避免 200px 导航把内容挤成竖排 */
+@media (max-width: 820px) {
+  .settings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .panel {
+    max-width: 100%;
+  }
+
+  .lang-select,
+  .select {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .setting-row {
+    flex-wrap: wrap;
+  }
+
+  .setting-card__title,
+  .setting-card__desc,
+  .setting-row__text,
+  .dir-list__path {
+    overflow-wrap: anywhere;
+  }
 }
 
 /* 工具页签：收听报告入口卡片 + 转换器占满内容列（不受 .panel 560px 限宽约束） */
@@ -1200,6 +1541,60 @@ async function copyVersionInfo(): Promise<void> {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+/* ---- SAF 同步 / 曲库扫描进度 ---- */
+.library-progress {
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  background-color: var(--color-bg-elevated);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.library-progress__bar {
+  position: relative;
+  height: 4px;
+  border-radius: var(--radius-full);
+  background-color: var(--color-bg-active);
+  overflow: hidden;
+}
+
+.library-progress__bar > span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 40%;
+  border-radius: inherit;
+  background-color: var(--color-brand);
+  animation: library-progress-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes library-progress-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+
+.library-progress__label {
+  margin: var(--space-2) 0 0;
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-primary);
+}
+
+.library-progress__hint,
+.library-progress__count {
+  margin: var(--space-1) 0 0;
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-sm);
+  color: var(--color-text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .library-progress__bar > span {
+    animation: none;
+    width: 100%;
+    opacity: 0.6;
+  }
 }
 
 /* ---- 曲库目录列表 ---- */

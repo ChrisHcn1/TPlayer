@@ -30,8 +30,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
-# 应用内自动升级（GitHub Releases 通道，minisign 签名校验）
-tauri-plugin-updater = "2"
 # 升级完成后重启应用
 tauri-plugin-process = "2"
 # 曲库持久化：bundled 编译自带 SQLite amalgamation，无需目标机安装系统库
@@ -41,6 +39,11 @@ serde_json = "1"
 thiserror = "2"
 # 播放引擎：rodio 内置 symphonia 解码，支持 mp3/flac/wav/ogg/aac 等
 rodio = "0.19"
+# Android 内置无损解码：纯 Rust 静态链接，替代桌面版 ffmpeg 子进程。
+# 全平台编译（便于桌面 cargo check 验证 API），仅 Android 播放链接入。
+# 关闭 default-features 以避开 opt-simd 的 nightly / 平台差异；`all` 覆盖
+# FLAC / ALAC / WAV / AIFF / CAF / ADPCM / MP3 / AAC / Vorbis 全部编解码器与容器。
+symphonia = { version = "0.6.1", default-features = false, features = ["all"] }
 # 元数据读取：标题/艺术家/专辑/时长/封面等标签
 lofty = "0.22"
 # 封面缩略图：展示用封面在落盘缓存前等比缩放至最大边长上限（见 cover.rs::COVER_THUMB_MAX），
@@ -107,3 +110,23 @@ windows = { version = "0.54", features = [
     # 注：ICoreWebView2* 接口由 wry 的 webview2-com 依赖链提供（见 wry 直接依赖），
     # 不在 windows crate 的 feature 体系中，此处不启用任何 Win32_Web_WebView2 feature。
 ] }
+
+# 应用内自动升级（GitHub Releases 通道，minisign 签名校验）：仅桌面端可用，
+# Android / iOS 无此通道。Cargo 不识别 Tauri 自定义的 cfg(desktop)，故用标准
+# 「非移动端」条件（等价于 Tauri 的 desktop = windows/linux/macos）。
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+
+# —— Android 进程内 ffmpeg 解码（可选增强）——
+# 启用 `ffmpeg-decode` feature 前，必须先提供 4 个 ABI 的 ffmpeg 预编译库
+# （armv7 / arm64 / i686 / x86_64-android，含 libavformat/libavcodec/libavutil/libswresample 与头文件），
+# 并设置 FFMPEG_DIR 指向各 ABI 根（见 scripts/build-ffmpeg-android.ps1）。
+# 默认关闭：保留纯 Rust 的 symphonia 为轻量默认解码路径（已验证对标准无损无白噪）。
+[features]
+default = []
+ffmpeg-decode = ["dep:ffmpeg-the-third"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+# 注意：ffmpeg-the-third 的 crate 版本与捆绑的 ffmpeg API 版本耦合（如 4.1.0+ffmpeg-8.0
+# 绑定 ffmpeg 6.x）。FFMPEG_DIR 指向的预编译库版本需与之匹配。
+ffmpeg-the-third = { version = "4.1", optional = true }

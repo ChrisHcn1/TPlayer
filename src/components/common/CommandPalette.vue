@@ -16,6 +16,7 @@ import { usePlaylistStore } from '../../stores/playlist'
 import { usePlayerStore } from '../../stores/player'
 import type { Album, Artist, Playlist, Track } from '../../types'
 import Icon from './Icon.vue'
+import { isAndroid } from '../../utils/platform'
 
 interface PaletteEntry {
   key: string
@@ -148,7 +149,12 @@ const groups = computed<{ title: string; entries: PaletteEntry[] }[]>(() => {
       icon: theme.value === 'dark' ? 'sun' : 'moon',
       run: () => toggleTheme(),
     },
-  ].filter((entry) => !key || includes(entry.label, key))
+  ].filter(
+    (entry) =>
+      (!key || includes(entry.label, key)) &&
+      // Android 无桌面 FFmpeg，音频转换不可用，隐藏命令面板入口
+      !(entry.key === 'go-converter' && isAndroid()),
+  )
   if (actions.length > 0) result.push({ title: t('palette.groupQuickActions'), entries: actions })
 
   return result

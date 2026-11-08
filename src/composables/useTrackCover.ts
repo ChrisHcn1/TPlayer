@@ -18,9 +18,14 @@
 import { shallowRef, watch, type Ref } from 'vue'
 
 import { libraryService } from '../services/library'
+import { PLATFORM_CAPS } from '../utils/platform'
 
-/** 封面 URL 缓存上限（超出淘汰最久未用，防止网格滚过几千张封面后内存膨胀） */
-const CACHE_LIMIT = 240
+/**
+ * 封面 URL 缓存上限（超出淘汰最久未用，防止网格滚过几千张封面后内存膨胀）。
+ * Android WebView 的渲染进程内存更紧张（超限会直接不绘制内容、表现为黑屏），
+ * 因此移动端只保留较少的常驻封面；桌面端维持较大上限以减少 IPC 往返。
+ */
+const CACHE_LIMIT = PLATFORM_CAPS.desktopLayout ? 240 : 60
 
 /** LRU Map：get/set 时 delete + set 把条目提到最新位，超限时淘汰队首（最旧） */
 const urlCache = new Map<string, string | null>()

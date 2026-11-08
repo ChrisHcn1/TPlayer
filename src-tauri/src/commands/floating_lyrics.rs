@@ -11,8 +11,10 @@
 //!  - `always_on_top(true)`: 置顶显示，不被其它窗口遮挡；
 //!  - 拖动由前端 `getCurrentWindow().startDragging()` 驱动。
 
+#[cfg(desktop)]
 use tauri::{AppHandle, Manager};
 
+#[cfg(desktop)]
 use crate::error::{AppError, AppResult};
 
 /// 悬浮歌词窗口标签（全局唯一）
@@ -27,6 +29,8 @@ pub const FLOATING_LYRICS_LABEL: &str = "floating-lyrics";
 /// 若在主线程上同步调用，等待的正是自己 → **永久死锁**，会导致界面上所有 IPC
 /// （曲库扫描、歌单刷新、退出请求）全部无响应。改为 async 后命令在异步线程池执行，
 /// `build()` 可安全投递到主线程完成创建。
+// 悬浮歌词是「脱离主窗口」的独立桌面窗口；移动端不支持独立窗口，仅桌面端提供命令。
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn floating_lyrics_open(app: AppHandle) -> AppResult<()> {
     if app.get_webview_window(FLOATING_LYRICS_LABEL).is_some() {
@@ -53,6 +57,7 @@ pub async fn floating_lyrics_open(app: AppHandle) -> AppResult<()> {
 }
 
 /// 关闭悬浮歌词窗口（不存在则幂等）。同样用 `async fn` 避免在主线程上做窗口操作。
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn floating_lyrics_close(app: AppHandle) -> AppResult<()> {
     if let Some(window) = app.get_webview_window(FLOATING_LYRICS_LABEL) {
@@ -64,6 +69,7 @@ pub async fn floating_lyrics_close(app: AppHandle) -> AppResult<()> {
 }
 
 /// 查询悬浮歌词窗口当前是否处于打开状态（供前端回显开关）。
+#[cfg(desktop)]
 #[tauri::command]
 pub fn floating_lyrics_is_open(app: AppHandle) -> bool {
     app.get_webview_window(FLOATING_LYRICS_LABEL).is_some()

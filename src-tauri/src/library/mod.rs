@@ -12,6 +12,12 @@ pub mod scan;
 // Windows 构建完全不包含本模块及其依赖。
 #[cfg(target_os = "linux")]
 pub mod scan_linux;
+// Android 系统目录访问（SAF）插件桥接：仅 Android 目标编译。
+#[cfg(target_os = "android")]
+pub mod saf;
+// Android 系统栏占位查询（状态栏 / 手势条避让）：仅 Android 目标编译。
+#[cfg(target_os = "android")]
+pub mod insets;
 pub mod store;
 pub mod verify;
 

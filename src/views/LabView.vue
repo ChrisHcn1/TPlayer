@@ -33,6 +33,21 @@ import {
 import type { BackdropMode } from '../services/lab'
 import { metaVerifyStatus } from '../services/lab'
 import { isTauriRuntime } from '../services/ipc'
+import { PLATFORM_CAPS } from '../utils/platform'
+
+const caps = PLATFORM_CAPS
+
+/** Android 无独立窗口 / 托盘 / 外部解码组件，这些实验功能不提供 */
+const MOBILE_HIDDEN_FEATURES: ReadonlySet<string> = new Set([
+  'cue-sacd-convert',
+  'floating-lyrics',
+  'tray-release-memory',
+  // 元数据增强依赖 ffprobe（ffmpeg 子进程），Android 沙箱不可用 → 隐藏入口
+  'enhanced-metadata',
+])
+
+/** 仅移动端有意义的实验功能：桌面端不展示，避免出现打开也无效果的假入口 */
+const MOBILE_ONLY_FEATURES: ReadonlySet<string> = new Set(['touch-ui'])
 import { useFloatingLyrics } from '../lab/features/floating-lyrics'
 import {
   VIZ_PRESETS,
@@ -60,7 +75,14 @@ const lab = useLabStore()
 const floatingLyrics = useFloatingLyrics()
 
 /** 顶层实验室卡片：自定义壁纸作为「皮肤配色」的子模块，不再单独成卡 */
-const topFeatures = computed(() => lab.features.filter((f) => f.id !== 'custom-wallpaper'))
+const topFeatures = computed(() =>
+  lab.features.filter(
+    (f) =>
+      f.id !== 'custom-wallpaper' &&
+      (caps.desktopLayout || !MOBILE_HIDDEN_FEATURES.has(f.id)) &&
+      (!caps.desktopLayout || !MOBILE_ONLY_FEATURES.has(f.id)),
+  ),
+)
 
 /**
  * 统一的功能开关处理：开启 / 关闭某个实验功能。
@@ -204,7 +226,9 @@ onUnmounted(() => {
 })
 
 /** 窗口底纹模式选项 */
-const BACKDROP_OPTIONS: { mode: BackdropMode; labelKey: string; hintKey: string; ready: boolean }[] = [
+type BackdropOption = { mode: BackdropMode; labelKey: string; hintKey: string; ready: boolean }
+
+const ALL_BACKDROP_OPTIONS: BackdropOption[] = [
   { mode: 'off', labelKey: 'lab.backdrop.off', hintKey: 'lab.backdrop.offHint', ready: true },
   {
     mode: 'solid',
@@ -231,6 +255,11 @@ const BACKDROP_OPTIONS: { mode: BackdropMode; labelKey: string; hintKey: string;
     ready: true,
   },
 ]
+
+/** Android 无 Mica / Acrylic 原生窗口特效，过滤掉 native 底纹模式 */
+const BACKDROP_OPTIONS: BackdropOption[] = ALL_BACKDROP_OPTIONS.filter(
+  (option) => caps.windowEffects || option.mode !== 'native',
+)
 
 /** 当前底纹模式的说明键（模板经 t() 翻译） */
 const backdropHintKey = computed(

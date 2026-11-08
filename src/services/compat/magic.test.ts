@@ -110,6 +110,16 @@ describe('WAV 容器深检 → 伪装 WAV 识别为冷门格式', () => {
     const f = u8(...asciiBytes('RIFF'), 0x24, 0, 0, 0, ...asciiBytes('WAVEfmt '), 16, 0, 0, 0)
     expect(detectFormat(f).kind).toBe('wav')
   })
+
+  it('魔数与 DTS-HD 同步字偏离 data 起点仍按压缩流识别（不回落到原生 PCM）', () => {
+    const wv = wavFile([...new Array(100).fill(0), ...asciiBytes('wvpk'), ...DTS_PAYLOAD])
+    expect(detectFormat(wv).kind).toBe('wv')
+    expect(isNativePlayable(detectFormat(wv).kind)).toBe(false)
+
+    const dtsHd = wavFile([...new Array(64).fill(0), 0x64, 0x58, 0x20, 0x25, ...DTS_PAYLOAD])
+    expect(detectFormat(dtsHd).kind).toBe('dts')
+    expect(isNativePlayable(detectFormat(dtsHd).kind)).toBe(false)
+  })
 })
 
 describe('冷门格式魔数 → 兜底流程', () => {

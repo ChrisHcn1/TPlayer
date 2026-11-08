@@ -120,7 +120,17 @@ fn spawn_open(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+// Android 也属于 unix，但既没有 xdg-open 也没有桌面 shell；若落到下面这个分支，
+// 官网/外部链接会静默失败。单独用系统 am 发出 ACTION_VIEW 交给默认浏览器处理。
+#[cfg(target_os = "android")]
+fn spawn_open(url: &str) -> std::io::Result<()> {
+    Command::new("am")
+        .args(["start", "-a", "android.intent.action.VIEW", "-d", url])
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 fn spawn_open(url: &str) -> std::io::Result<()> {
     Command::new("xdg-open")
         .arg(url)
