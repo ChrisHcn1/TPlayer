@@ -8,7 +8,7 @@
  * 与旧版的差异：
  *  - 旧版曲目数据与 UI 逻辑混在 App.vue，扫描进度靠轮询；
  *  - v2 扫描进度由后端事件推送，前端只做展示；
- *  - 收藏 / 最近播放为独立用户数据，不再寄生在曲目对象上。
+ *  - 收藏 / 最近播放为独立状态，不再寄生在曲目对象上。
  */
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
@@ -264,7 +264,7 @@ export const useLibraryStore = defineStore('library', () => {
     return list.filter((track) => matchTrackKeyword(track, key))
   }
 
-  /** 拉取曲库全量视图 + 用户数据（收藏 / 最近播放） */
+  /** 拉取曲库全量视图与收藏 / 最近播放状态 */
   async function refresh(): Promise<void> {
     loading.value = true
     error.value = null

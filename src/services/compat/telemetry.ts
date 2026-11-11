@@ -1,8 +1,8 @@
 /**
- * 埋点统计 —— 兜底触发率、成功率、平均/最大耗时。
+ * 本地统计 —— 兜底触发率、成功率、平均/最大耗时。
  *
  * 所有记录均 try/catch 包裹，绝不向主播放器抛出异常。
- * 默认仅本地统计；若配置 `reportEndpoint` 非空，则周期性上报并清理已上报样本。
+ * 统计结果默认仅保存在本地。
  */
 import type { CompatConfig, TelemetrySample } from './types'
 
@@ -41,7 +41,7 @@ export class Telemetry {
     }
   }
 
-  /** 聚合快照（供调试/上报） */
+  /** 聚合快照（供调试） */
   snapshot(): {
     triggered: number
     success: number
@@ -61,7 +61,7 @@ export class Telemetry {
     }
   }
 
-  /** 异步上报（若配置了端点）；异常被吞掉 */
+  /** 异步同步统计快照（若配置了端点）；异常被吞掉 */
   async report(): Promise<void> {
     const cfg = this.config
     if (!cfg || !cfg.reportEndpoint || this.state.samples.length === 0) return
@@ -78,7 +78,7 @@ export class Telemetry {
       clearTimeout(timer)
       this.state.samples = []
     } catch {
-      /* 上报失败不影响播放 */
+      /* 同步失败不影响播放 */
     }
   }
 }

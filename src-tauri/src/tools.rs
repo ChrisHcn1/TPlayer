@@ -75,6 +75,11 @@ pub struct ToolLocation {
 
 /// 定位外部工具并给出命中来源
 pub fn locate_tool(base: &str) -> Option<ToolLocation> {
+    // MSIX/Store 版只使用包内自编译解码库：既不查找也不执行任何包外 exe，
+    // 否则宿主旧版依赖包 / PATH 上的第三方预编译二进制会悄悄进入发布链路。
+    if deps::external_tools_forbidden() {
+        return None;
+    }
     let names = tool_names(base);
     let found = |cand: &Path| (cand.is_file() && tool_runnable(cand)).then(|| cand.to_path_buf());
 

@@ -74,7 +74,7 @@ function readPersisted(): LayoutState {
           : fallback.coverAccent,
     }
   } catch {
-    // localStorage 不可用（隐私模式 / 受限 WebView）或内容损坏
+    // localStorage 不可用（受限 WebView）或内容损坏
     return fallback
   }
 }

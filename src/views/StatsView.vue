@@ -2,7 +2,7 @@
 /**
  * 收听报告（/stats）
  *
- * 数据源：stats store（本地播放统计，localStorage 持久化，不上传）。
+ * 数据源：stats store（本地播放统计，localStorage 持久化）。
  * 视图负责聚合展示：总播放时长 / 播放曲目数 / 播放次数 / 最近播放、
  * TOP 曲目 / TOP 艺术家 / 最常听时段（24 小时分布），并支持导出分享卡片 PNG。
  *

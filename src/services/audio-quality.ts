@@ -1,7 +1,7 @@
 /**
  * 音频质量分级（行业对齐）
  *
- * 依据曲目的 格式 / 比特率 / 采样率 / SACD-DSD 信息，将音频归入 6 个质量等级，
+ * 依据曲目的 格式 / 比特率 / 采样率 / SACD-DSD 信息，将音频归入质量等级，
  * 供播放列表等场景在曲目后展示统一的音质标识。
  *
  * 分级边界对齐用户规范：
@@ -10,13 +10,26 @@
  *   3. SQ       无损 CD 级 44.1kHz/16bit
  *   4. HR       高清无损 48kHz/24bit
  *   5. Hi-Res   高解析 96kHz/24bit+
- *   6. DSD      母带 / DSD64+
+ *   6. DSD      母带 / DSD64+（独立格式等级）
+ *   7. APE      Monkey's Audio 无损压缩（独立格式等级）
+ *   8. DTS      DTS / DTS-HD 系列（独立格式等级）
  *
- * 列表型 Track 不含 bitDepth 字段，故无损档用 采样率 推断 HR/Hi-Res（≥48k 视为高清，
+ * DSD / APE / DTS 是「格式等级」：与 DSD 一样按真实编码格式短路判定，一眼可辨，
+ * 不再按采样率 / 码率并入 SQ / HR / Hi-Res / HQ 等通用档。
+ *
+ * 列表型 Track 不含 bitDepth 字段，故其余无损档用 采样率 推断 HR/Hi-Res（≥48k 视为高清，
  * ≥88.2k 视为高解析），缺失采样率时回落 SQ；有损档用比特率判定 HQ/标准。
  */
 
-export type AudioQualityLevel = 'standard' | 'hq' | 'sq' | 'hr' | 'hires' | 'dsd'
+export type AudioQualityLevel =
+  | 'standard'
+  | 'hq'
+  | 'sq'
+  | 'hr'
+  | 'hires'
+  | 'dsd'
+  | 'ape'
+  | 'dts'
 
 export interface QualityMeta {
   /** i18n 短标识键（如 quality.label.standard） */
@@ -96,15 +109,32 @@ export const QUALITY_LEVELS: Record<AudioQualityLevel, QualityMeta> = {
     h: 16,
     font: 10,
   },
+  ape: {
+    labelKey: 'quality.label.ape',
+    descKey: 'quality.desc.ape',
+    bg: '#08979C',
+    fg: '#FFFFFF',
+    w: 30,
+    h: 16,
+    font: 10,
+  },
+  dts: {
+    labelKey: 'quality.label.dts',
+    descKey: 'quality.desc.dts',
+    bg: '#D4380D',
+    fg: '#FFFFFF',
+    w: 30,
+    h: 16,
+    font: 10,
+  },
 }
 
-/** 常见无损容器（m4a 可能是 AAC 或 ALAC，单独按采样率判定） */
+/** 常见无损容器（m4a 可能是 AAC 或 ALAC，单独按采样率判定；ape/dts 已由格式等级短路） */
 const LOSSLESS_FORMATS = new Set([
   'flac',
   'wav',
   'aiff',
   'aif',
-  'ape',
   'wv',
   'tta',
   'tak',
@@ -122,9 +152,9 @@ interface QualityTrack {
   isoPlaceholder?: boolean
   isSacd?: boolean
   sacdDsdRate?: number | null
-  /** ffprobe 编码名（如 dts / flac），用于 DTS 子类型识别 */
+  /** ffprobe 编码名（如 dts / flac），用于识别封装在其他容器里的 DTS 音轨 */
   codec?: string | null
-  /** ffprobe profile（如 "DTS-HD MA" / "DTS-HD HRA" / "DTS"） */
+  /** ffprobe profile（如 "DTS-HD MA"）；保留给未来细分，当前分级不使用 */
   codecProfile?: string | null
 }
 
@@ -136,29 +166,22 @@ export function classifyQuality(track: QualityTrack): AudioQualityLevel | null {
   const sr = track.sampleRate ?? 0
   const kbps = track.bitrate ? Math.round(track.bitrate / 1000) : null
 
-  // DSD：原生 DSD 容器，或 SACD 镜像经虚拟分轨且带原始 DSD 采样率
+  // 独立格式等级：与 DSD 并列，按真实编码格式短路判定，不再按采样率 / 码率
+  // 并入 SQ / HR / Hi-Res / HQ 等通用档，便于在列表里一眼区分编码格式。
+  //  - DSD：原生 DSD 容器，或 SACD 镜像经虚拟分轨且带原始 DSD 采样率
   const isDsd =
     fmt === 'dsf' ||
     fmt === 'dff' ||
     (Boolean(track.isSacd) && (track.sacdDsdRate ?? 0) > 0)
   if (isDsd) return 'dsd'
 
-  // DTS 子类型识别（需后端 ffprobe 提供 codec / profile）：
-  // 标准 DTS 核心为有损；DTS-HD MA 为无损母带；DTS-HD HRA 为有损高解析。
+  //  - APE：Monkey's Audio 无损压缩
+  if (fmt === 'ape') return 'ape'
+
+  //  - DTS：DTS / DTS-HD 全系列（含封在 .wav 容器里的 DTS 音轨）
   const codec = (track.codec || '').toLowerCase()
-  const profile = (track.codecProfile || '').toLowerCase()
   const isDts = codec === 'dts' || fmt === 'dts' || fmt === 'dtshd'
-  if (isDts) {
-    // 无损母带 / 高解析：按采样率归入 hr / hires
-    if (profile.includes('hd ma') || profile.includes('hd hra')) {
-      if (sr >= 88200) return 'hires'
-      if (sr >= 48000) return 'hr'
-      return 'sq'
-    }
-    // DTS 核心：有损，按比特率归入 hq / 标准
-    if (kbps != null) return kbps >= 256 ? 'hq' : 'standard'
-    return null
-  }
+  if (isDts) return 'dts'
 
   const isLossless = LOSSLESS_FORMATS.has(fmt)
   // m4a 高采样率视为 ALAC 无损
@@ -192,4 +215,6 @@ export const QUALITY_SVG: Record<AudioQualityLevel, string> = {
   hires:
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 16" width="28" height="16"><defs><linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#FFD700"/><stop offset="100%" stop-color="#FFA500"/></linearGradient></defs><rect width="28" height="16" rx="2" fill="url(#goldGrad)"/><text x="14" y="11.5" font-size="9" font-weight="700" fill="#000000" text-anchor="middle" font-family="sans-serif">Hi-Res</text></svg>',
   dsd: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 16" width="30" height="16"><rect width="30" height="16" rx="2" fill="#722ED1"/><text x="15" y="11.5" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle" font-family="sans-serif">DSD</text></svg>',
+  ape: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 16" width="30" height="16"><rect width="30" height="16" rx="2" fill="#08979C"/><text x="15" y="11.5" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle" font-family="sans-serif">APE</text></svg>',
+  dts: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 16" width="30" height="16"><rect width="30" height="16" rx="2" fill="#D4380D"/><text x="15" y="11.5" font-size="10" font-weight="600" fill="#FFFFFF" text-anchor="middle" font-family="sans-serif">DTS</text></svg>',
 }

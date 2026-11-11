@@ -10,12 +10,12 @@
 #   2. 请求运行中实例退出（prerm 已做，这里双保险）；
 #   3. purge 卸载（删除包文件 + 系统级缓存），或 remove（保留配置）；
 #   4. 卸载后校验：无残留包文件、包状态为已清除、命令与桌面入口消失；
-#   5. --purge-data：连用户数据一并删除（~/.local/share/com.tplayer 等），
+#   5. --purge-data：连应用数据一并删除（~/.local/share/com.tplayer 等），
 #      删除前需交互确认。
 #
 # 用法：
-#   sudo ./scripts/uninstall-deb.sh                      # purge（保留用户数据）
-#   sudo ./scripts/uninstall-deb.sh --purge-data         # 连用户数据一并清除
+#   sudo ./scripts/uninstall-deb.sh                      # purge（保留应用数据）
+#   sudo ./scripts/uninstall-deb.sh --purge-data         # 连应用数据一并清除
 #   sudo ./scripts/uninstall-deb.sh --remove             # 仅 remove，保留缓存
 #   ./scripts/uninstall-deb.sh --help
 # =============================================================================
@@ -156,7 +156,7 @@ if [ "$fail" -eq 0 ]; then
   echo "  ✓ 图标已移除"
 fi
 
-# ---- 5. 可选：清除用户数据
+# ---- 5. 可选：清除应用数据
 if [ "$PURGE_DATA" -eq 1 ]; then
   targets=(
     "${HOME}/.local/share/${APP_ID}"

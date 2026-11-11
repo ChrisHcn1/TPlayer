@@ -13,7 +13,7 @@ import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
-import { createIdleSnapshot, playerService } from '../services/player'
+import { createIdleSnapshot, playerService, reopenOutput } from '../services/player'
 import { isTauriRuntime, normalizeError } from '../services/ipc'
 import { libraryService } from '../services/library'
 import { useLibraryStore } from './library'
@@ -64,6 +64,8 @@ export const usePlayerStore = defineStore('player', () => {
   let unsubscribe: (() => void) | null = null
   /** 取消 SMTC 按钮事件订阅（仅桌面端生效，浏览器预览无此事件） */
   let smtcUnsub: UnlistenFn | null = null
+  /** 设备变化重建输出流的去抖定时器（增删回调常连续到达） */
+  let reopenTimer: number | null = null
   /** 取消 compat-play 接管订阅（Rust 续播/连播到需 core 解码的曲目时发此事件） */
   let compatUnsub: UnlistenFn | null = null
 
@@ -232,6 +234,24 @@ export const usePlayerStore = defineStore('player', () => {
         const detail = (ev as CustomEvent<{ action: string }>).detail
         if (detail && typeof detail.action === 'string') applyMediaAction(detail.action)
       })
+
+      // 耳机插拔 / 蓝牙连接或断开：旧 cpal/Oboe 流仍绑定在失效设备上，
+      // 不重建就会出现「进度继续走但没声音」，且 pause/resume 无法恢复。
+      /** 等系统完成路由切换后重建输出流；连续设备回调合并为一次 */
+      function scheduleReopen(): void {
+        if (reopenTimer !== null) window.clearTimeout(reopenTimer)
+        reopenTimer = window.setTimeout(() => {
+          reopenTimer = null
+          void reopenOutput()
+        }, 400)
+      }
+      window.addEventListener('android-audio-device', (ev) => {
+        const kind = (ev as CustomEvent<{ kind: string }>).detail?.kind
+        // 拔掉耳机等 becoming-noisy：按系统惯例先暂停，避免从外放突然续播。
+        // 仍要安排重建，否则恢复播放时旧流依旧绑在已拔掉的设备上。
+        if (kind === 'noisy') void pause()
+        scheduleReopen()
+      })
     }
   }
 
@@ -272,7 +292,10 @@ export const usePlayerStore = defineStore('player', () => {
       // 保证单曲异常不影响整体播放体验（Android 引入 ffmpeg 后的兜底路径）。
       const raw = cause as { message?: string } | null
       const msg = raw?.message || String(cause)
-      if (/DECODE|decode|解码|UNSUPPORTED|unsupported/i.test(msg)) {
+      // SACD 分轨错误带可定位的稳定错误码（SACD_*），需要让用户看到具体原因，
+      // 不能被自动下一首静默吞掉；其中 SACD_DST_UNSUPPORTED 也含 UNSUPPORTED 字样。
+      const sacdDiagnostic = /SACD_/.test(msg)
+      if (!sacdDiagnostic && /DECODE|decode|解码|UNSUPPORTED|unsupported/i.test(msg)) {
         void next()
       } else {
         snapshot.value = { ...snapshot.value, status: 'error', error: msg }

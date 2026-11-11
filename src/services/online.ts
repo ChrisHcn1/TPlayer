@@ -14,11 +14,12 @@ import type { Lyrics, OnlineModuleConfig } from '../types'
 import { t } from '../i18n'
 import { NotImplementedError } from './ipc'
 
-/** 在线能力默认配置：关闭 + 不允许上报本地信息 */
+/** 在线能力默认配置：全部关闭 */
 export const DEFAULT_ONLINE_CONFIG: OnlineModuleConfig = {
   enabled: false,
   allowLibraryUpload: false,
   provider: 'none',
+  lyricsProviders: ['netease', 'qq', 'kugou'],
 }
 
 /** 在线搜索结果条目（服务层 DTO，不进入全局类型出口） */
@@ -45,7 +46,7 @@ export function assertOnlineAllowed(config: OnlineModuleConfig, action: string):
   }
 }
 
-/** 本次请求是否允许携带本地库信息（只有显式开启上报时才为 true） */
+/** 本次请求是否允许携带本地库信息 */
 export function canSendLibraryInfo(config: OnlineModuleConfig): boolean {
   return config.enabled && config.allowLibraryUpload
 }

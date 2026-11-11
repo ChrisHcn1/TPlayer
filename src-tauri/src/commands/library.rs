@@ -52,8 +52,8 @@ fn scan_library_sync(app: &AppHandle, force: bool) -> AppResult<()> {
         return Err(AppError::Library("未配置曲库目录，请先在设置中添加".into()));
     }
 
-    // 扫描前先校验每个根目录是否可达：网络盘未挂载 / 凭据缺失 / 路径非法（如
-    // SMB 共享写成 172.18.0.21/songs 而非常规 \\\\host\\share，或相对路径）都会被
+    // 扫描前先校验每个根目录是否可达：网络盘未挂载 / 路径非法（如
+    // SMB 共享未使用 UNC 格式，或写成相对路径）都会被
     // 静默吞掉导致「扫完 0 文件」。这里显式报错让用户看到真实原因。
     //
     // Linux 补充：NTFS 分区（ntfs-3g / ntfs3）按挂载选项决定归属，目录可 stat
@@ -304,14 +304,18 @@ fn resolve_sacd_iso(iso: &Track) -> Option<ResolveOutcome> {
     if tracks.is_empty() {
         return None;
     }
-    // 预导出每轨 DSF（即使个别轨失败也不影响其余轨与整体拆轨）
-    for t in &tracks {
-        let idx = t.sacd_track_index as usize;
-        if let Err(e) = pre_export_sacd_dsf(path, &disc, idx) {
-            eprintln!(
-                "[library] SACD 预导出失败（{} 轨 {}）：{}",
-                iso.file_path, idx, e
-            );
+    // 预导出每轨 DSF（即使个别轨失败也不影响其余轨与整体拆轨）。
+    // Android 内部存储有限，整碟批量导出可达数 GB：跳过预导出，改由播放时
+    // engine::export_sacd_dsf_native 按需导出单轨并复用缓存，避免扫描期撑爆存储。
+    if !cfg!(target_os = "android") {
+        for t in &tracks {
+            let idx = t.sacd_track_index as usize;
+            if let Err(e) = pre_export_sacd_dsf(path, &disc, idx) {
+                eprintln!(
+                    "[library] SACD 预导出失败（{} 轨 {}）：{}",
+                    iso.file_path, idx, e
+                );
+            }
         }
     }
     let mut remap = HashMap::new();
@@ -1030,30 +1034,6 @@ fn cache_stem(track_id: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// 读磁盘缓存原始字节，命中返回 (扩展名, 字节)
-fn read_disk_cache_bytes(
-    cache_dir: &std::path::Path,
-    cache_key: &str,
-) -> Option<(String, Vec<u8>)> {
-    let stem = cache_stem(cache_key);
-    for ext in CACHE_EXTS {
-        let path = cache_dir.join(format!("{}.{}", stem, ext));
-        if let Ok(data) = std::fs::read(&path) {
-            if !data.is_empty() {
-                return Some((ext.to_string(), data));
-            }
-        }
-    }
-    None
-}
-
-/// 读磁盘缓存（应用数据目录 cover-cache/<sha>.<ext>），命中返回 data URL
-fn read_disk_cache(cache_dir: &std::path::Path, cache_key: &str) -> Option<String> {
-    let (_, data) = read_disk_cache_bytes(cache_dir, cache_key)?;
-    let mime = cover::sniff_image_mime(&data);
-    Some(cover::to_data_url(mime, &data))
-}
-
 /// 写磁盘缓存（内嵌/边车/在线任一来源成功后都落盘，下次启动免解析免联网）
 ///
 /// 缓存是纯优化：写失败（目录不可写 / 磁盘满）不影响本次取封面，但会打印一行诊断日志，
@@ -1070,79 +1050,117 @@ fn write_disk_cache(cache_dir: &std::path::Path, track_id: &str, mime: &str, dat
 }
 
 ///
-/// 读取曲目封面，返回可直接用于 `<img src>` 的 data URL；整条链无封面返回 None
-/// （由前端回落到内置默认封面）。
+ /// 读取曲目封面（以**专辑**为主，减少每曲目重复抽取/存储）：
+///  - 若曲目属于专辑（album_id 存在），优先复用专辑级封面缓存（`load_group_cover_path`
+///    已做内存/磁盘缓存与缩略化落盘），同专辑各曲目共享同一份封面；
+///  - 无专辑或专辑未命中时，回退为曲目自身封面（仍缩略化后落盘到曲目键）。
+ ///
+ /// 放大查看等需要原图的场景可走 `library_cover_full`（不缩放）。
+ #[tauri::command]
+ pub async fn library_cover(
+     state: State<'_, AppState>,
+     track_id: String,
+ ) -> AppResult<Option<String>> {
+     // 1) 内存命中
+     {
+         let cache = cover_cache().lock().unwrap();
+         if let Some(hit) = cache.get(&track_id) {
+             return Ok(hit.clone());
+         }
+     }
+ 
+     let cache_dir = cover_cache_dir(&state);
+ 
+     // 2) 取曲目信息与专辑候选（尽快释放库锁，不跨 await 持锁）
+     let (track_opt, album_id, album_tracks, online_enabled) = {
+         let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+         let config = state.config.lock().unwrap();
+         let online_enabled = config.online.enabled
+             && !config.online.provider.is_empty()
+             && config.online.provider != "none";
+         let track = library.get_track(&track_id);
+         let (album_id, album_tracks) = if let Some(ref t) = track {
+             if let Some(ref aid) = t.album_id {
+                 (Some(aid.clone()), library.cover_candidates_of_album(aid, 30))
+             } else {
+                 (None, Vec::new())
+             }
+         } else {
+             (None, Vec::new())
+         };
+         (track, album_id, album_tracks, online_enabled)
+     };
+ 
+     let Some(track) = track_opt else {
+         cover_cache().lock().unwrap().insert(track_id, None);
+         return Ok(None);
+     };
+ 
+     // 3) 专辑维度优先：复用/解析专辑封面，同专辑曲目共享同一份（不按曲目重复抽取）。
+     //    返回**磁盘缓存文件路径**（前端经 convertFileSrc 以 asset 协议加载），
+     //    因此同专辑各曲目在内存里也引用同一个 URL 字符串，不再各自持有 base64。
+     if let Some(aid) = album_id {
+         if let Ok(Some(path)) = load_group_cover_path(&state, &aid, album_tracks, online_enabled).await
+         {
+             cover_cache().lock().unwrap().insert(track_id, Some(path.clone()));
+             return Ok(Some(path));
+         }
+     }
+
+     // 4) 曲目级磁盘缓存（无专辑或专辑未命中时的回退，同样走 asset 协议）
+     if let Some(path) = find_disk_cache_path(&cache_dir, &track_id) {
+         let p = path.to_string_lossy().to_string();
+         cover_cache().lock().unwrap().insert(track_id, Some(p.clone()));
+         return Ok(Some(p));
+     }
+
+     // 5) 回退：解析该曲目自身封面，缩略化后落盘（仅无专辑归属的单曲会走到此处），
+     //    再以路径形式返回，保持 asset 协议统一。
+     let result = cover::resolve_cover(&track, online_enabled).await;
+     let url = match result {
+         Some((mime, data)) => {
+             let (mime, data) = cover::to_thumbnail(&data, mime, cover::COVER_THUMB_MAX);
+             write_disk_cache(&cache_dir, &track_id, &mime, &data);
+             find_disk_cache_path(&cache_dir, &track_id).map(|p| p.to_string_lossy().to_string())
+         }
+         None => None,
+     };
+
+     cover_cache().lock().unwrap().insert(track_id, url.clone());
+     Ok(url)
+     }
+ 
+ /// 全尺寸封面（用于放大查看等场景）：不做缩略化，优先专辑级缓存，缺失时解析原图。
+ #[tauri::command]
+ pub async fn library_cover_full(
+     state: State<'_, AppState>,
+     track_id: String,
+ ) -> AppResult<Option<String>> {
+     let (track_opt, online_enabled) = {
+         let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+         let config = state.config.lock().unwrap();
+         let online_enabled = config.online.enabled
+             && !config.online.provider.is_empty()
+             && config.online.provider != "none";
+         (library.get_track(&track_id), online_enabled)
+     };
+     let Some(track) = track_opt else {
+         return Ok(None);
+     };
+     let result = cover::resolve_cover(&track, online_enabled).await;
+     Ok(result.map(|(mime, data)| cover::to_data_url(mime, &data)))
+ }
+
+/// 封面磁盘缓存目录：%APPDATA%/com.tplayer/cover-cache-v3
 ///
-/// 来源顺序：内嵌标签 → 同名边车图片 → 在线匹配（online.enabled 时）。
-/// 内存缓存（含负缓存）+ 应用数据目录磁盘缓存两级，同一曲目只解析/联网一次。
-#[tauri::command]
-pub async fn library_cover(
-    state: State<'_, AppState>,
-    track_id: String,
-) -> AppResult<Option<String>> {
-    {
-        let cache = cover_cache().lock().unwrap();
-        if let Some(hit) = cache.get(&track_id) {
-            return Ok(hit.clone());
-        }
-    }
-
-    // 磁盘缓存目录：%APPDATA%/com.tplayer/cover-cache
-    let cache_dir = cover_cache_dir(&state);
-
-    if let Some(url) = read_disk_cache(&cache_dir, &track_id) {
-        cover_cache()
-            .lock()
-            .unwrap()
-            .insert(track_id, Some(url.clone()));
-        return Ok(Some(url));
-    }
-
-    // 取曲目与在线开关后立即释放锁（不得跨 await 持锁）
-    let (track, online_enabled) = {
-        let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-        let config = state.config.lock().unwrap();
-        let enabled = config.online.enabled
-            && !config.online.provider.is_empty()
-            && config.online.provider != "none";
-        (library.get_track(&track_id), enabled)
-    };
-    let Some(track) = track else {
-        cover_cache()
-            .lock()
-            .unwrap()
-            .insert(track_id, None);
-        return Ok(None);
-    };
-
-    let result = cover::resolve_cover(&track, online_enabled).await;
-    let url = match result {
-        Some((mime, data)) => {
-            // 落盘前缩略化：展示用封面无需原图分辨率，缩放可大幅降低解码内存与磁盘占用
-            let (mime, data) = cover::to_thumbnail(&data, mime, cover::COVER_THUMB_MAX);
-            write_disk_cache(&cache_dir, &track_id, &mime, &data);
-            Some(cover::to_data_url(&mime, &data))
-        }
-        None => None,
-    };
-
-    cover_cache()
-        .lock()
-        .unwrap()
-        .insert(track_id, url.clone());
-    Ok(url)
-}
-
-/// 封面磁盘缓存目录：%APPDATA%/com.tplayer/cover-cache-v2
-///
-/// 目录名带版本后缀：v2 起写入的是缩略图（见 cover::COVER_THUMB_MAX），与旧版全分辨率
-/// 缓存隔离，避免旧大图被继续读取；旧 `cover-cache` 目录变为孤儿，可手动清理。
+/// v3：封面以「专辑 / 艺术家」维度为主并统一缩略化（见 cover::COVER_THUMB_MAX），
+/// 不再为每个曲目单独抽取与存储，避免同专辑重复占用内存/磁盘；旧版本缓存目录隔离。
 fn cover_cache_dir(state: &State<'_, AppState>) -> PathBuf {
     state
         .config_path
         .parent()
-        .map(|dir| dir.join("cover-cache-v2"))
-        .unwrap_or_else(|| PathBuf::from("cover-cache-v2"))
+        .map(|dir| dir.join("cover-cache-v3"))
+        .unwrap_or_else(|| PathBuf::from("cover-cache-v3"))
 }
 
 /// 分组封面路径内存缓存（含负缓存）；分组封面走 asset 文件 URL，不占 base64 内存

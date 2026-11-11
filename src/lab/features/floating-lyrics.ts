@@ -1,58 +1,90 @@
 /**
  * 实验室·悬浮歌词
  *
- * 实现「脱离主窗口」的悬浮歌词：开启后由后端创建一个**独立**的 Tauri WebView 窗口
- * （label = "floating-lyrics"），与主窗口互不依附，可自由拖动、置顶、半透明。
- * 该窗口挂载独立的精简 Vue 应用（src/floating-lyrics/App.vue），通过 IPC 连到同一
- * 后端并订阅 playback://event，因此主窗口最小化 / 隐藏 / 关闭（托盘驻留）都不影响其显示。
+ * 按平台能力分流到三种呈现：
+ *  - 桌面 Tauri：后端创建独立 WebView 窗口（label = "floating-lyrics"），可拖动 /
+ *    置顶 / 半透明；窗口挂载 src/floating-lyrics/App.vue，主窗口最小化不影响显示。
+ *  - Android Tauri：**原生系统级悬浮窗**（WindowManager，覆盖其他 App / 锁屏 / 车机），
+ *    由 src/native/floatingLyrics 桥把歌词 / 进度 / 样式推给原生层，详见下方同步逻辑。
+ *  - 浏览器预览：无窗口 / 无原生悬浮能力，使用应用内浮层（FloatingLyricsOverlay）。
  *
- * 非 Tauri 环境（浏览器预览）无独立窗口能力，退化为应用内浮层（FloatingLyricsOverlay），
- * 由本模块的 overlayVisible 控制显隐。
+ * 三个分支共用 enable / open / close / toggleVisible 对外契约，调用方无需判平台。
  */
 import { computed, ref } from 'vue'
 
 import { isTauriRuntime, callCommand } from '../../services/ipc'
+import { isAndroid } from '../../utils/platform'
 import { useLabStore } from '../../stores/lab'
+import { androidFloatingLyrics } from '../../native/floatingLyrics'
 
 const isTauri = isTauriRuntime()
+/** Android Tauri：原生悬浮窗 */
+const useNative = isAndroid()
+/** 桌面 Tauri：独立窗口 */
+const useWindow = isTauri && !useNative
+/** 浏览器预览 / 其他：应用内浮层（即 open/close 的最终兜底分支） */
 
-/** 非 Tauri 环境下的应用内浮层显隐（浏览器预览回退） */
+/** 应用内浮层（web）与原生悬浮窗（android）共用的「期望可见」状态 */
 const overlayVisible = ref(false)
-/** Tauri 环境下悬浮窗口是否已开的乐观状态 */
+/** 桌面端悬浮窗口是否已开的乐观状态 */
 const windowOpen = ref(false)
+
+// 原生悬浮窗关闭按钮回传（仅 Android）：同步「期望可见」状态，避免开关与实际显示脱节。
+if (typeof window !== 'undefined' && isAndroid()) {
+  window.addEventListener('android-floating-lyrics', (ev) => {
+    const detail = (ev as CustomEvent<{ visible: boolean }>).detail
+    if (detail && typeof detail.visible === 'boolean' && !detail.visible) {
+      overlayVisible.value = false
+    }
+  })
+}
 
 export function useFloatingLyrics() {
   const lab = useLabStore()
   const enabled = computed(() => lab.isEnabled('floating-lyrics'))
-  /** 当前是否「显示」：Tauri 看窗口、非 Tauri 看浮层 */
-  const isOpen = computed(() => (isTauri ? windowOpen.value : overlayVisible.value))
+  /** 当前是否「显示」：按实际呈现方式取对应状态 */
+  const isOpen = computed(() => (useWindow ? windowOpen.value : overlayVisible.value))
 
   async function open(): Promise<void> {
-    if (isTauri) {
+    if (useWindow) {
       try {
         await callCommand('floating_lyrics_open')
         windowOpen.value = true
       } catch (e) {
-        // 创建窗口失败（权限/运行时异常）时打印，避免静默无窗口
         console.error('[floating-lyrics] 打开悬浮窗口失败:', e)
         throw e
       }
-    } else {
-      overlayVisible.value = true
+      return
     }
+    if (useNative) {
+      overlayVisible.value = true
+      // 未授予「显示在其他应用上」权限时无法显示：引导去系统设置，返回后再次切换即可。
+      if (!androidFloatingLyrics.canDrawOverlay()) {
+        androidFloatingLyrics.requestPermission()
+        return
+      }
+      androidFloatingLyrics.show()
+      return
+    }
+    overlayVisible.value = true
   }
 
   async function close(): Promise<void> {
-    if (isTauri) {
+    if (useWindow) {
       try {
         await callCommand('floating_lyrics_close')
       } catch (e) {
         console.error('[floating-lyrics] 关闭悬浮窗口失败:', e)
       }
       windowOpen.value = false
-    } else {
-      overlayVisible.value = false
+      return
     }
+    if (useNative) {
+      androidFloatingLyrics.hide()
+      overlayVisible.value = false
+      return
+    }
+    overlayVisible.value = false
   }
 
   async function toggleVisible(): Promise<void> {
@@ -60,5 +92,19 @@ export function useFloatingLyrics() {
     else await open()
   }
 
-  return { enabled, isOpen, overlayVisible, open, close, toggleVisible }
+  /** 原生关闭按钮回传：同步「期望可见」状态，避免开关与实际显示脱节 */
+  function syncNativeHidden(): void {
+    if (useNative) overlayVisible.value = false
+  }
+
+  return {
+    enabled,
+    isOpen,
+    overlayVisible,
+    windowOpen,
+    open,
+    close,
+    toggleVisible,
+    syncNativeHidden,
+  }
 }

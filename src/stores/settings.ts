@@ -7,7 +7,7 @@
  *    THEME_STORAGE_KEY = 'tplayer-next.theme'），本 store 既不持有 theme 状态，
  *    也不再把 theme 写进 SETTINGS_STORAGE_KEY，彻底消除双写双源；
  *  - 在线模块默认关闭，且 allowLibraryUpload 默认 false：即使开启在线能力，
- *    也不得自动把本地曲库信息上报给外部服务（见 services/online.ts 的准入检查）；
+ *    相关选项也不会自动启用（见 services/online.ts 的准入检查）；
  *  - 曲库目录是"白名单"的来源：只有在此登记的目录才允许被扫描与读取（见 ARCHITECTURE.md §9）。
  *
  * M2 改造点：把 localStorage 换成应用数据目录下的 config.json（%APPDATA%\com.tplayer），
@@ -99,12 +99,16 @@ export const useSettingsStore = defineStore('settings', () => {
       libraryDirs.value = [...new Set(persisted.libraryDirs.filter(isNonEmptyString))]
     }
     if (persisted.online) {
-      // 安全默认：无论本地存了什么，只要在线能力未开启，上报开关必须回落 false
+      // 安全默认：无论本地存了什么，只要在线能力未开启，相关选项一律回落 false
       const enabled = persisted.online.enabled === true
+      const providers = Array.isArray(persisted.online.lyricsProviders)
+        ? persisted.online.lyricsProviders.filter(isNonEmptyString)
+        : [...DEFAULT_ONLINE_CONFIG.lyricsProviders!]
       online.value = {
         enabled,
         allowLibraryUpload: enabled && persisted.online.allowLibraryUpload === true,
         provider: enabled ? persisted.online.provider ?? 'none' : 'none',
+        lyricsProviders: providers,
       }
     }
     if (typeof persisted.scanOnStartup === 'boolean') {
@@ -218,7 +222,7 @@ export const useSettingsStore = defineStore('settings', () => {
   async function setOnlineEnabled(enabled: boolean): Promise<void> {
     online.value = {
       enabled,
-      // 关闭在线能力时同步关闭上报开关，避免下次开启时"继承"上报表意
+      // 关闭在线能力时同步复位相关选项，避免下次开启时沿用旧值
       allowLibraryUpload: enabled ? online.value.allowLibraryUpload : false,
       provider: enabled ? 'netease' : 'none',
     }
@@ -229,6 +233,19 @@ export const useSettingsStore = defineStore('settings', () => {
     online.value = {
       ...online.value,
       allowLibraryUpload: allowed && online.value.enabled,
+    }
+    persist()
+  }
+
+  /** 勾选/取消某个在线歌词源；保持 canonical 回退顺序（netease → qq → kugou） */
+  function toggleLyricProvider(provider: string, on: boolean): void {
+    const canonical = DEFAULT_ONLINE_CONFIG.lyricsProviders!
+    const set = new Set(online.value.lyricsProviders ?? [])
+    if (on) set.add(provider)
+    else set.delete(provider)
+    online.value = {
+      ...online.value,
+      lyricsProviders: canonical.filter((p) => set.has(p)),
     }
     persist()
   }
@@ -338,6 +355,7 @@ export const useSettingsStore = defineStore('settings', () => {
     removeLibraryDir,
     setOnlineEnabled,
     setAllowLibraryUpload,
+    toggleLyricProvider,
     setCrossfadeEnabled,
     setCrossfadeDuration,
     setReplaygainEnabled,

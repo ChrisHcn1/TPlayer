@@ -1,16 +1,21 @@
 package com.tplayer
 
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -145,7 +150,9 @@ class MediaSessionController(
                 // 永久丢失（其他应用长期占用）：暂停且不再自动恢复
                 if (lastPlaying) dispatchToWebView("pause")
                 needResume = false
-                abandonFocus()
+                // 保留焦点请求：路由切换期间偶发 LOSS 会连带放弃焦点，
+                // 之后的 GAIN 再也收不到，表现为「断开后无法恢复」。
+                // 彻底停止才由 stopForegroundPlayback() 释放焦点。
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 // 短暂丢失（来电 / 其他 App 短暂播放）：暂停，记待恢复
@@ -163,6 +170,8 @@ class MediaSessionController(
                     needResume = false
                     dispatchToWebView("play")
                 }
+                // 焦点回归也可能伴随输出路由变化，顺带重建输出流
+                dispatchAudioEvent("focus")
             }
         }
     }
@@ -189,10 +198,92 @@ class MediaSessionController(
         session.isActive = true
         updatePlayback(false)
         instance = this
+        registerDeviceListeners()
+    }
+
+    private var deviceCallback: AudioDeviceCallback? = null
+    private var noisyReceiver: BroadcastReceiver? = null
+    private var listenersRegistered = false
+    private var lastDeviceEventAt = 0L
+
+    /**
+     * 监听输出设备增删与 ACTION_AUDIO_BECOMING_NOISY。
+     *
+     * Rust 侧 cpal/Oboe 的流绑定在创建时的设备上，路由切换后不会自动跟随；
+     * 这里只负责把变化通知 WebView，由 player_reopen_output 重建输出流。
+     * 使用平台 API，不引入 androidx.media 依赖。
+     */
+    private fun registerDeviceListeners() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val callback = object : AudioDeviceCallback() {
+                    override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                        dispatchAudioEvent("added")
+                    }
+
+                    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                        dispatchAudioEvent("removed")
+                    }
+                }
+                audioManager.registerAudioDeviceCallback(callback, handler)
+                deviceCallback = callback
+            }
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                        if (lastPlaying) dispatchToWebView("pause")
+                        dispatchAudioEvent("noisy")
+                    }
+                }
+            }
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(receiver, filter)
+            }
+            noisyReceiver = receiver
+            listenersRegistered = true
+        }.onFailure { Log.w("TPlayerMedia", "audio device listener unavailable", it) }
+    }
+
+    /**
+     * 设备增删回调常连续到达；按 600ms 合并，避免频繁重建输出流。
+     * `noisy` 只是「立即暂停」提示，不占用合并窗口：拔耳机时随后到达的
+     * removed / added 仍必须派发，否则前端只暂停而不重建输出流，恢复播放时
+     * 旧流仍绑定已失效设备，表现为「进度在走但没声音，只能重启应用」。
+     */
+    private fun dispatchAudioEvent(kind: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (kind != "noisy") {
+            if (now - lastDeviceEventAt < 600L) return
+            lastDeviceEventAt = now
+        }
+        val view = webView ?: return
+        val safe = kind.replace(Regex("[^a-zA-Z0-9_-]"), "")
+        val script =
+            "window.dispatchEvent(new CustomEvent('android-audio-device',{detail:{kind:'$safe'}}))"
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.evaluateJavascript(script, null)
+        } else {
+            view.post { view.evaluateJavascript(script, null) }
+        }
     }
 
     fun release() {
         handler.removeCallbacks(degradeForeground)
+        if (listenersRegistered) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    deviceCallback?.let { audioManager.unregisterAudioDeviceCallback(it) }
+                }
+                noisyReceiver?.let { context.unregisterReceiver(it) }
+            }.onFailure { Log.w("TPlayerMedia", "audio device listener release failed", it) }
+            deviceCallback = null
+            noisyReceiver = null
+            listenersRegistered = false
+        }
         abandonFocus()
         MediaPlaybackService.stop(context)
         session.isActive = false
@@ -357,8 +448,37 @@ class MediaSessionController(
 
         override fun onSeekTo(pos: Long) = dispatchToWebView("seek:$pos")
 
+        // CarLife / 车机媒体浏览器：点选浏览树入口后切到对应分类并从首曲播放
+        override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
+            val collection = when (mediaId) {
+                MediaBrowserController.ID_ALL -> "all"
+                MediaBrowserController.ID_RECENT -> "recent"
+                MediaBrowserController.ID_FAVORITES -> "favorites"
+                else -> null
+            }
+            if (collection != null) dispatchMediaCollection(collection)
+            else dispatchToWebView("play")
+        }
+
+        // 车机语音搜索：先带用户进入搜索页，查询词由界面输入
+        override fun onPlayFromSearch(query: String?, extras: Bundle?) =
+            dispatchMediaCollection("search")
+
         // 音量：蓝牙耳机的硬件音量键经 AVRCP 调整系统 STREAM_MUSIC，由 Android 直接处理，
         // 无需 app 干预即准确响应；此处不 override onSetVolumeTo，避免低 compileSdk 报错。
+    }
+
+    /** 把车机浏览树点选的分类回传前端（detail.collection 为受控常量） */
+    private fun dispatchMediaCollection(collection: String) {
+        val view = webView ?: return
+        val safe = collection.replace(Regex("[^a-zA-Z0-9_-]"), "")
+        val script =
+            "window.dispatchEvent(new CustomEvent('android-media-collection',{detail:{collection:'$safe'}}))"
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.evaluateJavascript(script, null)
+        } else {
+            view.post { view.evaluateJavascript(script, null) }
+        }
     }
 
     /** 把线控指令回传前端（detail.action 与 Windows SMTC 同一套语义） */

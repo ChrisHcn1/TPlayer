@@ -117,7 +117,9 @@ export function normalizeError(error: unknown): AppError {
   if (isAppError(error)) {
     return {
       code: error.code,
-      message: error.message,
+      // MSIX/Store 版自带自编译解码库，后端返回稳定机器码，文案统一走 i18n
+      message:
+        error.code === 'BUNDLED_DEPS_ONLY' ? t('ipc.bundledDepsOnly') : error.message,
       detail: error.detail ?? null,
     }
   }

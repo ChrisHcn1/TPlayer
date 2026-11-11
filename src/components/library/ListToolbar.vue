@@ -14,6 +14,8 @@ interface Props {
   keyword?: string
   showFilter?: boolean
   filterPlaceholder?: string
+  /** 触屏外壳页头已显示同名标题时隐藏大标题，避免窄屏重复占位 */
+  hideTitle?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -21,6 +23,7 @@ const props = withDefaults(defineProps<Props>(), {
   keyword: '',
   showFilter: true,
   filterPlaceholder: '',
+  hideTitle: false,
 })
 
 const filterPlaceholderText = computed(
@@ -84,7 +87,7 @@ onBeforeUnmount(cancelTimer)
 <template>
   <div class="list-toolbar">
     <div class="list-toolbar__left">
-      <h1 class="list-toolbar__title">{{ title }}</h1>
+      <h1 v-if="!hideTitle" class="list-toolbar__title">{{ title }}</h1>
       <span v-if="subtitle" class="list-toolbar__subtitle">{{ subtitle }}</span>
       <div v-if="$slots.actions" class="list-toolbar__actions">
         <slot name="actions" />

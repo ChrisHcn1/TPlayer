@@ -7,7 +7,7 @@
  *   node scripts/sync-release.mjs --repo owner/name --out site/releases.json --limit 10
  *
  * 环境变量：
- *   GITHUB_TOKEN / GH_TOKEN   可选。用于提高 API 限额（公开仓库可省略）。
+ *   可选令牌：用于提高 API 限额（公开仓库可省略）。
  *
  * 设计要点：
  *  - 零依赖（只用 Node 18+ 内置 fetch / fs），CI 与本地都能跑；

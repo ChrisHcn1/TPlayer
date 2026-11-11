@@ -9,7 +9,8 @@
  * 设计原则：
  *  - 缺失依赖**不阻断基础播放**（MP3/FLAC/WAV 等原生格式照常可播），
  *    因此引导是「非阻塞弹窗」：只有用户主动点播放冷门格式失败时才会打断；
- *  - 首次启动时静默检测，只在缺失且用户未忽略时才提示一次；
+ *  - 「工具」页默认隐藏，安装后启动**不弹**安装引导：启动仅做静默检测，
+ *    只有用户主动打开隐藏工具页、发现缺补丁时才按需提示（promptIfMissing）；
  *  - 更新场景下检测到已有依赖即直接复用（后端按公共目录优先查找）。
  */
 import { ref } from 'vue'
@@ -117,16 +118,28 @@ export const useDepsStore = defineStore('deps', () => {
   }
 
   /**
-   * 启动期静默检测：缺失且用户未忽略时才弹引导。
-   * 已安装（或系统已提供）时不做任何提示——这是「更新场景直接复用」的体现。
+   * 启动期静默检测：只刷新状态，绝不主动弹窗。
+   *
+   * 「工具」页已隐藏，安装后首次启动就弹「安装第三方解码组件」会打扰
+   * 绝大多数只用常见格式的用户。弹窗时机收敛到两处（均为用户主动行为）：
+   *  - 用户打开隐藏工具页 → promptIfMissing()；
+   *  - 播放需要补丁的格式失败 → openGuide()。
    */
   async function init(): Promise<void> {
     guideIgnored.value = loadIgnored()
+    await refresh()
+  }
+
+  /**
+   * 用户主动打开「工具」页时调用：缺补丁才提示安装。
+   * 已装好（更新场景复用）、检测不可用、用户点过「不再提示」时一律不打扰；
+   * 仅缺少非必需组件（ffprobe / sacd_extract）也不弹。
+   */
+  async function promptIfMissing(): Promise<void> {
+    guideIgnored.value = loadIgnored()
     const next = await refresh()
-    if (!next) return
-    if (next.ok) return
-    if (guideIgnored.value) return
-    // 必需组件缺失才提示；仅 ffprobe / sacd_extract 缺失属部分功能降级，不打扰
+    // MSIX/Store 自带自编译解码库，任何情况下都不弹「安装第三方解码组件」引导
+    if (!next || next.ok || next.bundled || guideIgnored.value) return
     const missingRequired = next.tools.some((tool) => tool.required && !tool.installed)
     if (missingRequired) {
       guideOpen.value = true
@@ -265,6 +278,8 @@ export const useDepsStore = defineStore('deps', () => {
   /** 状态摘要（设置页卡片顶部一行） */
   function summary(): string {
     if (!status.value) return checking.value ? t('settings.depsChecking') : t('settings.depsNotChecked')
+    // MSIX/Store 版自带自编译解码库，不显示「独立依赖包已安装」以免误导
+    if (status.value.bundled) return t('settings.depsBundled')
     if (status.value.ok) {
       const pack = status.value.installedPack ? `v${status.value.installedPack}` : ''
       return pack ? t('settings.depsInstalledPack', { pack }) : t('settings.depsReady')
@@ -285,6 +300,7 @@ export const useDepsStore = defineStore('deps', () => {
     unavailable,
     refresh,
     init,
+    promptIfMissing,
     openGuide,
     closeGuide,
     dismissGuide,

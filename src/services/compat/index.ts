@@ -272,7 +272,7 @@ export class CompatPlayer implements IPlayer {
     this.dispatch(e)
   }
 
-  /* ---------------- 配置 / 遥测 ---------------- */
+  /* ---------------- 配置 / 统计 ---------------- */
 
   private async ensureConfig(): Promise<CompatConfig> {
     // 运行时若本地 override / kill-switch 发生变化，则重新拉取配置，使「关闭即释放」即时生效

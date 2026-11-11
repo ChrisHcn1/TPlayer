@@ -74,7 +74,10 @@ const tauriLibrary: LibraryService = {
   scan: (force) => callCommand('library_scan', { force: !!force }),
   cancelScan: () => callCommand('library_cancel_scan'),
   tracks: () => callCommand<Track[]>('library_tracks'),
-  cover: (trackId) => callCommand<string | null>('library_cover', { trackId }),
+  // 单曲封面：后端返回 cover-cache 下的磁盘缓存路径（asset 协议），
+  // 经 convertFileSrc 编码为可加载的 asset URL；同专辑曲目共享同一路径，不各自持有 base64。
+  cover: (trackId) =>
+    callCommand<string | null>('library_cover', { trackId }).then(toAssetUrl),
   albumCover: (albumId) =>
     callCommand<string | null>('library_album_cover', { albumId }).then(toAssetUrl),
   artistCover: (artist) =>

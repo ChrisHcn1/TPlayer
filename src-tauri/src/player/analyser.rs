@@ -157,7 +157,12 @@ where
             let p = self.partial.take().unwrap_or(v);
             (p + v) / 2.0
         };
-        if let Some(bins) = self.proc.lock().unwrap().feed(mono) {
+        if let Some(bins) = self
+            .proc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .feed(mono)
+        {
             if let Some(app) = ENGINE_APP.get() {
                 let _ = app.emit("audio-analyser", bins);
             }

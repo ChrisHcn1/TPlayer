@@ -12,7 +12,7 @@ import { DEFAULT_COMPAT_CONFIG, type CompatConfig } from './types'
 import { STORAGE_KEY_PREFIX } from '../../utils/platform'
 
 // 命名隔离（Linux 桌面端）：键前缀按平台分支——Linux 桌面端为 `tplayer.*`，
-// Windows 桌面端与浏览器预览保持历史前缀 `tplayer-next.*`（线上用户数据零影响，
+// Windows 桌面端与浏览器预览保持历史前缀 `tplayer-next.*`（保持既有设置可用，
 // 与 src/constants.ts 的持久化键同一策略，见 utils/platform）。
 export const COMPAT_OVERRIDE_KEY = `${STORAGE_KEY_PREFIX}.compat.config.override`
 const LOCAL_URL_KEY = `${STORAGE_KEY_PREFIX}.compat.config.url`

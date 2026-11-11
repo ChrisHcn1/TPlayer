@@ -48,6 +48,14 @@ pub enum AppError {
     #[error("缺少解码组件：{0}")]
     DependencyMissing(String),
 
+    /// MSIX/Store 自编译内置渠道：禁止安装 / 执行任何外部解码组件
+    ///
+    /// 与 `DEPENDENCY_MISSING` 区分开——后者会弹出「安装解码组件」引导，
+    /// 而 Store 沙箱内根本无法安装，必须给出独立文案且不触发引导。
+    /// message 为稳定机器码，前端按 code 走 i18n（`ipc.bundledDepsOnly`）。
+    #[error("BUNDLED_DEPS_ONLY")]
+    BundledDepsOnly,
+
     #[error("I/O 错误：{0}")]
     Io(#[from] std::io::Error),
 }
@@ -71,11 +79,12 @@ impl AppError {
             Self::Config(_) => "CONFIG_ERROR",
             Self::Converter(_) => "CONVERTER_ERROR",
             Self::DependencyMissing(_) => "DEPENDENCY_MISSING",
+            Self::BundledDepsOnly => "BUNDLED_DEPS_ONLY",
             Self::Io(_) => "IO_ERROR",
         }
     }
 
-    /// 附加细节（可为空）；不含敏感信息，仅用于诊断
+    /// 附加细节（可为空），仅用于诊断
     pub fn detail(&self) -> Option<String> {
         match self {
             Self::Io(error) => Some(error.to_string()),

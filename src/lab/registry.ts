@@ -41,12 +41,6 @@ export const LAB_FEATURES: LabFeatureDef[] = [
     defaultEnabled: false,
   },
   {
-    id: 'cue-sacd-convert',
-    nameKey: 'lab.feature.cueSacdConvert.name',
-    descriptionKey: 'lab.feature.cueSacdConvert.description',
-    defaultEnabled: false,
-  },
-  {
     id: 'audio-visualizer',
     nameKey: 'lab.feature.audioVisualizer.name',
     descriptionKey: 'lab.feature.audioVisualizer.description',

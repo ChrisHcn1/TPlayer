@@ -13,6 +13,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "tauri": "tauri",
+    "dev:win": "tauri dev --features ffmpeg-decode",
     "build:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win.ps1",
     "build:win:msix": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win.ps1 -Target msix",
     "build:deb": "bash scripts/build-deb.sh",

@@ -31,6 +31,11 @@ pub fn deps_status() -> AppResult<DepsStatus> {
 /// 下载并安装依赖包（远端）
 #[tauri::command]
 pub async fn deps_install(app: AppHandle, state: State<'_, AppState>) -> AppResult<InstallResult> {
+    // MSIX/Store 版内置自编译解码库：Store 策略禁止运行时下载并落盘可执行代码，
+    // 且沙箱内也无法执行包外二进制，直接拒绝而不是让用户等一次必然失败的下载。
+    if deps::external_tools_forbidden() {
+        return Err(AppError::BundledDepsOnly);
+    }
     let _guard = InstallGuard::acquire(&state)?;
 
     let app_for_progress = app.clone();
@@ -67,6 +72,9 @@ pub async fn deps_install_local(
     state: State<'_, AppState>,
     path: String,
 ) -> AppResult<InstallResult> {
+    if deps::external_tools_forbidden() {
+        return Err(AppError::BundledDepsOnly);
+    }
     let _guard = InstallGuard::acquire(&state)?;
 
     let bytes = std::fs::read(&path)
@@ -97,12 +105,18 @@ pub async fn deps_install_local(
 /// 打开公共依赖目录（用户手动放置 ffmpeg / ffprobe / sacd_extract）
 #[tauri::command]
 pub fn deps_open_folder() -> AppResult<()> {
+    if deps::external_tools_forbidden() {
+        return Err(AppError::BundledDepsOnly);
+    }
     deps::open_deps_dir()
 }
 
 /// 卸载已安装的依赖包（清空公共依赖目录下的 packs；主程序内置副本不受影响）
 #[tauri::command]
 pub fn deps_remove() -> AppResult<DepsStatus> {
+    if deps::external_tools_forbidden() {
+        return Err(AppError::BundledDepsOnly);
+    }
     deps::remove_packs()?;
     Ok(deps::status())
 }

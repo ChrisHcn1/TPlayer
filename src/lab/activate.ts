@@ -28,9 +28,8 @@ export function activateLabFeatures(): void {
   // 元数据增强：后端扫描期原子开关，在 `lab_set_feature` 中实时同步 ENHANCED_METADATA，
   // 且切换时触发一次强制重扫，使已扫描曲目按新模式重新解析，无需前端钩子。
 
-  // CUE/SACD 分轨转换：本体在「音频转换」页（ConverterView）按
-  // `lab.isEnabled('cue-sacd-convert')` 门控暴露分轨 UI，由后端
-  // `converter_split` 执行，无需在此挂载反应式钩子。
+  // CUE/SACD 分轨转换已作为「工具」页的原生能力：ConverterView 统一接收 .cue / .iso，
+  // 由后端 expand_input 自动展开分轨，不再有实验室开关，也无需在此挂载钩子。
 
   // 歌词边车元数据补全：已并入「元数据增强」（enhanced-metadata），无独立开关；
   // 挂载于共享的 TrackRow 组件（useLyricsMetadata 内部按 lab.isEnabled('enhanced-metadata') 自门控），

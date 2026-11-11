@@ -875,6 +875,13 @@ impl PlayerHandle {
         None
     }
 
+    /// 音频输出设备变化后重建输出流并从当前位置恢复（Android 耳机 / 蓝牙切换）。
+    /// 不改状态机状态，也不发事件：进度条与 UI 保持连续。
+    pub fn reopen_output(&mut self) -> AppResult<()> {
+        let position = self.current_position();
+        self.engine.reopen_stream(position)
+    }
+
     pub fn pause(&mut self, app: &AppHandle) -> AppResult<()> {
         if self.snapshot.status != PlaybackStatus::Playing {
             return Ok(());

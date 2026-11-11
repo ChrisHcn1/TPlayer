@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use crate::error::AppResult;
-use crate::lyrics::online;
+use crate::lyrics::online::{self, LyricProvider};
 use crate::lyrics::parser::{self, Lyrics, LyricsSource, SidecarMeta};
 use crate::AppState;
 
@@ -51,12 +51,29 @@ pub async fn lyrics_load(
     track_id: String,
 ) -> AppResult<Option<Lyrics>> {
     // 取出所需数据后立即释放锁（不得跨 await 持锁）
-    let (track, online_enabled) = {
+    let (track, online_enabled, lyric_providers) = {
         let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
         let config = state.config.lock().unwrap();
-        let track = library.get_track(&track_id);
-        let enabled = config.online.enabled && !config.online.provider.is_empty() && config.online.provider != "none";
-        (track, enabled)
+        let enabled = config.online.enabled
+            && !config.online.provider.is_empty()
+            && config.online.provider != "none";
+        // 解析歌词源回退顺序；空列表回落为全部启用（netease → qq → kugou）
+        let providers: Vec<LyricProvider> = if config.online.lyrics_providers.is_empty() {
+            LyricProvider::all().to_vec()
+        } else {
+            config
+                .online
+                .lyrics_providers
+                .iter()
+                .filter_map(|s| LyricProvider::parse(s))
+                .collect()
+        };
+        let providers: Vec<LyricProvider> = if providers.is_empty() {
+            LyricProvider::all().to_vec()
+        } else {
+            providers
+        };
+        (library.get_track(&track_id), enabled, providers)
     };
     let Some(track) = track else { return Ok(None) };
     // Linux：曲库路径可能是非 UTF-8 文件名的容错编码（NTFS 场景），
@@ -90,7 +107,7 @@ pub async fn lyrics_load(
     if online_enabled {
         let duration_ms = (track.duration * 1000.0) as u64;
         if let Some(content) =
-            online::fetch_lyrics(&track.title, &track.artists, duration_ms).await
+            online::fetch_lyrics(&track.title, &track.artists, duration_ms, &lyric_providers).await
         {
             // 落盘边车失败不阻断返回（目录只读等场景降级为纯在线歌词）
             let _ = std::fs::write(&sidecar, &content);

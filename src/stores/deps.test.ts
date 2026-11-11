@@ -1,9 +1,9 @@
 /**
  * stores/deps.ts — 解码组件依赖管理 store 单元测试
  *
- * 覆盖方案要求的三个关键分支：
+ * 覆盖方案要求的关键分支：
  *  1. 更新场景：本地已有依赖 → 检测到即复用，不弹引导；
- *  2. 首次安装：缺少必需组件 → 弹引导；
+ *  2. 工具页首次打开：缺少必需组件 → 弹引导（启动 init 不弹）；
  *  3. 缺依赖反馈：安装失败保留原因（网络 / 校验 / 解压）。
  *
  * 后端调用全部 mock（services/deps），不触碰真实文件系统与网络。
@@ -32,7 +32,9 @@ vi.mock('../i18n', () => ({
       'settings.depsSource.deps': '独立依赖包',
       'settings.depsSource.programDir': '程序内置',
       'settings.depsSource.system': '系统安装',
+      'settings.depsSource.bundled': '自编译内置',
       'settings.depsSource.missing': '未安装',
+      'settings.depsBundled': '已内置自编译解码库，无需安装外部组件',
       'settings.depsInstalledVersion': '解码组件已安装（v{version}）',
       'settings.depsAlreadyUpToDate': '解码组件已是最新版本，无需更新',
       'settings.depsInstallFailedPrefix': '安装解码组件失败：',
@@ -98,6 +100,7 @@ function makeStatus(overrides: Partial<DepsStatus> = {}): DepsStatus {
     missing: ['ffmpeg', 'ffprobe', 'sacd_extract'],
     ok: false,
     installable: true,
+    bundled: false,
     ...overrides,
   }
 }
@@ -147,18 +150,27 @@ describe('useDepsStore — 检测', () => {
 })
 
 describe('useDepsStore — 引导触发分支', () => {
-  it('更新场景：已有依赖 → 直接复用，不弹引导', async () => {
-    vi.mocked(depsService.status).mockResolvedValue(readyStatus())
+  it('启动 init 只静默检测：即使缺必需组件也不弹引导', async () => {
+    vi.mocked(depsService.status).mockResolvedValue(makeStatus())
     const store = useDepsStore()
     await store.init()
+    expect(store.guideOpen).toBe(false)
+    // 静默检测仍要刷新状态，供设置页展示
+    expect(store.status?.ok).toBe(false)
+  })
+
+  it('更新场景：已有依赖 → 打开工具页也不弹引导', async () => {
+    vi.mocked(depsService.status).mockResolvedValue(readyStatus())
+    const store = useDepsStore()
+    await store.promptIfMissing()
     expect(store.guideOpen).toBe(false)
     expect(store.summary()).toContain('已安装')
   })
 
-  it('首次安装：缺少必需组件 → 弹引导', async () => {
+  it('工具页首次打开：缺少必需组件 → 弹引导', async () => {
     vi.mocked(depsService.status).mockResolvedValue(makeStatus())
     const store = useDepsStore()
-    await store.init()
+    await store.promptIfMissing()
     expect(store.guideOpen).toBe(true)
     expect(store.summary()).toContain('FFmpeg')
   })
@@ -167,22 +179,48 @@ describe('useDepsStore — 引导触发分支', () => {
     const partial = makeStatus({ missing: ['ffprobe'], ok: true })
     vi.mocked(depsService.status).mockResolvedValue(partial)
     const store = useDepsStore()
-    await store.init()
+    await store.promptIfMissing()
     expect(store.guideOpen).toBe(false)
   })
 
-  it('用户选择「不再提示」→ 后续启动不再弹引导', async () => {
-    vi.mocked(depsService.status).mockResolvedValue(makeStatus())
+  it('MSIX 自编译内置渠道 → 不弹第三方依赖安装引导', async () => {
+    const bundled = makeStatus({
+      bundled: true,
+      ok: true,
+      installable: false,
+      missing: [],
+    })
+    vi.mocked(depsService.status).mockResolvedValue(bundled)
     const store = useDepsStore()
     await store.init()
+    expect(store.guideOpen).toBe(false)
+    await store.promptIfMissing()
+    expect(store.guideOpen).toBe(false)
+    expect(store.summary()).toContain('自编译')
+  })
+
+  it('检测接口不可用 → 静默降级，不弹引导', async () => {
+    vi.mocked(depsService.status).mockRejectedValue(new Error('IPC unavailable'))
+    const store = useDepsStore()
+    await store.promptIfMissing()
+    expect(store.guideOpen).toBe(false)
+    expect(store.unavailable).toBe(true)
+  })
+
+  it('用户选择「不再提示」→ 后续打开工具页不再弹引导', async () => {
+    vi.mocked(depsService.status).mockResolvedValue(makeStatus())
+    const store = useDepsStore()
+    await store.promptIfMissing()
     expect(store.guideOpen).toBe(true)
     store.dismissGuide()
     expect(store.guideOpen).toBe(false)
     expect(store.guideIgnored).toBe(true)
 
-    // 重新初始化（模拟下次启动）：读取持久化标记后不再弹窗
+    // 重新初始化（模拟下次启动）+ 再打开工具页：持久化标记生效，不再弹窗
     const store2 = useDepsStore()
     await store2.init()
+    expect(store2.guideOpen).toBe(false)
+    await store2.promptIfMissing()
     expect(store2.guideOpen).toBe(false)
   })
 })
@@ -269,6 +307,7 @@ describe('useDepsStore — 来源与文案', () => {
     expect(store.sourceLabel('programDir')).toBe('程序内置')
     expect(store.sourceLabel('system')).toBe('系统安装')
     expect(store.sourceLabel('missing')).toBe('未安装')
+    expect(store.sourceLabel('bundled')).toBe('自编译内置')
   })
 
   it('工具名与用途有中文说明', () => {

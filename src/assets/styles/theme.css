@@ -169,11 +169,12 @@
   --size-control-h-lg: 40px;
 
   /* Android 系统栏避让：由 services/androidInsets.ts 用原生 insets 覆写。
-     原生插件不可用时至少保留状态栏高度兜底，避免顶部按钮被系统图标压住。 */
-  --app-inset-top: max(env(safe-area-inset-top, 0px), 24px);
-  --app-inset-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
-  --app-inset-left: env(safe-area-inset-left, 0px);
-  --app-inset-right: env(safe-area-inset-right, 0px);
+     兜底值刻意用纯 px，不用 max()/env() —— 老车机 WebView 不支持 max() 时
+     整条自定义属性会失效，导致下游 calc()/grid-template-rows 一并失效而黑屏。 */
+  --app-inset-top: 24px;
+  --app-inset-bottom: 16px;
+  --app-inset-left: 0px;
+  --app-inset-right: 0px;
   /* 播放条高度供 Teleport 到 body 的辅助面板定位（与 .app-shell--mobile 保持一致） */
   --app-playerbar-h: 160px;
   --size-scrollbar: 10px;

@@ -53,7 +53,7 @@
             theme === 'light' ? '#f0f1f4' : '#0f1115'
           )
         } catch (e) {
-          /* localStorage 不可用（隐私模式/受限 WebView）时，保留静态默认值 dark */
+          /* localStorage 不可用（受限 WebView）时，保留静态默认值 dark */
         }
       })()
     </script>
@@ -87,6 +87,13 @@
   </head>
   <body>
     <div id="app"></div>
+    <!--
+      启动看门狗：普通 script（非 module）+ 纯 ES5，先于主 bundle 加载。
+      老车机 WebView 若无法解析/执行主 bundle，页面会只剩深色底（黑屏）；
+      该脚本会在启动超时后显示可读的诊断面板（错误 + UA + 重载），便于定位。
+      正常启动路径下它会自动退出，零副作用。
+    -->
+    <script src="./boot-guard.js"></script>
     <script type="module" src="/src/main.ts"></script>
   </body>
   <style>

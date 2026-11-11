@@ -97,9 +97,16 @@ foreach ($a in $abis) {
         # 也显著降低 ar 归档时的 .o 列表长度。
         "--disable-decoders --disable-encoders --disable-muxers --disable-demuxers --disable-parsers --disable-protocols",
         "--enable-protocol=file",
-        "--enable-demuxer='flac,wav,caf,mov,matroska,ogg,ape,wv,tta,dff,dsf,aiff,m4a,w64'",
-        "--enable-parser='aac,mlp,dca,dts,opus,dsd,flac'",
-        "--enable-decoder='flac,alac,ape,wavpack,tta,tak,dsd,mp3*,aac*,vorbis,opus,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,mlp,dca,dts,truehd'",
+        # 注意必须用 ffmpeg 8 的真实组件名：configure 对 --enable-decoder=xxx 中的
+        # 未知名字会静默忽略（`--disable-decoders` 后不会报错），曾经写成 `dsd` /
+        # `dts` 导致 DSD、DTS 解码器实际根本没编进库，是 Android 端无声的主因之一。
+        #  - DSD：dsf 解复用器 + dsd_lsbf/dsd_msbf(_planar) 解码器；dff 由 iff 解复用器处理
+        #  - DST：SACD ISO 的 DST 压缩区由 Rust 封装为 DFF，需 iff 解复用器 + dst 解码器
+        #  - DTS：dts 解复用器（裸 .dts）+ dca 解码器 + dca 解析器
+        #  - SACD ISO：未压缩区导出单轨 DSF（dsf + dsd_lsbf）；DST 区导出单轨 DFF（iff + dst）
+        "--enable-demuxer='flac,wav,caf,mov,matroska,ogg,ape,wv,tta,tak,iff,dsf,dsdiff,dts,aiff,m4a,w64,ac3'",
+        "--enable-parser='aac,mlp,dca,opus,flac,ac3'",
+        "--enable-decoder='flac,alac,ape,wavpack,tta,tak,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,dst,mp3*,aac*,vorbis,opus,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,mlp,dca,truehd'",
         "--enable-swresample --enable-avformat --enable-avcodec --enable-avutil",
         "--enable-static --disable-shared"
     ) -join ' '

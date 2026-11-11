@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="car_media_all">全部歌曲</string>
+    <string name="car_media_recent">最近播放</string>
+    <string name="car_media_favorites">收藏</string>
+</resources>

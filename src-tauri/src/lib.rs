@@ -14,8 +14,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 #[cfg(not(mobile))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent};
-// Emitter::emit 仅用于桌面托盘 / SACD 校正线程，移动端该线程已门控。
-#[cfg(not(mobile))]
+// Emitter::emit 用于桌面托盘与启动期 SACD 时长校正事件；校正线程移动端同样运行，
+// 故 trait 必须无条件导入（否则 Android 报 no method named `emit`）。
 use tauri::Emitter;
 // Listener::listen 仅用于桌面托盘块的 playback://event 同步，移动端不编译该块。
 #[cfg(not(mobile))]
@@ -35,6 +35,7 @@ pub mod deps;
 pub mod error;
 pub mod library;
 pub mod lyrics;
+pub mod paths;
 pub mod player;
 pub mod replaygain;
 pub mod security;
@@ -113,6 +114,13 @@ pub fn run() {
     builder
         .setup(|app| {
             let app_handle = app.handle().clone();
+
+            // Android 的 std::env::temp_dir() 指向 /data/local/tmp 且应用无写权限；
+            // 注入应用私有 cacheDir，SACD ISO 分轨的临时 DSF/DFF 与解码日志才能落盘。
+            #[cfg(target_os = "android")]
+            if let Ok(dir) = app.path().cache_dir() {
+                crate::paths::init_cache_dir(dir);
+            }
 
             // 数据目录：Windows 上为 %APPDATA%\com.tplayer（由 identifier 决定）
             let app_data_dir = app
@@ -230,12 +238,10 @@ pub fn run() {
             }
 
             // 启动期 SACD 分轨时长校正（后台线程，不阻塞首屏）：
-            // 时长只能由 sacd_extract -P 给出（DST 压缩区数据量 ≠ 播放时长），旧版本
-            // 按字节推算入库的值会一直留在库里，必须重扫才会更新。这里在启动后
-            // 重新探测并就地改 duration，升级即修正，无需用户手动重扫。
-            // 探测在曲库锁外进行（每碟几十毫秒），只在收集/写回时短暂持锁。
-            // 移动端无 sacd_extract 可执行文件，曲库也不会含桌面 ISO 路径，跳过该后台线程。
-            #[cfg(not(mobile))]
+            // 权威时长来自 SACDTRL2 的 MM:SS:FF 时长码（纯 Rust 解析，与 Windows
+            // sacd_extract -P 同源），Android 无外部工具同样可用。旧版本按 DST 压缩
+            // 数据量推算入库的错值不会自行消失，这里启动后就地修正，无需手动重扫。
+            // 探测在曲库锁外进行，只在收集/写回时短暂持锁，桌面与移动端一致。
             {
                 let app_bg = app_handle.clone();
                 std::thread::spawn(move || {
@@ -500,6 +506,7 @@ pub fn run() {
             commands::player::player_get_eq,
             commands::player::player_set_sleep_timer,
             commands::player::player_cancel_sleep_timer,
+            commands::player::player_reopen_output,
             commands::player::player_sleep_timer_status,
             commands::player::player_remove_from_queue,
             commands::player::player_dispose,
@@ -510,6 +517,7 @@ pub fn run() {
             commands::library::library_cancel_scan,
             commands::library::library_tracks,
             commands::library::library_cover,
+            commands::library::library_cover_full,
             commands::library::library_album_cover,
             commands::library::library_artist_cover,
             commands::library::library_aggregates,
@@ -584,13 +592,25 @@ pub fn run() {
             commands::floating_lyrics::floating_lyrics_close,
             #[cfg(desktop)]
             commands::floating_lyrics::floating_lyrics_is_open,
-            // Android 系统目录访问（SAF）：选目录 / 重同步 / 撤销授权
-            #[cfg(target_os = "android")]
-            crate::library::saf::android_pick_library_tree,
+            // Android 媒体库目录：一次性全局授权后的系统目录选择器 / 目录浏览 / 清单同步 / 状态查询
             #[cfg(target_os = "android")]
             crate::library::saf::android_sync_library,
             #[cfg(target_os = "android")]
             crate::library::saf::android_release_library_tree,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_storage_access_info,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_list_storage_roots,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_list_child_dirs,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_request_all_files_access,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_import_local_dirs,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_system_picker_available,
+            #[cfg(target_os = "android")]
+            crate::library::saf::android_pick_library_tree,
             // Android 系统栏占位（状态栏 / 手势条避让）
             #[cfg(target_os = "android")]
             crate::library::insets::android_window_insets,

@@ -3,8 +3,8 @@
 #
 # 卸载后处理逻辑：
 #   remove  —— dpkg 已删除包内文件，此处只做缓存刷新；
-#   purge   —— 额外清理本包创建的系统级目录（用户数据 ~/.local/share/<id>
-#              不受影响；需连用户数据一并清除请用 scripts/uninstall-deb.sh --purge-data）；
+#   purge   —— 额外清理本包创建的系统级目录（应用数据 ~/.local/share/<id>
+#              不受影响；需连应用数据一并清除请用 scripts/uninstall-deb.sh --purge-data）；
 #   其余状态 —— 无需处理。
 set -e
 

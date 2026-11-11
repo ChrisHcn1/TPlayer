@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use crate::error::{AppError, AppResult};
-// 仅桌面 SACD 分轨解码使用；Android 的路径已在上方 cfg 裁掉。
-#[cfg(not(target_os = "android"))]
-use crate::library::sacd::{cached_dsf_path, ensure_sacd_cache_fresh, SacdDisc};
+// SACD 分轨缓存 / 解包：桌面播放链与 Android 纯 Rust 解包共用。
+use crate::library::sacd::{
+    cached_dff_path, cached_dsf_path, ensure_sacd_cache_fresh, SacdDisc,
+};
 use crate::player::analyser::{AnalyserProcessor, AnalyserSource};
 
 /// symphonia 原生可解码的扩展名；其余格式走 ffmpeg 子进程解码为 PCM。
@@ -80,7 +81,8 @@ const FFMPEG_EXT: &[&str] = &["wma", "aif", "aiff", "ape", "wv", "tta", "tak", "
 ///   16k 更亮/细节更多但噪声更明显
 ///   8k  极干净但偏闷（损失更多高频空气感）
 /// 不同 SACD 噪声强度不同，可依听感调整本常量。
-const DSD_LOWPASS_HZ: u32 = 10000;
+/// 进程内 `FfmpegSource` 的 DSD 路径同样使用此值（见 ffmpeg_decoder.rs）。
+pub(crate) const DSD_LOWPASS_HZ: u32 = 10000;
 
 /// DTS 位流同步字表（与 ffmpeg dca_parser 一致，按大端 32-bit 读入后比较）
 const DTS_SYNC_WORDS: &[u32] = &[
@@ -262,6 +264,12 @@ pub fn resolve_ffprobe() -> Option<PathBuf> {
 /// 避免写死 `-ar/-ac`（不同格式/文件的采样率与声道数各异）。ffprobe 缺失或解析
 /// 失败返回 None，由调用方回退到扩展名判定与安全默认值。
 fn probe_audio_stream(path: &Path) -> Option<(bool, u32, u16)> {
+    // 屏蔽外部 ffprobe CLI：启用自编译 ffmpeg 时，进程内 FfmpegSource 直接解码，
+    // 无需 ffprobe 探测采样率/声道（调用方已回退到扩展名判定与安全默认）。
+    #[cfg(feature = "ffmpeg-decode")]
+    {
+        return None;
+    }
     // 缓存键含文件大小与修改时间：文件被替换/重新编码后自动失效。
     // 命中缓存可完全避免 fork ffprobe（Windows 冷启动可达 100ms 级），
     // 这是引擎线程在切歌/预加载期间保持响应的关键——探测与解码准备都在
@@ -353,6 +361,12 @@ pub struct AudioCodecInfo {
 ///
 /// 注：扫描阶段调用，非播放引擎热路径，不做缓存（DTS 等稀有格式占比极低）。
 pub fn probe_audio_codec(path: &Path) -> Option<AudioCodecInfo> {
+    // 屏蔽外部 ffprobe CLI：自编译 ffmpeg 启用时，DTS 子类型等高级探测走进程内解码即可，
+    // 此处直接返回 None，由调用方保留 lofty 既有结果（可能为空）。
+    #[cfg(feature = "ffmpeg-decode")]
+    {
+        return None;
+    }
     let ffprobe = resolve_ffprobe()?;
     let out = crate::util::hidden_command(ffprobe)
         .args([
@@ -394,6 +408,16 @@ pub fn probe_audio_codec(path: &Path) -> Option<AudioCodecInfo> {
     })
 }
 
+/// ffmpeg 解码能力是否可用。
+/// - 启用 `ffmpeg-decode`：进程内自编译 ffmpeg 已编入二进制，恒为 true
+///   （此时无外部 `ffmpeg.exe`，不能再用 `resolve_ffmpeg()` 判断）。
+/// - 默认构建：以外部 ffmpeg 是否存在为准。
+#[cfg(feature = "ffmpeg-decode")]
+pub fn ffmpeg_available() -> bool {
+    true
+}
+
+#[cfg(not(feature = "ffmpeg-decode"))]
 pub fn ffmpeg_available() -> bool {
     resolve_ffmpeg().is_some()
 }
@@ -415,6 +439,12 @@ pub fn probe_duration(path: &Path) -> Option<f64> {
     #[cfg(target_os = "linux")]
     let path = &crate::library::scan_linux::resolve_path_str(&path.to_string_lossy());
 
+    // 屏蔽外部 ffprobe/ffmpeg CLI：启用自编译 ffmpeg 时，时长改由进程内 libavformat 取得
+    #[cfg(feature = "ffmpeg-decode")]
+    {
+        // FfmpegSource::probe_duration 返回毫秒，本函数约定返回秒
+        return crate::player::ffmpeg_decoder::FfmpegSource::probe_duration(path).map(|ms| ms as f64 / 1000.0);
+    }
     // 1) ffprobe 首选
     if let Some(ffprobe) = resolve_ffprobe() {
         let mut cmd = crate::util::hidden_command(ffprobe);
@@ -540,6 +570,9 @@ enum EngineCommand {
     /// 更新实验室均衡器配置（频段增益 + 总开关）；新建/接管链路时应用，已在播的链路
     /// 通过 EqProcessor::set_config 热更新（下一帧即生效）。
     SetEq(EqConfig),
+    /// 音频输出设备变化后重建输出流，并从给定位置恢复当前曲目
+    /// （Android 耳机插拔 / 蓝牙 A2DP 连接与断开）
+    ReopenStream(u64, mpsc::Sender<AppResult<()>>),
 }
 
 /// 引擎句柄（Send）：PlayerHandle 通过它控制播放
@@ -603,6 +636,17 @@ impl EngineHandle {
             .send(EngineCommand::SetMuted(m))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))
     }
+
+    /// 输出设备变化后重建流并从指定位置恢复当前曲目（带同步回执）
+    pub fn reopen_stream(&self, position_ms: u64) -> AppResult<()> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        self.tx
+            .send(EngineCommand::ReopenStream(position_ms, ack_tx))
+            .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
+        ack_rx
+            .recv()
+            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+    }
     /// 当前曲目是否已在引擎侧播完（sink 无音源）
     pub fn is_current_ended(&self) -> bool {
         let (ack_tx, ack_rx) = mpsc::channel();
@@ -661,6 +705,56 @@ impl EngineHandle {
     }
 }
 
+/// 把引擎线程的 panic 追加写入 `%TEMP%\TPlayer\panic.log`。
+fn append_engine_log(line: &str) {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join("TPlayer");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("panic.log"))
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", ts, line);
+    }
+}
+
+/// 提取 panic payload 的可读文本。
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic>".to_string()
+    }
+}
+
+/// 安装一次性 panic hook：记录 `文件:行` + 消息后转交默认 hook（开发构建仍打印）。
+fn install_panic_hook() {
+    static SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SET.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "?".to_string());
+        append_engine_log(&format!(
+            "PANIC {} :: {}",
+            loc,
+            panic_payload_message(info.payload())
+        ));
+        default_hook(info);
+    }));
+}
+
 /// 启动引擎线程，返回可发送命令的句柄
 pub fn spawn_engine() -> EngineHandle {
     let (tx, rx) = mpsc::channel::<EngineCommand>();
@@ -668,6 +762,7 @@ pub fn spawn_engine() -> EngineHandle {
     .name("audio-engine".into())
     .spawn(move || {
         let mut engine = RodioEngine::new();
+        install_panic_hook();
             // 引擎级交叉淡化配置：是否启用 + 时长（ms）
             // 初始值与 `RodioEngine::fade_ms` 及 config 默认一致（1000ms），
             // 避免 set_crossfade 下发前两者不同步导致淡出起点按错误时长计算。
@@ -689,59 +784,74 @@ pub fn spawn_engine() -> EngineHandle {
                     20
                 };
                 match rx.recv_timeout(Duration::from_millis(tick_ms)) {
-                    Ok(cmd) => match cmd {
-                        EngineCommand::Play(path, gain, range, sacd, ack) => {
-                            let _ = ack.send(engine.play(&path, gain, range, sacd));
-                        }
-                        EngineCommand::PlayAt(path, pos_ms, gain, ack) => {
-                            let _ = ack.send(engine.play_at(&path, pos_ms, gain));
-                        }
-                        EngineCommand::Pause => {
-                            let _ = engine.pause();
-                        }
-                        EngineCommand::Resume => {
-                            let _ = engine.resume();
-                        }
-                        EngineCommand::Stop => {
-                            let _ = engine.stop();
-                        }
-                        EngineCommand::Seek(ms) => {
-                            let _ = engine.seek(ms);
-                        }
-                        EngineCommand::SetVolume(v) => {
-                            let _ = engine.set_volume(v);
-                        }
-                        EngineCommand::SetMuted(m) => {
-                            let _ = engine.set_muted(m);
-                        }
-                        EngineCommand::IsEnded(ack) => {
-                            let _ = ack.send(engine.current_ended());
-                        }
-                        EngineCommand::SetCrossfade(enabled, duration_ms) => {
-                            fade_enabled = enabled;
-                            fade_duration_ms = duration_ms;
-                            engine.fade_ms = duration_ms;
-                        }
-                        EngineCommand::Preload(path, gain, range, sacd, ack) => {
-                            let _ = ack.send(engine.preload(&path, gain, range, sacd));
-                        }
-                        EngineCommand::SwapToNext(ack) => {
-                            let _ = ack.send(engine.swap_to_next());
-                        }
-                        EngineCommand::SetReplayGain(enabled) => {
-                            engine.replaygain_enabled = enabled;
-                            // 开关变化时当前曲目立即按新策略重算目标音量
-                            if engine.fade_in_started.is_none() {
-                                engine.apply_volume();
+                    Ok(cmd) => {
+                        // 单条命令 panic 不得杀死整个引擎线程（否则后续命令全部报“引擎线程已退出”）：
+                        // 捕获后把位置+消息写入 %TEMP%\TPlayer\panic.log，线程继续服务。
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            match cmd {
+                                EngineCommand::Play(path, gain, range, sacd, ack) => {
+                                    let _ = ack.send(engine.play(&path, gain, range, sacd));
+                                }
+                                EngineCommand::PlayAt(path, pos_ms, gain, ack) => {
+                                    let _ = ack.send(engine.play_at(&path, pos_ms, gain));
+                                }
+                                EngineCommand::Pause => {
+                                    let _ = engine.pause();
+                                }
+                                EngineCommand::Resume => {
+                                    let _ = engine.resume();
+                                }
+                                EngineCommand::Stop => {
+                                    let _ = engine.stop();
+                                }
+                                EngineCommand::Seek(ms) => {
+                                    let _ = engine.seek(ms);
+                                }
+                                EngineCommand::SetVolume(v) => {
+                                    let _ = engine.set_volume(v);
+                                }
+                                EngineCommand::SetMuted(m) => {
+                                    let _ = engine.set_muted(m);
+                                }
+                                EngineCommand::IsEnded(ack) => {
+                                    let _ = ack.send(engine.current_ended());
+                                }
+                                EngineCommand::SetCrossfade(enabled, duration_ms) => {
+                                    fade_enabled = enabled;
+                                    fade_duration_ms = duration_ms;
+                                    engine.fade_ms = duration_ms;
+                                }
+                                EngineCommand::Preload(path, gain, range, sacd, ack) => {
+                                    let _ = ack.send(engine.preload(&path, gain, range, sacd));
+                                }
+                                EngineCommand::SwapToNext(ack) => {
+                                    let _ = ack.send(engine.swap_to_next());
+                                }
+                                EngineCommand::SetReplayGain(enabled) => {
+                                    engine.replaygain_enabled = enabled;
+                                    // 开关变化时当前曲目立即按新策略重算目标音量
+                                    if engine.fade_in_started.is_none() {
+                                        engine.apply_volume();
+                                    }
+                                }
+                                EngineCommand::SetRate(rate) => {
+                                    let _ = engine.set_rate(rate);
+                                }
+                                EngineCommand::SetEq(cfg) => {
+                                    engine.set_eq(cfg);
+                                }
+                                EngineCommand::ReopenStream(position_ms, ack) => {
+                                    let _ = ack.send(engine.reopen_stream(position_ms));
+                                }
                             }
+                        }));
+                        if let Err(payload) = outcome {
+                            append_engine_log(&format!(
+                                "engine command panicked: {}",
+                                panic_payload_message(&*payload)
+                            ));
                         }
-                        EngineCommand::SetRate(rate) => {
-                            let _ = engine.set_rate(rate);
-                        }
-                        EngineCommand::SetEq(cfg) => {
-                            engine.set_eq(cfg);
-                        }
-                    },
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -768,6 +878,8 @@ struct Playback {
     /// CUE 分轨范围 (起始毫秒, 时长毫秒)；seek 时用于叠加基址并以剩余时长限长，
     /// 避免越界到下一轨
     range: Option<(u64, u64)>,
+    /// SACD 虚拟轨索引；输出设备重建后按 ISO + 轨号重新装载（不能把 ISO 当音频打开）
+    sacd_idx: Option<u32>,
 }
 
 impl Playback {
@@ -833,6 +945,8 @@ struct RodioEngine {
     muted: bool,
     /// 当前曲目路径（ffmpeg 后端 seek 需带 -ss 重启进程）
     current_path: Option<PathBuf>,
+    /// 当前曲目的 ReplayGain 参数（输出设备重建后重新装载时复用）
+    current_gain: Option<(f32, f32)>,
     /// 当前曲目是否走 ffmpeg 管道（决定 seek 方式）
     current_is_ffmpeg: bool,
     /// 预加载的下一曲链路（sink 暂停待命；SwapToNext 时接管）
@@ -874,6 +988,7 @@ impl RodioEngine {
             volume: 1.0,
             muted: false,
             current_path: None,
+            current_gain: None,
             current_is_ffmpeg: false,
             next: None,
             next_path: None,
@@ -1083,23 +1198,26 @@ impl RodioEngine {
         // 无子进程、无外部可执行文件，桌面分支完全不参与编译。
         #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
-            if sacd_track_index.is_some() {
-                return Err(AppError::Player(
-                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
-                ));
-            }
-            // 进程内 ffmpeg 解码：覆盖 symphonia 不支持的格式（APE/DSD 等），复用桌面端
-            // 已验证的 ffmpeg PCM 语义。start_ms/duration_ms（CUE 分轨）暂未实现 seek。
-            let source = crate::player::ffmpeg_decoder::FfmpegSource::open(path, 0, None)?;
+            // SACD 虚拟轨解包为单轨 DSF（temp_file 供 seek 直接定位），
+            // CUE 分轨用容器级偏移 + 限长；详见 resolve_native_source。
+            let (source_path, temp, seek_ms, limit_ms) =
+                resolve_native_source(path, start_ms, duration_ms, sacd_track_index)?;
+            let source = open_android_source(
+                &source_path,
+                seek_ms,
+                limit_ms,
+                sacd_track_index.is_some(),
+            )?;
             sink.append(AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc));
-            (None, None)
+            (None, temp)
         };
 
         #[cfg(all(target_os = "android", not(feature = "ffmpeg-decode")))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
-            if sacd_track_index.is_some() {
-                return Err(AppError::Player(
-                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+            if let Some(idx) = sacd_track_index {
+                return Err(crate::player::builtin::sacd_error(
+                    crate::player::builtin::SACD_DECODER_UNAVAILABLE,
+                    format!("SACD 分轨 {idx} 需要进程内 FFmpeg，当前构建未启用 ffmpeg-decode"),
                 ));
             }
             // 纵深防御：正常路径由 handle::track_needs_compat 改道前端兼容层，
@@ -1114,12 +1232,33 @@ impl RodioEngine {
             (None, None)
         };
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(target_os = "android"), feature = "ffmpeg-decode"))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) =
             if let Some(idx) = sacd_track_index {
                 let (child, source, temp) = spawn_sacd_decoder(path, idx, &self.eq)?;
                 sink.append(AnalyserSource::new(source, &self.viz_proc));
-                (Some(child), Some(temp))
+                (child, Some(temp))
+            } else if !is_native_format(path) || range.is_some() {
+                // 屏蔽外部 ffmpeg CLI：非原生格式改走进程内自编译 ffmpeg（FfmpegSource）
+                let source = crate::player::ffmpeg_decoder::FfmpegSource::open(&path, start_ms, duration_ms)?;
+                sink.append(AnalyserSource::new(source, &self.viz_proc));
+                (None, None)
+            } else {
+                let file = std::fs::File::open(path).map_err(|e| {
+                    AppError::Player(format!("无法打开音频文件 {}: {}", path.display(), e))
+                })?;
+                let decoder = rodio::Decoder::new(BufReader::with_capacity(256 * 1024, file))
+                    .map_err(|e| AppError::Player(format!("不支持的音频格式或文件损坏: {}", e)))?;
+                sink.append(AnalyserSource::new(EqSource::new(decoder, &self.eq), &self.viz_proc));
+                (None, None)
+            };
+
+        #[cfg(all(not(target_os = "android"), not(feature = "ffmpeg-decode")))]
+        let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) =
+            if let Some(idx) = sacd_track_index {
+                let (child, source, temp) = spawn_sacd_decoder(path, idx, &self.eq)?;
+                sink.append(AnalyserSource::new(source, &self.viz_proc));
+                (child, Some(temp))
             } else if !is_native_format(path) || range.is_some() {
                 let (child, source) =
                     spawn_ffmpeg_decoder(path, start_ms, duration_ms, &self.eq)?;
@@ -1129,10 +1268,8 @@ impl RodioEngine {
                 let file = std::fs::File::open(path).map_err(|e| {
                     AppError::Player(format!("无法打开音频文件 {}: {}", path.display(), e))
                 })?;
-                let decoder = rodio::Decoder::new(BufReader::new(file))
+                let decoder = rodio::Decoder::new(BufReader::with_capacity(256 * 1024, file))
                     .map_err(|e| AppError::Player(format!("不支持的音频格式或文件损坏: {}", e)))?;
-                // 原生解码此前直接进 sink，**完全绕过 EQ**（同一份设置对 DSF 生效、
-                // 对 flac 无效）。包一层 EqSource，两条链路共用同一个 EqProcessor。
                 sink.append(AnalyserSource::new(EqSource::new(decoder, &self.eq), &self.viz_proc));
                 (None, None)
             };
@@ -1147,10 +1284,20 @@ impl RodioEngine {
             gain_scale,
             temp_file,
             range: stored_range,
+            sacd_idx: sacd_track_index,
         });
         self.fade_in_started = Some(Instant::now());
         self.current_path = Some(path.to_path_buf());
-        self.current_is_ffmpeg = self.current.as_ref().map_or(false, |p| p.ffmpeg_child.is_some());
+        self.current_gain = gain;
+        // FfmpegSource 播放时 ffmpeg_child 为 None；若只按它判断，非原生/CUE/SACD 会被误判为
+        // “非 ffmpeg”，seek 落到 rodio 的 Sink::try_seek（对不可 seek 源会永久等待、拖死引擎线程）。
+        self.current_is_ffmpeg = self
+            .current
+            .as_ref()
+            .map_or(false, |p| {
+                p.ffmpeg_child.is_some() || p.temp_file.is_some() || p.range.is_some()
+            })
+            || !is_native_format(path);
 
         // CUE 分轨的起点/时长已由上面的 ffmpeg 输入 seek（-ss/-t）精确定位，无需再 seek；
         // rodio 原生分支仅在无区间（整曲）时进入，天然从 0 播放。
@@ -1190,21 +1337,25 @@ impl RodioEngine {
         // 解码源路由（同 play）：CUE 分轨/非原生走 ffmpeg 输入 seek，确保起点/时长可靠
         #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
-            if sacd_track_index.is_some() {
-                return Err(AppError::Player(
-                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
-                ));
-            }
-            let source = crate::player::ffmpeg_decoder::FfmpegSource::open(path, 0, None)?;
+            // 与 play 分支共用同一套 SACD / CUE 决策。
+            let (source_path, temp, seek_ms, limit_ms) =
+                resolve_native_source(path, start_ms, duration_ms, sacd_track_index)?;
+            let source = open_android_source(
+                &source_path,
+                seek_ms,
+                limit_ms,
+                sacd_track_index.is_some(),
+            )?;
             sink.append(AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc));
-            (None, None)
+            (None, temp)
         };
 
         #[cfg(all(target_os = "android", not(feature = "ffmpeg-decode")))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) = {
-            if sacd_track_index.is_some() {
-                return Err(AppError::Player(
-                    crate::player::builtin::DECODE_UNSUPPORTED.into(),
+            if let Some(idx) = sacd_track_index {
+                return Err(crate::player::builtin::sacd_error(
+                    crate::player::builtin::SACD_DECODER_UNAVAILABLE,
+                    format!("SACD 分轨 {idx} 需要进程内 FFmpeg，当前构建未启用 ffmpeg-decode"),
                 ));
             }
             // 纵深防御：正常路径由 handle::track_needs_compat 改道前端兼容层，
@@ -1219,12 +1370,33 @@ impl RodioEngine {
             (None, None)
         };
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(target_os = "android"), feature = "ffmpeg-decode"))]
         let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) =
             if let Some(idx) = sacd_track_index {
                 let (child, source, temp) = spawn_sacd_decoder(path, idx, &self.eq)?;
                 sink.append(AnalyserSource::new(source, &self.viz_proc));
-                (Some(child), Some(temp))
+                (child, Some(temp))
+            } else if !is_native_format(path) || range.is_some() {
+                // 屏蔽外部 ffmpeg CLI：非原生格式改走进程内自编译 ffmpeg（FfmpegSource）
+                let source = crate::player::ffmpeg_decoder::FfmpegSource::open(&path, start_ms, duration_ms)?;
+                sink.append(AnalyserSource::new(source, &self.viz_proc));
+                (None, None)
+            } else {
+                let file = std::fs::File::open(path).map_err(|e| {
+                    AppError::Player(format!("无法打开音频文件 {}: {}", path.display(), e))
+                })?;
+                let decoder = rodio::Decoder::new(BufReader::with_capacity(256 * 1024, file))
+                    .map_err(|e| AppError::Player(format!("不支持的音频格式或文件损坏: {}", e)))?;
+                sink.append(AnalyserSource::new(EqSource::new(decoder, &self.eq), &self.viz_proc));
+                (None, None)
+            };
+
+        #[cfg(all(not(target_os = "android"), not(feature = "ffmpeg-decode")))]
+        let (ffmpeg_child, temp_file): (Option<Child>, Option<PathBuf>) =
+            if let Some(idx) = sacd_track_index {
+                let (child, source, temp) = spawn_sacd_decoder(path, idx, &self.eq)?;
+                sink.append(AnalyserSource::new(source, &self.viz_proc));
+                (child, Some(temp))
             } else if !is_native_format(path) || range.is_some() {
                 let (child, source) =
                     spawn_ffmpeg_decoder(path, start_ms, duration_ms, &self.eq)?;
@@ -1234,10 +1406,8 @@ impl RodioEngine {
                 let file = std::fs::File::open(path).map_err(|e| {
                     AppError::Player(format!("无法打开音频文件 {}: {}", path.display(), e))
                 })?;
-                let decoder = rodio::Decoder::new(BufReader::new(file))
+                let decoder = rodio::Decoder::new(BufReader::with_capacity(256 * 1024, file))
                     .map_err(|e| AppError::Player(format!("不支持的音频格式或文件损坏: {}", e)))?;
-                // 原生解码此前直接进 sink，**完全绕过 EQ**（同一份设置对 DSF 生效、
-                // 对 flac 无效）。包一层 EqSource，两条链路共用同一个 EqProcessor。
                 sink.append(AnalyserSource::new(EqSource::new(decoder, &self.eq), &self.viz_proc));
                 (None, None)
             };
@@ -1252,6 +1422,7 @@ impl RodioEngine {
             gain_scale,
             temp_file,
             range: stored_range,
+            sacd_idx: sacd_track_index,
         });
         self.next_path = Some(path.to_path_buf());
         Ok(())
@@ -1287,7 +1458,12 @@ impl RodioEngine {
         self.fade_in_started = None;
 
         // 接管：恢复播放并从静默淡入（sink 已 pause，此处 play 才开始发声）
-        let is_ffmpeg = next.ffmpeg_child.is_some();
+        let is_ffmpeg = next.ffmpeg_child.is_some()
+            || next.temp_file.is_some()
+            || next.range.is_some()
+            || next_path
+                .as_deref()
+                .map_or(false, |p| !is_native_format(p));
         next.sink.set_volume(0.0);
         next.sink.set_speed(self.rate);
         next.sink.play();
@@ -1354,8 +1530,62 @@ impl RodioEngine {
         self.next_path = None;
         self.fade_in_started = None;
         self.current_path = None;
+        self.current_gain = None;
         self.current_is_ffmpeg = false;
         self.paused = false;
+        Ok(())
+    }
+
+    /// 音频输出设备变化后重建输出流（Android 耳机插拔 / 蓝牙 A2DP 连接或断开）。
+    ///
+    /// cpal/Oboe 的流绑定在创建时的设备上；路由切换后旧流继续消费样本却写不进
+    /// 有效输出，表现为「进度还在走但没声音」，且 pause/resume 只操作 Sink 无法恢复，
+    /// 只有重启进程才会重新 `try_default()`。这里按依赖顺序重建：
+    ///  1. 先 halt 掉所有挂在旧 handle 混音器上的播放链路；
+    ///  2. 丢弃 `OutputStream` + `OutputStreamHandle`（旧设备句柄随之释放）；
+    ///  3. `ensure_stream()` 重新打开默认输出（此时系统已切到新设备）；
+    ///  4. 用缓存的曲目路径 / ReplayGain 从当前位置重新装载，并还原暂停态。
+    ///
+    /// 注：CUE 分轨按「整文件 + 绝对位置」重装载（分轨区间不参与复原）；
+    /// SACD 虚拟轨则按 ISO + 轨号复原，避免把整盘镜像当音频文件打开。
+    fn reopen_stream(&mut self, position_ms: u64) -> AppResult<()> {
+        let path = self.current_path.clone();
+        let gain = self.current_gain;
+        let was_paused = self.paused;
+        let sacd_idx = self.current.as_ref().and_then(|p| p.sacd_idx);
+
+        if let Some(playback) = self.current.take() {
+            playback.halt();
+        }
+        if let Some(fading) = self.fading_out.take() {
+            fading.playback.halt();
+        }
+        if let Some(stale) = self.next.take() {
+            stale.halt();
+        }
+        self.next_path = None;
+        self.fade_in_started = None;
+
+        // Sink 全部释放后才能安全丢弃流；顺序颠倒会让旧混音器持有悬空句柄
+        self.handle = None;
+        self.stream = None;
+        self.ensure_stream()?;
+
+        if let Some(path) = path {
+            if let Some(idx) = sacd_idx {
+                // SACD：按 ISO + 轨号重新解包（命中缓存 DSF），再在单轨 DSF 内定位；
+                // 若走 play_at 会把 ISO 整盘交给解码器，重建后依旧无声。
+                self.play(&path, gain, None, Some(idx))?;
+                if position_ms > 0 {
+                    self.seek(position_ms)?;
+                }
+            } else {
+                self.play_at(&path, position_ms, gain)?;
+            }
+            if was_paused {
+                self.pause()?;
+            }
+        }
         Ok(())
     }
 
@@ -1367,14 +1597,27 @@ impl RodioEngine {
         // SACD：临时 DSF 已在磁盘，直接带 -ss 重启 ffmpeg 进程定位到轨内偏移
         // （整轨 DSF，无需叠加基址；音频自然终止于该轨末尾）。
         if let Some(dsf) = playback.temp_file.clone() {
-            let (child, source) =
-                spawn_ffmpeg_decoder(&dsf, position_ms, None, &self.eq)?;
             if let Some(old) = playback.ffmpeg_child.take() {
                 reap_child(old);
             }
-            playback.ffmpeg_child = Some(child);
             playback.sink.clear();
-            playback.sink.append(AnalyserSource::new(source, &self.viz_proc));
+            #[cfg(feature = "ffmpeg-decode")]
+            {
+                // 屏蔽外部 ffmpeg CLI：续播 SACD 临时 DSF 也走进程内自编译 ffmpeg
+                let source = crate::player::ffmpeg_decoder::FfmpegSource::open(&dsf, position_ms, None)?;
+                playback.ffmpeg_child = None;
+                playback.sink.append(AnalyserSource::new(
+                    EqSource::new(source, &self.eq),
+                    &self.viz_proc,
+                ));
+            }
+            #[cfg(not(feature = "ffmpeg-decode"))]
+            {
+                let (child, source) =
+                    spawn_ffmpeg_decoder(&dsf, position_ms, None, &self.eq)?;
+                playback.ffmpeg_child = Some(child);
+                playback.sink.append(AnalyserSource::new(source, &self.viz_proc));
+            }
             // 暂停态 seek 只重定位不出声（恢复播放由 resume 负责）
             if !self.paused {
                 playback.sink.play();
@@ -1437,7 +1680,23 @@ impl RodioEngine {
                 return Ok(());
             }
 
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "ffmpeg-decode"))]
+            {
+                // 屏蔽外部 ffmpeg CLI：seek 重建也走进程内自编译 ffmpeg
+                let source = crate::player::ffmpeg_decoder::FfmpegSource::open(&path, abs_ms, dur_ms)?;
+                if let Some(old) = playback.ffmpeg_child.take() {
+                    reap_child(old);
+                }
+                playback.ffmpeg_child = None;
+                playback.sink.clear();
+                playback.sink.append(AnalyserSource::new(source, &self.viz_proc));
+                if !self.paused {
+                    playback.sink.play();
+                }
+                playback.sink.set_speed(self.rate);
+            }
+
+            #[cfg(all(not(target_os = "android"), not(feature = "ffmpeg-decode")))]
             {
                 let (child, source) = spawn_ffmpeg_decoder(&path, abs_ms, dur_ms, &self.eq)?;
                 if let Some(old) = playback.ffmpeg_child.take() {
@@ -1500,7 +1759,7 @@ impl RodioEngine {
     /// 所有音源共享同一个 `EqProcessor`（各持 `Arc` 引用），此处更新后下一次取
     /// 样本即按新系数过滤。配合 `Biquad` 的系数插值，拖动滑块时连续无爆音。
     fn set_eq(&mut self, cfg: EqConfig) {
-        self.eq.lock().unwrap().set_config(&cfg);
+        self.eq.lock().unwrap_or_else(|e| e.into_inner()).set_config(&cfg);
     }
 
     /// 当前曲目是否已在引擎侧播完（sink 中无音源）。
@@ -1543,6 +1802,13 @@ impl Drop for RodioEngine {
 // SACD ISO 分轨依赖 sacd_extract / ffmpeg 外部进程，Android 完全不提供该路径。
 #[cfg(not(target_os = "android"))]
 fn guard_sacd_dsf(dsf_path: &Path) -> AppResult<()> {
+    // 屏蔽外部 ffmpeg CLI：启用自编译 ffmpeg 时，DSF 由进程内 FfmpegSource 直接解码，
+    // 不再用外部 ffmpeg 做白噪预检（同款解码器，行为一致，校验交由解码本身）。
+    #[cfg(feature = "ffmpeg-decode")]
+    {
+        let _ = dsf_path;
+        return Ok(());
+    }
     let ffmpeg = resolve_ffmpeg().ok_or_else(|| {
         AppError::DependencyMissing(
             "SACD 解码校验需要 FFmpeg。请在「设置 → 解码组件」中安装 FFmpeg 后重试".into(),
@@ -1593,12 +1859,170 @@ fn guard_sacd_dsf(dsf_path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// SACD ISO 解包为临时 DSF（保留原逻辑：内置裸 DSD 导出 + 外部 sacd_extract 兜底，
+/// 含缓存版本校验与防白噪 guard）。DSF→PCM 的解码在 `spawn_sacd_decoder` 按
+/// `ffmpeg-decode` feature 分流（进程内自编译 ffmpeg / 外部 ffmpeg 子进程）。
+/// Android 端 SACD 解包：纯 Rust 读取 ISO → 按区 TOC 参数导出单轨到缓存目录。
+///
+/// 未压缩立体声区导出 DSF；DST 压缩区（含多声道）导出标准 DFF，交给内置
+/// FFmpeg 的 `dst` 解码器。参数解析与桌面共用同一份 Master/Area TOC 代码，
+/// 不依赖 sacd_extract，避免分轨数 / 时长 / 命名在平台间不一致；也绝不把
+/// DST 压缩比特流当裸 DSD 去交错成白噪。
+///
+/// 刻意不加平台 cfg：桌面构建同样编译本函数，便于在 CI 里做类型 / 语法校验。
+#[allow(dead_code)]
+fn export_sacd_dsf_native(iso_path: &Path, track_index: u32) -> AppResult<PathBuf> {
+    use crate::player::builtin::{
+        sacd_error, SACD_CACHE_WRITE_FAILED, SACD_DST_UNSUPPORTED, SACD_ISO_UNREADABLE,
+        SACD_TRACK_EXPORT_FAILED,
+    };
+
+    let disc = SacdDisc::open(iso_path).ok_or_else(|| {
+        sacd_error(
+            SACD_ISO_UNREADABLE,
+            format!("无法解析 SACD ISO: {}", iso_path.display()),
+        )
+    })?;
+    let stereo_len = disc.tracks.len();
+    let idx = track_index as usize;
+    if idx >= stereo_len.saturating_add(disc.multich_track_count) {
+        return Err(sacd_error(
+            SACD_TRACK_EXPORT_FAILED,
+            format!(
+                "分轨索引 {idx} 越界（立体声 {stereo_len} + 多声道 {}）",
+                disc.multich_track_count
+            ),
+        ));
+    }
+
+    let is_dst = if idx < stereo_len {
+        disc.tracks[idx].is_dst
+    } else {
+        disc.multich_tracks
+            .get(idx - stereo_len)
+            .is_some_and(|t| t.is_dst)
+    };
+    if is_dst {
+        let dff_path = cached_dff_path(iso_path, idx).ok_or_else(|| {
+            sacd_error(
+                SACD_CACHE_WRITE_FAILED,
+                format!("无法创建分轨 DFF 缓存目录：{}", iso_path.display()),
+            )
+        })?;
+        if let Some(dir) = dff_path.parent() {
+            ensure_sacd_cache_fresh(dir);
+        }
+        let cache_valid = dff_path
+            .metadata()
+            .map(|m| m.len() > 64)
+            .unwrap_or(false);
+        if !cache_valid {
+            let _ = std::fs::remove_file(&dff_path);
+            disc.export_track_to_dff(idx, &dff_path).map_err(|e| {
+                sacd_error(
+                    SACD_DST_UNSUPPORTED,
+                    format!("DST 分轨 {idx} 导出 DFF 失败（{}）：{e}", iso_path.display()),
+                )
+            })?;
+        }
+        crate::paths::append_log(&format!(
+            "[sacd] 分轨 {idx} 导出成功（DST/DFF）：{}",
+            dff_path.display()
+        ));
+        return Ok(dff_path);
+    }
+
+    // 非 DST：Android 上同样允许导出多声道/未压缩区 DSF（无 sacd_extract 依赖），
+    // 与桌面内置导出路径一致。多声道区复用对应立体声元数据（export_track_to_dsf
+    // 支持两区合并索引）；立体声区被标记 unsupported 时仍尝试导出，失败再明确报错，
+    // 避免“上一版可播”的回归。
+    let dsf_path = cached_dsf_path(iso_path, idx).ok_or_else(|| {
+        sacd_error(
+            SACD_CACHE_WRITE_FAILED,
+            format!("无法创建分轨 DSF 缓存目录：{}", iso_path.display()),
+        )
+    })?;
+    if let Some(dir) = dsf_path.parent() {
+        ensure_sacd_cache_fresh(dir);
+    }
+    // 与桌面一致：用 DSF 头自校验，避免复用旧版本 / 截断的导出文件（白噪来源）。
+    let cache_valid = crate::library::sacd::dsf_declared_file_size(&dsf_path)
+        .and_then(|declared| {
+            dsf_path.metadata().ok().map(|m| {
+                m.len() == declared && m.len() > crate::library::sacd::DSF_HEADER_BYTES
+            })
+        })
+        .unwrap_or(false);
+    if !cache_valid {
+        let _ = std::fs::remove_file(&dsf_path);
+        disc.export_track_to_dsf(idx, &dsf_path).map_err(|e| {
+            let code = if disc.unsupported {
+                SACD_DST_UNSUPPORTED
+            } else {
+                SACD_TRACK_EXPORT_FAILED
+            };
+            sacd_error(
+                code,
+                format!(
+                    "导出分轨 DSF 失败（{} 轨 {idx}，unsupported={}）：{e}",
+                    iso_path.display(),
+                    disc.unsupported
+                ),
+            )
+        })?;
+    }
+    crate::paths::append_log(&format!(
+        "[sacd] 分轨 {idx} 导出成功：{}",
+        dsf_path.display()
+    ));
+    Ok(dsf_path)
+}
+
+/// 进程内 FFmpeg 源的入参决策（Android 的 play / preload 共用）。
+///
+/// 返回 (实际打开的文件, 临时 DSF, 起播偏移 ms, 播放限长 ms)：
+/// SACD 虚拟轨先解包为单轨 DSF（不带区间），CUE 分轨用容器级偏移 + 限长。
+/// 刻意不加平台 cfg：桌面构建同样编译，便于在 CI 中做类型 / 语法校验。
+#[allow(dead_code)]
+fn resolve_native_source(
+    path: &Path,
+    start_ms: u64,
+    duration_ms: Option<u64>,
+    sacd_track_index: Option<u32>,
+) -> AppResult<(PathBuf, Option<PathBuf>, u64, Option<u64>)> {
+    if let Some(idx) = sacd_track_index {
+        let dsf = export_sacd_dsf_native(path, idx)?;
+        Ok((dsf.clone(), Some(dsf), 0, None))
+    } else {
+        Ok((path.to_path_buf(), None, start_ms, duration_ms))
+    }
+}
+
+/// Android 播放 / 预加载共用：SACD 分轨已经导出成 DSF/DFF 后仍打不开时，
+/// 返回可定位的稳定错误码（而不是笼统的「内置解码器无法打开」）；普通文件
+/// 保持原有错误，避免把非 SACD 的失败也误报成 SACD 文案。
+#[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
+fn open_android_source(
+    path: &Path,
+    seek_ms: u64,
+    limit_ms: Option<u64>,
+    is_sacd: bool,
+) -> AppResult<crate::player::ffmpeg_decoder::FfmpegSource> {
+    use crate::player::builtin::{sacd_error, SACD_STREAM_OPEN_FAILED};
+
+    match crate::player::ffmpeg_decoder::FfmpegSource::open(path, seek_ms, limit_ms) {
+        Ok(source) => Ok(source),
+        Err(err) if is_sacd => Err(sacd_error(
+            SACD_STREAM_OPEN_FAILED,
+            format!("{}: {err}", path.display()),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(not(target_os = "android"))]
-fn spawn_sacd_decoder(
-    iso_path: &Path,
-    track_index: u32,
-    eq: &Arc<Mutex<EqProcessor>>,
-) -> AppResult<(Child, PcmStreamSource, PathBuf)> {
+#[allow(dead_code)] // ffmpeg-decode 桌面版改用 export_sacd_dsf_native；非该 feature 的构建仍使用
+fn extract_sacd_dsf(iso_path: &Path, track_index: u32) -> AppResult<PathBuf> {
     let disc = SacdDisc::open(iso_path).ok_or_else(|| {
         AppError::Player(format!("无法解析 SACD ISO: {}", iso_path.display()))
     })?;
@@ -1692,9 +2116,34 @@ fn spawn_sacd_decoder(
             .map_err(|e| AppError::Player(format!("解码 SACD 音轨失败: {}", e)))?;
         guard_sacd_dsf(&dsf_path)?;
     }
-    // 复用 ffmpeg 管道解码 DSF（ffmpeg 原生支持 DSF，由 dsd_lsbf 解码器直接输出 PCM）
+    Ok(dsf_path)
+}
+
+/// SACD ISO 播放入口（默认构建）：用外部 ffmpeg 子进程把 DSF 解码为 PCM 管道。
+#[cfg(all(not(target_os = "android"), not(feature = "ffmpeg-decode")))]
+fn spawn_sacd_decoder(
+    iso_path: &Path,
+    track_index: u32,
+    eq: &Arc<Mutex<EqProcessor>>,
+) -> AppResult<(Option<Child>, PcmStreamSource, PathBuf)> {
+    let dsf_path = extract_sacd_dsf(iso_path, track_index)?;
     let (child, source) = spawn_ffmpeg_decoder(&dsf_path, 0, None, eq)?;
-    Ok((child, source, dsf_path))
+    Ok((Some(child), source, dsf_path))
+}
+
+/// SACD ISO 播放入口（ffmpeg-decode feature）：ISO→DSF/DFF 由纯 Rust SACD 解码库
+/// 完成，DSF/DFF→PCM 由进程内自编译 ffmpeg 完成，整条链路不派生任何外部 CLI、
+/// 不依赖 sacd_extract.exe（MSIX/Store 包内不含该第三方二进制）。
+/// DST 压缩区导出 DFF 交给自编译 libavcodec 的 dst 解码器；未压缩区导出 DSF。
+#[cfg(all(not(target_os = "android"), feature = "ffmpeg-decode"))]
+fn spawn_sacd_decoder(
+    iso_path: &Path,
+    track_index: u32,
+    _eq: &Arc<Mutex<EqProcessor>>,
+) -> AppResult<(Option<Child>, crate::player::ffmpeg_decoder::FfmpegSource, PathBuf)> {
+    let dsf_path = export_sacd_dsf_native(iso_path, track_index)?;
+    let source = crate::player::ffmpeg_decoder::FfmpegSource::open(&dsf_path, 0, None)?;
+    Ok((None, source, dsf_path))
 }
 
 /// 启动 ffmpeg 将任意格式解码为 PCM s16le（44.1kHz 双声道）并输出到管道，
@@ -2196,8 +2645,8 @@ where
     pub fn new(inner: S, eq: &Arc<Mutex<EqProcessor>>) -> Self {
         let channels = inner.channels();
         let rate = inner.sample_rate();
-        let cfg = eq.lock().unwrap().config.clone();
-        eq.lock().unwrap().reconfigure(rate, channels, &cfg);
+        let cfg = eq.lock().unwrap_or_else(|e| e.into_inner()).config.clone();
+        eq.lock().unwrap_or_else(|e| e.into_inner()).reconfigure(rate, channels, &cfg);
         Self {
             inner,
             eq: Arc::clone(eq),
@@ -2215,7 +2664,7 @@ where
 
     fn next(&mut self) -> Option<i16> {
         let s = self.inner.next()?;
-        let mut eq = self.eq.lock().unwrap();
+        let mut eq = self.eq.lock().unwrap_or_else(|e| e.into_inner());
         let ch = self.ch_pos;
         self.ch_pos = (self.ch_pos + 1) % self.channels.max(1) as usize;
         Some(eq.process_sample(ch, s))
@@ -2292,8 +2741,8 @@ impl PcmStreamSource {
         eq: &Arc<Mutex<EqProcessor>>,
     ) -> Self {
         // 按本流的实际速率/声道数重调共享 EQ（ffmpeg 链路速率由探测结果决定）
-        let cfg = eq.lock().unwrap().config.clone();
-        eq.lock().unwrap().reconfigure(sample_rate, channels, &cfg);
+        let cfg = eq.lock().unwrap_or_else(|e| e.into_inner()).config.clone();
+        eq.lock().unwrap_or_else(|e| e.into_inner()).reconfigure(sample_rate, channels, &cfg);
         Self {
             reader,
             src_channels: src_channels.max(1),
@@ -2364,7 +2813,7 @@ impl PcmStreamSource {
                     .extend(adapt_channels(frame, self.channels as usize));
                 // 实验室均衡器：对适配后的输出帧逐样本应用 EQ（未启用时原样透传）。
                 // 按帧批量加锁，避免逐样本 lock/unlock 的开销。
-                self.eq.lock().unwrap().process_interleaved(&mut self.out_frame);
+                self.eq.lock().unwrap_or_else(|e| e.into_inner()).process_interleaved(&mut self.out_frame);
                 self.out_pos = 0;
                 return true;
             }
@@ -2486,6 +2935,19 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// CUE 分轨的起播偏移与限长必须原样传给进程内 FFmpeg 源；
+    /// 早期 Android 实现把两者丢掉，导致分轨从整碟开头一直播到文件末尾。
+    #[test]
+    fn native_source_keeps_cue_range() {
+        let p = Path::new("album.flac");
+        let (path, temp, seek_ms, limit_ms) =
+            resolve_native_source(p, 30_000, Some(180_000), None).unwrap();
+        assert_eq!(path, p);
+        assert!(temp.is_none());
+        assert_eq!(seek_ms, 30_000);
+        assert_eq!(limit_ms, Some(180_000));
+    }
+
     /// 端到端验证 SACD 播放链路（导出 DSF → ffmpeg 解码 → PcmStreamSource f32→i16）不会解出白噪。
     /// 直接用真实播放代码路径，避免只测导出/只测 ffmpeg 命令导致的盲区。
     /// `SACD_TEST_ISO` 指定镜像；`SACD_TEST_TRACK_INDEX` 指定合并轨索引（默认 0；
@@ -2538,7 +3000,11 @@ mod tests {
                 break;
             }
         }
+        // 旧 CLI 管道需要回收子进程；启用进程内 FFmpeg 后没有子进程可 kill。
+        #[cfg(not(feature = "ffmpeg-decode"))]
         let _ = child.kill();
+        #[cfg(feature = "ffmpeg-decode")]
+        drop(child);
         let n = taken.len() as f64;
         assert!(n > 1000.0, "解码样本过少（ffmpeg 未产出）: {}", n);
         let mut sum_sq = 0.0f64;

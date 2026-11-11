@@ -116,8 +116,8 @@ pub struct WatchConfig {
 
 impl Default for WatchConfig {
     fn default() -> Self {
-        // Android 曲库来自 SAF 镜像缓存：文件变化由应用自身的同步产生，
-        // 且用户新增音乐后仍需重新走一次 SAF 同步（分区存储无法被 notify 感知）。
+        // Android 曲库直接读取用户所选目录的真实路径：新增音乐由应用内「立即扫描」
+        // 或设置页的目录同步刷新，车机 / 外接存储的变更无法被 notify 稳定感知。
         // 常驻 notify 线程 + 150ms 轮询在这里只带来耗电与重复扫描，默认关闭；
         // 桌面端保持开启（用户可直接往受监控目录放歌）。
         #[cfg(target_os = "android")]
@@ -179,8 +179,11 @@ pub struct OnlineConfig {
     /// 是否允许上传本地曲库信息（默认 false，且即使 enabled=true 也需此为 true 才上传）
     #[serde(rename = "allowLibraryUpload")]
     pub allow_library_upload: bool,
-    /// 在线服务提供商
+    /// 在线服务提供商（仅作为总开关标识：none 表示未启用；其余视为已启用）
     pub provider: String,
+    /// 在线歌词源回退顺序（免 Key 多源）；空 = 全部启用（netease → qq → kugou）
+    #[serde(rename = "lyricsProviders", default)]
+    pub lyrics_providers: Vec<String>,
 }
 
 impl Default for OnlineConfig {
@@ -189,6 +192,11 @@ impl Default for OnlineConfig {
             enabled: false,
             allow_library_upload: false,
             provider: "none".to_string(),
+            lyrics_providers: vec![
+                "netease".to_string(),
+                "qq".to_string(),
+                "kugou".to_string(),
+            ],
         }
     }
 }

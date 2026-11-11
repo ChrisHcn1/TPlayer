@@ -33,7 +33,7 @@
       "csp": "default-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob:; worker-src 'self' blob:; connect-src 'self' blob: ipc: http://ipc.localhost asset:",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$AUDIO/**", "$HOME/Music/**", "$APPDATA/cover-cache/**", "$APPDATA/cover-cache-v2/**", "$APPDATA/lab-wallpaper/**"]
+        "scope": ["$AUDIO/**", "$HOME/Music/**", "$CACHE/**", "$APPDATA/cover-cache/**", "$APPDATA/cover-cache-v2/**", "$APPDATA/cover-cache-v3/**", "$APPDATA/lab-wallpaper/**"]
       }
     }
   },
@@ -53,7 +53,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": {},
+    "resources": {
+      "../thirdparty/ffmpeg-8.0.3-build/bin": "."
+    },
     "fileAssociations": [
       {
         "ext": ["mp3", "flac", "wav", "aac", "ogg", "oga", "opus", "m4a", "wma", "aif", "aiff", "ape", "wv", "tta", "tak", "dsf", "dff", "dts"],

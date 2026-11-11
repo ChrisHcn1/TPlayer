@@ -66,6 +66,25 @@ pub fn is_builtin_format(path: &Path) -> bool {
 /// 稳定错误码：前端据此按 i18n 键展示文案，Rust 侧不硬编码用户可见自然语言。
 pub const DECODE_FAILED: &str = "BUILTIN_DECODE_FAILED";
 pub const DECODE_UNSUPPORTED: &str = "BUILTIN_DECODE_UNSUPPORTED";
+/// SACD 多声道 / DST 压缩区：需要 sacd_extract，Android 沙箱内不可用。
+pub const SACD_DST_UNSUPPORTED: &str = "SACD_DST_UNSUPPORTED";
+
+/// SACD ISO 分轨播放链路的稳定错误码。
+///
+/// 过去从「ISO 打不开」到「导出后的 DSF 没有解码器」全部收敛成
+/// BUILTIN_DECODE_FAILED，车机上只显示一句「内置解码问题」，无法定位。
+/// 现在按失败阶段细分，前端按 i18n 键展示对应提示，技术细节统一写 decode.log。
+pub const SACD_ISO_UNREADABLE: &str = "SACD_ISO_UNREADABLE";
+pub const SACD_CACHE_WRITE_FAILED: &str = "SACD_CACHE_WRITE_FAILED";
+pub const SACD_TRACK_EXPORT_FAILED: &str = "SACD_TRACK_EXPORT_FAILED";
+pub const SACD_STREAM_OPEN_FAILED: &str = "SACD_STREAM_OPEN_FAILED";
+pub const SACD_DECODER_UNAVAILABLE: &str = "SACD_DECODER_UNAVAILABLE";
+
+/// 生成 SACD 稳定错误码，并把技术细节写入应用可访问的 decode.log。
+pub fn sacd_error(code: &str, reason: impl std::fmt::Display) -> AppError {
+    crate::paths::append_log(&format!("[sacd] {code}: {reason}"));
+    AppError::Player(code.into())
+}
 
 /// 解码失败：技术细节写入日志，对前端只暴露稳定错误码。
 fn decode_error(reason: impl std::fmt::Display) -> AppError {

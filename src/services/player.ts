@@ -107,6 +107,17 @@ const tauriPlayer: IPlayer = {
 const webPlayer = new WebPlayer()
 
 /**
+ * 音频输出设备变化后重建后端输出流（Android 耳机插拔 / 蓝牙连接或断开）。
+ *
+ * 不属于 IPlayer 契约：仅 Tauri 运行时有效，浏览器预览静默跳过。
+ * 由 `android-audio-device` 原生事件驱动，见 stores/player.ts。
+ */
+export function reopenOutput(): Promise<void> {
+  if (!isTauriRuntime()) return Promise.resolve()
+  return callCommand<void>('player_reopen_output')
+}
+
+/**
  * 零侵入接入音频格式兼容补丁：
  * 把原生 IPlayer 包进 CompatPlayer —— 正常文件走原生（零开销），
  * 仅当原生 play 失败时才在 Web Worker 内魔数识别 + 分级解码 + 兜底播放。

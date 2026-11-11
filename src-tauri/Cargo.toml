@@ -79,6 +79,8 @@ zip = { version = "4.6", default-features = false, features = ["deflate"] }
 # 从而实现 Win11→Mica、Win10→Acrylic 的真实降级链（set_effects 只取列表中首个变体）。
 # 版本与 Tauri 2 依赖链中的 window-vibrancy 对齐（见 Cargo.lock 0.8.1）。
 window-vibrancy = "0.8"
+# 进程内 ffmpeg 解码绑定（可选，由 ffmpeg-decode feature 启用）；FFMPEG_DIR 指向的库版本需匹配
+ffmpeg-the-third = { version = "4.1", optional = true }
 
 [profile.release]
 # 旧版安装包体积偏大（FFmpeg 约 240MB 全量随包分发），发布构建开启体积优化。
@@ -117,16 +119,27 @@ windows = { version = "0.54", features = [
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"
 
-# —— Android 进程内 ffmpeg 解码（可选增强）——
-# 启用 `ffmpeg-decode` feature 前，必须先提供 4 个 ABI 的 ffmpeg 预编译库
-# （armv7 / arm64 / i686 / x86_64-android，含 libavformat/libavcodec/libavutil/libswresample 与头文件），
-# 并设置 FFMPEG_DIR 指向各 ABI 根（见 scripts/build-ffmpeg-android.ps1）。
-# 默认关闭：保留纯 Rust 的 symphonia 为轻量默认解码路径（已验证对标准无损无白噪）。
+# —— 进程内 ffmpeg 解码（桌面 / Android 默认启用，不依赖外部 ffmpeg CLI）——
+# `ffmpeg-decode` 已加入 `default`，因此 `cargo build` / `tauri dev` / `tauri build`
+# 任意命令都会自动编入进程内自编译 ffmpeg（FfmpegSource）：解码、探测、ReplayGain
+# 分析、SACD 解包后的 DSF→PCM 全部进程内完成，**不会派生外部 ffmpeg/ffprobe 子进程**。
+# 启用前必须先提供 ffmpeg 库（含头文件与 lib），并设置 FFMPEG_DIR（已在
+# src-tauri/.cargo/config.toml [env] 固化）：
+#   - 桌面：自编译 ffmpeg-8.0.3 共享库（thirdparty/ffmpeg-8.0.3-build，含 bin/lib/include），LGPL
+#   - Android：scripts/build-ffmpeg-android.ps1 生成的 4 个 ABI 目录
+# 版本需与 ffmpeg-the-third 绑定匹配（4.1.0+ffmpeg-8.0 ⇒ ffmpeg 8.0.x）；
+# 当前使用 8.0.3（avcodec-62.dll，属 8.0 系列），bindgen 链接均通过。
+# Android 发布构建必须保留此 feature（FFMPEG_DIR 指向对应 ABI 的预编译库，
+# 用 scripts/build-android.ps1 自动注入）：关闭后 Android 只剩 symphonia，
+# DSD/DTS/APE 无解码器，CUE 分轨区间与 SACD ISO 也不可用。
+# 仅在完全没有预编译库、只做纯逻辑编译时才用 --no-default-features 关闭。
 [features]
-default = []
+default = ["ffmpeg-decode"]
 ffmpeg-decode = ["dep:ffmpeg-the-third"]
 
-[target.'cfg(target_os = "android")'.dependencies]
-# 注意：ffmpeg-the-third 的 crate 版本与捆绑的 ffmpeg API 版本耦合（如 4.1.0+ffmpeg-8.0
-# 绑定 ffmpeg 6.x）。FFMPEG_DIR 指向的预编译库版本需与之匹配。
-ffmpeg-the-third = { version = "4.1", optional = true }
+# 本地补丁：ffmpeg-sys-the-third 的 build.rs 在 Android 交叉编译时不会自动把 NDK 的 C 标准头
+# 路径传给 bindgen（stddef.h 既不在 NDK sysroot 也不在 host，而在 LLVM 自带的 clang
+# resource 目录）。上游未处理，这里用项目内 vendor 副本修复（见 vendor/ffmpeg-sys-the-third）。
+# 删除本段即可 revert 到 crates.io 上游版本。
+[patch.crates-io]
+ffmpeg-sys-the-third = { path = "vendor/ffmpeg-sys-the-third" }

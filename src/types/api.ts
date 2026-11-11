@@ -22,8 +22,10 @@ export interface AppError {
 /** 在线模块开关（默认关闭，且默认不向外部发送本地库信息） */
 export interface OnlineModuleConfig {
   enabled: boolean
-  /** 是否允许上报本地曲库特征（默认 false） */
+  /** 是否允许携带本地曲库特征（默认 false） */
   allowLibraryUpload: boolean
-  /** 使用的在线服务标识 */
+  /** 使用的在线服务标识（仅作为总开关：none = 未启用） */
   provider: 'none' | 'netease'
+  /** 在线歌词源回退顺序（免 Key 多源）；缺省回落为全部启用 */
+  lyricsProviders?: string[]
 }

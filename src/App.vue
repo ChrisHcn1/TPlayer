@@ -25,6 +25,7 @@ import { usePlayerStore } from './stores/player'
 import { useLibraryStore } from './stores/library'
 import { useLabStore } from './stores/lab'
 import { useFloatingLyrics } from './lab/features/floating-lyrics'
+import { useAndroidFloatingLyricsSync } from './lab/features/floatingLyricsNativeSync'
 import { activateLabFeatures } from './lab/activate'
 import { syncAndroidMedia, syncAndroidLyric, syncAndroidProgress } from './services/androidMedia'
 import { useLyricsStore } from './stores/lyrics'
@@ -48,6 +49,7 @@ import { useCoverTheme } from './composables/useCoverTheme'
 import type { Track } from './types'
 import { isTauriRuntime, normalizeError } from './services/ipc'
 import { PLATFORM_CAPS, isAndroid } from './utils/platform'
+import { HIDDEN_TOOLS_PATHS } from './utils/hiddenPages'
 import {
   DEFAULT_SHORTCUTS,
   LAYOUT_SHORTCUTS,
@@ -75,6 +77,11 @@ import { initI18n, t } from './i18n'
 const isTauri = isTauriRuntime()
 /** 平台能力表：Android 上跳过桌面专有的初始化、浮层与全局快捷键 */
 const caps = PLATFORM_CAPS
+
+/** 应用内浮层（浏览器预览 / 非 Android）显隐条件；Android 用原生悬浮窗，桌面用独立窗口 */
+const showWebOverlay = computed(() => !isAndroid() && (!isTauri || !caps.floatingLyricsWindow))
+/** 启动 Android 原生悬浮歌词的数据同步（其余平台为 no-op） */
+useAndroidFloatingLyricsSync()
 
 const settingsStore = useSettingsStore()
 const playerStore = usePlayerStore()
@@ -411,7 +418,7 @@ watch(
 
 /**
  * 切歌联动：
- *  - 记录"最近播放"（由 library store 落用户数据，服务端/本地持久化）；
+ *  - 记录"最近播放"（由 library store 落到本地状态并持久化）；
  *  - 歌词的加载由常驻的 DesktopLyricsBar watch trackId 触发，
  *    LyricsPanel 的同名 watch 经 lyrics store 的同曲目去重不会双取。
  */
@@ -471,6 +478,20 @@ watch(
 )
 
 /**
+ * SACD ISO 分轨按失败阶段返回稳定错误码，逐条映射到 i18n。
+ * 过去所有阶段都收敛成「内置解码问题」，用户与开发者都无法定位是 ISO 读不到、
+ * 缓存写不了、分轨导不出，还是导出后的 DSF/DFF 缺少解码器。
+ */
+const SACD_ERROR_KEYS: Record<string, string> = {
+  SACD_ISO_UNREADABLE: 'android.decode.sacdIsoUnreadable',
+  SACD_CACHE_WRITE_FAILED: 'android.decode.sacdCacheWriteFailed',
+  SACD_TRACK_EXPORT_FAILED: 'android.decode.sacdTrackExportFailed',
+  SACD_STREAM_OPEN_FAILED: 'android.decode.sacdStreamOpenFailed',
+  SACD_DECODER_UNAVAILABLE: 'android.decode.sacdDecoderUnavailable',
+  SACD_DST_UNSUPPORTED: 'android.decode.sacdDstUnsupported',
+}
+
+/**
  * 播放错误 → toast（store 已把异常收敛进 snapshot.error，不在此弹窗打断）
  *
  * 例外：缺解码组件（DEPENDENCY_MISSING）时，除提示外还弹出「安装解码组件」
@@ -482,11 +503,14 @@ watch(
     if (status !== 'error' || !error) return
     // 后端内置解码器只回稳定错误码，用户可见文案统一走 i18n。
     const raw = String(error)
-    const localized = raw.includes('BUILTIN_DECODE_FAILED')
-      ? t('android.decode.failed')
-      : raw.includes('BUILTIN_DECODE_UNSUPPORTED')
-        ? t('android.decode.unsupported')
-        : raw
+    const sacdKey = Object.entries(SACD_ERROR_KEYS).find(([code]) => raw.includes(code))?.[1]
+    const localized = sacdKey
+      ? t(sacdKey)
+      : raw.includes('BUILTIN_DECODE_FAILED')
+        ? t('android.decode.failed')
+        : raw.includes('BUILTIN_DECODE_UNSUPPORTED')
+          ? t('android.decode.unsupported')
+          : raw
     toastStore.error(t('app.playbackFailed', { error: localized }))
     // Android 已内置无损解码、无第三方解码包体系，不弹安装引导
     if (caps.nativeDeps && playerStore.snapshot.errorCode === 'DEPENDENCY_MISSING') {
@@ -494,6 +518,44 @@ watch(
     }
   },
 )
+
+/**
+ * CarLife / 车机媒体浏览：点选「全部歌曲 / 最近播放 / 收藏」或语音搜索后，
+ * 切到对应页面并从首曲开始播放；曲库数据仍以 library store 为唯一来源。
+ */
+function onAndroidCollection(ev: Event): void {
+  const collection = (ev as CustomEvent<{ collection?: string }>).detail?.collection
+  if (!collection) return
+  if (collection === 'search') {
+    void router.push('/search')
+    return
+  }
+  let path = '/songs'
+  let tracks: Track[] = libraryStore.tracks
+  if (collection === 'recent') {
+    path = '/recent'
+    tracks = libraryStore.recentTracks
+  } else if (collection === 'favorites') {
+    path = '/favorites'
+    tracks = libraryStore.favoriteTracks
+  } else if (collection !== 'all') {
+    return
+  }
+  void router.push(path)
+  const first = tracks[0]
+  if (!first) return
+  void playerStore.play(first.id, {
+    source: 'library',
+    sourceId: null,
+    trackIds: tracks.map((track) => track.id),
+  })
+}
+
+onMounted(() => {
+  if (!isAndroid()) return
+  window.addEventListener('android-media-collection', onAndroidCollection)
+})
+onUnmounted(() => window.removeEventListener('android-media-collection', onAndroidCollection))
 
 onMounted(async () => {
   // 0) 收听统计：实例化即启动对播放快照的自动跟踪（次数 / 时长 / 最后播放 / 时段分布）
@@ -521,17 +583,17 @@ onMounted(async () => {
     window.addEventListener('resize', onViewportResize)
   }
 
-  // 3.1) 悬浮歌词：若实验室已启用，待数据/播放初始化完成后再弹出独立窗口。
-  //      窗口创建走异步命令（不阻塞主线程），且此刻曲库/歌单/引擎均已就绪，
-  //      避免启动阶段抢占导致 IPC 超时或界面卡顿。
-  if (caps.floatingLyricsWindow && useLabStore().isEnabled('floating-lyrics')) {
+  // 3.1) 悬浮歌词：若实验室已启用，待数据/播放初始化完成后再显示。
+  //      桌面创建独立窗口，Android 与浏览器预览显示应用内浮层（由模块按能力分流）。
+  //      此刻曲库/歌单/引擎均已就绪，避免启动阶段抢占导致 IPC 超时或界面卡顿。
+  if (useLabStore().isEnabled('floating-lyrics')) {
     void useFloatingLyrics().open()
   }
 
   // 3.4) 启动自动扫描（若用户开启「启动时自动扫描曲库」）：走「未变更则跳过」
   //      智能扫描——曲目无变化时瞬时复用曲库 DB（已含完整解析/解码信息），
   //      有变化时增量刷新，避免每次打开都重新遍历目录树与重新解析解码。
-  //      Android 先通过 SAF 重新同步已授权目录；未授权过任何目录时静默跳过。
+  //      Android 先重新同步已选目录的真实路径清单；未选择过任何目录时静默跳过。
   if (settingsStore.scanOnStartup) {
     if (caps.safLibrary) {
       void syncLibraryTrees()
@@ -619,13 +681,32 @@ onMounted(async () => {
     }, 8000)
   }
 
-  // 4.3) 解码组件检测：Android 无可执行依赖包体系，跳过自动引导
+  // 4.3) 解码组件：启动只做静默检测（供设置页展示状态），绝不主动弹安装引导。
+  //      Android 无可执行依赖包体系，整段跳过。
   if (caps.nativeDeps) {
     window.setTimeout(() => {
       void depsStore.init()
     }, 1500)
   }
 })
+
+/**
+ * 用户主动打开隐藏的「工具」页（/converter、/settings/tools）时才检测补丁：
+ * 缺失则弹安装引导，已装好则完全静默。工具页默认隐藏，安装后首启不再提示
+ * 「安装第三方解码组件」——只有真正用到工具、发现没补丁才提示。
+ * 会话内只触发一次，避免反复切页重复打扰；「不再提示」由 deps store 持久化。
+ */
+let depsToolsPrompted = false
+watch(
+  () => route.path,
+  (path) => {
+    if (!caps.nativeDeps || depsToolsPrompted) return
+    if (!HIDDEN_TOOLS_PATHS.includes(path)) return
+    depsToolsPrompted = true
+    void depsStore.promptIfMissing()
+  },
+  { immediate: true },
+)
 
 void router
 </script>
@@ -715,8 +796,8 @@ void router
   <ContextMenuHost />
   <CommandPalette v-if="caps.globalShortcuts" />
   <NowPlayingOverlay v-if="isNowPlayingOpen" />
-  <!-- 悬浮歌词：桌面 Tauri 用独立窗口；Android 与浏览器预览回退为应用内浮层 -->
-  <FloatingLyricsOverlay v-if="!isTauri || !caps.floatingLyricsWindow" />
+  <!-- 悬浮歌词：桌面 Tauri 用独立窗口；Android 用原生系统级悬浮窗；浏览器预览用应用内浮层 -->
+  <FloatingLyricsOverlay v-if="showWebOverlay" />
 
   <!-- 拖拽导入遮罩：文件/目录拖入窗口时覆盖全窗，松手即入库 -->
   <transition name="drag-overlay">
@@ -878,24 +959,26 @@ void router
   height: 100%;
   min-height: 100vh;
   grid-template-columns: minmax(0, 1fr);
+  /* 每个 var() 都带 fallback：老 WebView 若在解析 :root 的自定义属性时失败，
+     无 fallback 的 calc() 会整条失效，grid-template-rows 塌陷为零高 → 黑屏。 */
   grid-template-rows:
-    calc(var(--size-titlebar-h) + var(--app-inset-top))
+    calc(var(--size-titlebar-h) + var(--app-inset-top, 24px))
     minmax(0, 1fr)
-    calc(var(--size-playerbar-h) + var(--app-inset-bottom));
+    calc(var(--size-playerbar-h) + var(--app-inset-bottom, 16px));
   grid-template-areas:
     'titlebar'
     'content'
     'player';
-  padding-left: var(--app-inset-left);
-  padding-right: var(--app-inset-right);
+  padding-left: var(--app-inset-left, 0px);
+  padding-right: var(--app-inset-right, 0px);
 }
 
 .app-shell--mobile .app-shell__titlebar {
-  padding-top: var(--app-inset-top);
+  padding-top: var(--app-inset-top, 24px);
 }
 
 .app-shell--mobile .app-shell__player {
-  padding-bottom: var(--app-inset-bottom);
+  padding-bottom: var(--app-inset-bottom, 16px);
   /* 移动端用 1px 边框替代整条大面积阴影：模糊层会额外占用合成 tile 内存，
      WebView 内存紧张时会直接跳过内容绘制（表现为黑屏）。 */
   box-shadow: none;
@@ -909,10 +992,10 @@ void router
 /* 歌词 / 队列覆盖层：占据标题栏以下的内容区，关闭按钮由 RightPanel 提供 */
 .app-shell--mobile .app-shell__panel--mobile {
   position: fixed;
-  top: calc(var(--size-titlebar-h) + var(--app-inset-top));
-  right: var(--app-inset-right);
-  bottom: var(--app-inset-bottom);
-  left: var(--app-inset-left);
+  top: calc(var(--size-titlebar-h) + var(--app-inset-top, 24px));
+  right: var(--app-inset-right, 0px);
+  bottom: var(--app-inset-bottom, 16px);
+  left: var(--app-inset-left, 0px);
   z-index: 40;
   border-left: none;
   box-shadow: var(--shadow-elevation-2);

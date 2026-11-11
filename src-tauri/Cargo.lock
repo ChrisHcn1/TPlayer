@@ -1035,8 +1035,6 @@ dependencies = [
 [[package]]
 name = "ffmpeg-sys-the-third"
 version = "4.1.0+ffmpeg-8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0c1bf5e362dfb2fbdf9b3e634f3d7f7f0f057103689f518ba4fd96813faf1ef"
 dependencies = [
  "bindgen",
  "cc",

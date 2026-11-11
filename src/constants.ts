@@ -22,7 +22,7 @@ export const SETTINGS_STORAGE_KEY = `${STORAGE_KEY_PREFIX}.settings`
 /** 播放位置持久化键 */
 export const PLAYBACK_PROGRESS_STORAGE_KEY = `${STORAGE_KEY_PREFIX}.playback-progress`
 
-/** 播放统计持久化键（stats store 使用；仅本地，不上传） */
+/** 播放统计持久化键（stats store 使用） */
 export const STATS_STORAGE_KEY = `${STORAGE_KEY_PREFIX}.stats`
 
 /* ------------------------------------------------------------------ *

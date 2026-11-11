@@ -5,7 +5,7 @@
  * 并通过 watch 跟踪 player store 快照自动记录：切歌与暂停恢复不重复计数，
  * 播放时长仅累计实际处于 playing 状态的时间（seek 跳变 / 暂停不产生时长）。
  *
- * 持久化：localStorage（键 STATS_STORAGE_KEY），本地优先、不上传（privacy-first）。
+ * 持久化：localStorage（键 STATS_STORAGE_KEY），仅本地保存。
  * 曲目元数据（标题 / 艺术家）不冗余存储，展示时由视图 join library store。
  *
  * 依赖方向：components -> stores/stats -> stores/player / stores/library
@@ -194,7 +194,7 @@ export const useStatsStore = defineStore('stats', () => {
     try {
       localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(snapshot.value))
     } catch {
-      /* 隐私模式 / 受限 WebView：统计仅保留在内存 */
+      /* 存储不可用：统计仅保留在内存 */
     }
   }
 

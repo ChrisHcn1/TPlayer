@@ -2,7 +2,7 @@
  * Web 预览版曲库服务 —— services/library 在非 Tauri 环境下的实现
  *
  * 数据来源：services/web/dataset 的确定性 mock 曲目；
- * 用户数据（收藏 / 最近播放 / 歌单 / 已移除曲目）持久化到 localStorage。
+ * 收藏 / 最近播放 / 歌单 / 已移除曲目等状态持久化到 localStorage。
  *
  * 与 Tauri 实现同构：方法签名、返回类型、错误语义一致，
  * M2 接通 Rust 命令后仅替换实现，store / 视图层零改动。
@@ -38,7 +38,7 @@ function writeJSON(key: string, value: unknown): void {
   try {
     localStorage.setItem(key, JSON.stringify(value))
   } catch {
-    /* 配额 / 隐私模式：本次会话仍生效，仅放弃持久化 */
+    /* 配额或存储不可用：本次会话仍生效，仅放弃持久化 */
   }
 }
 

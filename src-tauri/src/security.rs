@@ -1,6 +1,6 @@
 //! 路径与权限边界（M0 骨架，安全关键模块）
 //!
-//! 背景：旧版 `fs` / `assetProtocol` 使用 `**/*` 全盘授权，前端任意代码可读全盘文件。
+//! 背景：旧版 `fs` / `assetProtocol` 使用 `**/*` 全盘授权。
 //! v2 采用三层独立防线，任一层失效都不会直接放开全盘：
 //!   1) Tauri capabilities 只授予音乐库目录范围（capabilities/default.json）；
 //!   2) 前端 assetProtocol scope 同样限定在音乐库目录（tauri.conf.json）；

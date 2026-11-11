@@ -21,7 +21,7 @@
  *   --color-border-subtle/-border · --color-brand · --color-danger · --color-on-brand
  *   --color-focus-ring · --font-size-sm/-2xs · --font-weight-semibold · --transition-colors
  */
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { storeToRefs } from 'pinia'
 
@@ -36,6 +36,14 @@ import { useLibraryStore } from '../../stores/library'
 import SearchBox from '../common/SearchBox.vue'
 import Icon from '../common/Icon.vue'
 import { PLATFORM_CAPS } from '../../utils/platform'
+import {
+  formatUsage,
+  groupSuggestions,
+  isSlashCommandInput,
+  suggestSlashCommands,
+  type SlashCommand,
+} from '../../utils/commandCatalog'
+import { runSlashCommand } from '../../utils/slashCommandRuntime'
 
 const caps = PLATFORM_CAPS
 /** Android 使用单排大触摸区顶栏；桌面保留完整搜索框与窗口控制 */
@@ -81,10 +89,97 @@ const themeLabel = computed(() =>
  *  （Android 无桌面窗口管理概念，相关按钮无意义且会挤压标题栏） */
 const hasWindowControls = computed(() => isTauriRuntime() && caps.windowControls)
 
-function handleSearchQuery(query: string) {
+/** 顶部输入框内容：桌面端所有页面常驻，既可搜索也可输入 / 命令 */
+const searchText = ref('')
+const isSearchFocused = ref(false)
+
+/** 命令模式：分组建议 + 键盘选中项；`/` 开头即出现，不与搜索互相干扰 */
+const commandSuggestions = computed(() => suggestSlashCommands(searchText.value))
+const commandGroups = computed(() => groupSuggestions(commandSuggestions.value))
+const showCommandHint = computed(
+  () => isSearchFocused.value && isSlashCommandInput(searchText.value),
+)
+const activeSuggestion = ref(-1)
+
+watch(searchText, () => {
+  activeSuggestion.value = -1
+})
+
+function handleSearchQuery(query: string): void {
+  const selected =
+    showCommandHint.value && activeSuggestion.value >= 0
+      ? commandSuggestions.value[activeSuggestion.value]
+      : undefined
+  if (selected) {
+    applySuggestion(selected)
+    return
+  }
+  const result = runSlashCommand(query)
+  if (result === 'executed') {
+    clearSearch()
+    return
+  }
+  // 浏览态、参数错误、未知命令：保留输入内容，方便直接改写
+  if (result !== 'not-command') return
   const keyword = query.trim()
   if (keyword.length === 0) return
   void router.push({ name: 'search', query: { q: keyword } })
+}
+
+function applySuggestion(cmd: SlashCommand): void {
+  if (cmd.arg.kind === 'none') {
+    runSlashCommand(cmd.command)
+    clearSearch()
+    return
+  }
+  // 带参命令回填前缀，等待补全参数，不立即执行
+  searchText.value = `${cmd.command} `
+  activeSuggestion.value = -1
+}
+
+function moveSuggestion(delta: number): void {
+  if (!showCommandHint.value || commandSuggestions.value.length === 0) return
+  const total = commandSuggestions.value.length
+  const next = activeSuggestion.value + delta
+  activeSuggestion.value = next < 0 ? total - 1 : next >= total ? 0 : next
+}
+
+function completeSuggestion(): void {
+  if (!showCommandHint.value) return
+  const cmd = commandSuggestions.value[Math.max(0, activeSuggestion.value)]
+  if (!cmd) return
+  searchText.value = cmd.arg.kind === 'none' ? cmd.command : `${cmd.command} `
+  activeSuggestion.value = -1
+}
+
+function onTab(event: KeyboardEvent): void {
+  if (!showCommandHint.value || commandSuggestions.value.length === 0) return
+  event.preventDefault()
+  completeSuggestion()
+}
+
+function isSuggestionActive(cmd: SlashCommand): boolean {
+  return commandSuggestions.value[activeSuggestion.value]?.command === cmd.command
+}
+
+function clearSearch(): void {
+  searchText.value = ''
+  isSearchFocused.value = false
+  activeSuggestion.value = -1
+}
+
+/** 焦点离开整个搜索区才收起建议（点击建议项用 mousedown.prevent 保住输入框焦点） */
+function onSearchFocusOut(event: FocusEvent): void {
+  const next = event.relatedTarget as Node | null
+  const container = event.currentTarget as HTMLElement | null
+  if (container && next && container.contains(next)) return
+  isSearchFocused.value = false
+}
+
+/** Ctrl K 徽标是命令浮层的唯一点击入口；打开前清掉命令输入，避免浮层叠在一起 */
+function openPalette(): void {
+  clearSearch()
+  openCommandPalette()
 }
 
 /**
@@ -179,21 +274,64 @@ function handleDragDoubleClick(event: MouseEvent) {
       >{{ backfillLabel }}</span>
     </div>
 
-    <!-- 中：全局搜索（可交互区域，需排除窗口拖拽）；聚焦/点击即唤起 Ctrl+K 命令浮层 -->
+    <!-- 中：全局搜索 + 斜杠命令（可交互区域，需排除窗口拖拽）。
+         输入框在所有桌面页面常驻；点击/聚焦不再抢占式唤起命令浮层，否则无法键入 /tools。
+         Ctrl K 徽标保留为命令浮层的点击入口，Ctrl+K 全局快捷键不变。 -->
     <div
       class="title-bar__center u-no-drag"
-      role="button"
-      :aria-label="t('player.globalSearchHint')"
-      :title="t('player.globalSearchHint')"
-      @click="caps.globalShortcuts && openCommandPalette()"
-      @focusin="caps.globalShortcuts && openCommandPalette()"
+      @focusin="isSearchFocused = true"
+      @focusout="onSearchFocusOut"
+      @keydown.esc="clearSearch"
+      @keydown.up.prevent="moveSuggestion(-1)"
+      @keydown.down.prevent="moveSuggestion(1)"
+      @keydown.tab="onTab"
     >
-      <SearchBox
-        variant="titlebar"
-        :placeholder="t('player.searchPlaceholder')"
-        @submit="handleSearchQuery"
-      />
-      <span v-if="caps.globalShortcuts" class="title-bar__shortcut" aria-hidden="true">Ctrl K</span>
+      <div class="title-bar__search-wrap">
+        <SearchBox
+          v-model="searchText"
+          variant="titlebar"
+          :placeholder="t('commands.searchPlaceholder')"
+          @submit="handleSearchQuery"
+        />
+        <div
+          v-if="showCommandHint"
+          class="title-bar__command-hint"
+          role="listbox"
+          :aria-label="t('commands.hintLabel')"
+        >
+          <template v-for="group in commandGroups" :key="group.id">
+            <p class="title-bar__command-group" role="presentation">
+              {{ t(group.labelKey) }}
+            </p>
+            <button
+              v-for="cmd in group.items"
+              :key="cmd.command"
+              type="button"
+              class="title-bar__command-item"
+              :class="{ 'title-bar__command-item--active': isSuggestionActive(cmd) }"
+              role="option"
+              :aria-selected="isSuggestionActive(cmd)"
+              :aria-label="t('commands.openCommand', { command: cmd.command, page: t(cmd.labelKey) })"
+              @mousedown.prevent
+              @click="applySuggestion(cmd)"
+            >
+              <code class="title-bar__command-code">{{ formatUsage(cmd) }}</code>
+              <span class="title-bar__command-label">{{ t(cmd.labelKey) }}</span>
+            </button>
+          </template>
+          <p v-if="commandSuggestions.length === 0" class="title-bar__command-empty">
+            {{ t('commands.hintNoMatch') }}
+          </p>
+        </div>
+      </div>
+      <button
+        v-if="caps.globalShortcuts"
+        type="button"
+        class="title-bar__shortcut"
+        :aria-label="t('player.globalSearchHint')"
+        :title="t('player.globalSearchHint')"
+        @click="openPalette()"
+      >Ctrl K</button>
     </div>
 
     <!-- 右：主题切换 + 设置 + 窗口控制（可交互区域，需排除窗口拖拽）。
@@ -307,12 +445,121 @@ function handleDragDoubleClick(event: MouseEvent) {
   min-width: 0;
 }
 
+.title-bar__search-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 命令建议浮层：仅在输入框聚焦且内容以 / 开头时出现，绝对定位于输入框下方 */
+.title-bar__command-hint {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  left: 0;
+  z-index: var(--z-dropdown, 30);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 40vh;
+  overflow-y: auto;
+  padding: var(--space-1);
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md, none);
+}
+
+.title-bar__command-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-2);
+  text-align: left;
+  color: var(--color-text-primary);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: var(--transition-colors);
+}
+
+.title-bar__command-item:hover {
+  background: var(--color-bg-hover);
+}
+
+.title-bar__command-item:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--color-focus-ring);
+}
+
+.title-bar__command-group {
+  margin: var(--space-1) 0 0;
+  padding: var(--space-1) var(--space-2) 0;
+  font-size: var(--font-size-2xs);
+  line-height: var(--line-height-2xs);
+  color: var(--color-text-tertiary);
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.title-bar__command-group:first-child {
+  border-top: none;
+}
+
+.title-bar__command-item--active {
+  background: var(--color-bg-hover);
+}
+
+.title-bar__command-code {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-family-mono, monospace);
+  font-size: var(--font-size-xs);
+  color: var(--color-brand);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title-bar__command-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.title-bar__command-empty {
+  margin: 0;
+  padding: var(--space-2);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
+}
+
 .title-bar__shortcut {
   flex: 0 0 auto;
+  padding: 0;
   font-size: var(--font-size-2xs);
   line-height: var(--line-height-2xs);
   color: var(--color-text-tertiary);
   white-space: nowrap;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: var(--transition-colors);
+}
+
+.title-bar__shortcut:hover {
+  color: var(--color-text-primary);
+}
+
+.title-bar__shortcut:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--color-focus-ring);
 }
 
 .title-bar__right {
@@ -453,7 +700,9 @@ function handleDragDoubleClick(event: MouseEvent) {
 
 @media (prefers-reduced-motion: reduce) {
   .title-bar__btn,
-  .title-bar__mobile-btn {
+  .title-bar__mobile-btn,
+  .title-bar__shortcut,
+  .title-bar__command-item {
     transition: none;
   }
 }

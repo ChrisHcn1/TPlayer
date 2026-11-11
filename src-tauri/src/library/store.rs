@@ -42,7 +42,7 @@ pub struct LegacyStats {
     pub last_scan_at: Option<i64>,
 }
 
-/// 曲库存储：命令层通过它查询与修改用户数据
+/// 曲库存储：命令层通过它查询与修改曲库状态
 pub struct LibraryStore {
     conn: Connection,
     /// 数据库文件路径（崩溃回退的快照 / 运行标记都以它为基准）
@@ -1190,7 +1190,7 @@ fn upsert_track(
     Ok(())
 }
 
-/// 删除曲目时级联清理用户数据（收藏 / 最近播放 / 歌单引用）
+/// 删除曲目时级联清理关联状态（收藏 / 最近播放 / 歌单引用）
 fn cascade_remove_track(tx: &rusqlite::Transaction<'_>, id: &str) -> AppResult<()> {
     tx.execute("DELETE FROM track_artists WHERE track_id = ?1", [id])
         .map_err(|e| AppError::Library(format!("清理艺术家关联失败: {e}")))?;

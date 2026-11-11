@@ -1,12 +1,12 @@
 <script setup lang="ts">
 /**
- * 实验室·悬浮歌词（浏览器预览回退）
+ * 实验室·悬浮歌词（应用内浮层）
  *
- * 仅在非 Tauri 环境下使用：因浏览器无独立窗口能力，退化为应用内浮层。
- * Tauri 环境改用独立窗口（src/floating-lyrics/App.vue），本组件不挂载。
- * 显隐由 useFloatingLyrics().overlayVisible 控制。
+ * 用于没有独立窗口能力的运行时：Android Tauri 与浏览器预览。
+ * 桌面 Tauri 改用独立窗口（src/floating-lyrics/App.vue），本组件不挂载。
+ * 显隐由 useFloatingLyrics().overlayVisible 控制，内容复用播放/歌词 store。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { usePlayerStore } from '../../stores/player'
 import { useLyricsStore } from '../../stores/lyrics'
@@ -34,31 +34,67 @@ watch(
   { immediate: true },
 )
 
-const pos = ref({ x: 120, y: 120 })
+/* 重新显示时窗口可能已经变窄（分屏 / 旋转），先收回可视区 */
+watch(fl.overlayVisible, async (visible) => {
+  if (!visible) return
+  await nextTick()
+  clampPosition()
+})
+
+const rootRef = ref<HTMLElement | null>(null)
+const pos = ref({ x: 16, y: 96 })
 const dragging = ref(false)
 const dragOffset = ref({ x: 0, y: 0 })
+
+/** 分屏 / 旋转 / 折叠屏切换后窗口变窄，把浮层收回可视区域 */
+function clampPosition(): void {
+  const el = rootRef.value
+  if (!el || typeof window === 'undefined') return
+  const maxX = Math.max(0, window.innerWidth - el.offsetWidth - 8)
+  const maxY = Math.max(0, window.innerHeight - el.offsetHeight - 8)
+  pos.value = {
+    x: Math.min(maxX, Math.max(8, pos.value.x)),
+    y: Math.min(maxY, Math.max(8, pos.value.y)),
+  }
+}
+
 function onPointerDown(e: PointerEvent): void {
+  clampPosition()
   dragging.value = true
   dragOffset.value = { x: e.clientX - pos.value.x, y: e.clientY - pos.value.y }
   ;(e.target as HTMLElement)?.setPointerCapture?.(e.pointerId)
 }
 function onPointerMove(e: PointerEvent): void {
   if (!dragging.value) return
+  const el = rootRef.value
+  const maxX = Math.max(0, window.innerWidth - (el?.offsetWidth ?? 0) - 8)
+  const maxY = Math.max(0, window.innerHeight - (el?.offsetHeight ?? 0) - 8)
   pos.value = {
-    x: Math.max(0, e.clientX - dragOffset.value.x),
-    y: Math.max(0, e.clientY - dragOffset.value.y),
+    x: Math.min(maxX, Math.max(8, e.clientX - dragOffset.value.x)),
+    y: Math.min(maxY, Math.max(8, e.clientY - dragOffset.value.y)),
   }
 }
 function onPointerUp(): void {
   dragging.value = false
 }
-window.addEventListener('pointermove', onPointerMove)
-window.addEventListener('pointerup', onPointerUp)
+
+onMounted(() => {
+  window.addEventListener('pointermove', onPointerMove)
+  window.addEventListener('pointerup', onPointerUp)
+  window.addEventListener('resize', clampPosition)
+  clampPosition()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('pointermove', onPointerMove)
+  window.removeEventListener('pointerup', onPointerUp)
+  window.removeEventListener('resize', clampPosition)
+})
 </script>
 
 <template>
   <div
     v-if="fl.overlayVisible.value"
+    ref="rootRef"
     class="floating-lyrics"
     :style="{ left: pos.x + 'px', top: pos.y + 'px' }"
     :class="{ 'floating-lyrics--dragging': dragging }"
@@ -80,11 +116,12 @@ window.addEventListener('pointerup', onPointerUp)
 <style scoped>
 .floating-lyrics {
   position: fixed;
-  z-index: 60;
+  /* 高于全屏播放页与功能抽屉（--z-dropdown），低于模态框与 Toast */
+  z-index: calc(var(--z-dropdown, 100) + 20);
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: 420px;
+  max-width: min(420px, calc(100vw - 32px));
   padding: 8px 12px;
   border-radius: 999px;
   color: var(--color-text-primary);
@@ -108,8 +145,8 @@ window.addEventListener('pointerup', onPointerUp)
 }
 .floating-lyrics__toggle {
   flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
+  width: 28px;
+  height: 28px;
   border: none;
   border-radius: 50%;
   background: transparent;

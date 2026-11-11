@@ -199,6 +199,11 @@ pub fn start_batch(
     let result: AppResult<()> = (|| {
         let format = OutputFormat::parse(&options.format)
             .ok_or_else(|| AppError::Converter(format!("不支持的输出格式: {}", options.format)))?;
+        // MSIX/Store 版不附带、也不允许执行外部 ffmpeg.exe：转换功能在此渠道
+        // 直接以独立错误码拒绝，避免弹出沙箱内无法完成的依赖安装引导。
+        if crate::deps::external_tools_forbidden() {
+            return Err(AppError::BundledDepsOnly);
+        }
         resolve_ffmpeg().ok_or_else(|| {
             // 缺依赖走独立错误码：前端据此弹出「安装解码组件」引导，
             // 而非只显示一条会被忽略的 toast。

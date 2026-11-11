@@ -15,7 +15,7 @@
  * Toast / Dialog / ContextMenu / 封面放大层 / 悬浮歌词等全局浮层由 App.vue
  * 放在两个外壳分支之外统一渲染，切壳不会丢任何能力。
  */
-import { computed, defineComponent, h, ref } from 'vue'
+import { computed, defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
 import { RouterView, useRoute, useRouter, type RouteMeta } from 'vue-router'
 import { storeToRefs } from 'pinia'
 
@@ -31,6 +31,7 @@ import { t } from '../../i18n'
 import Icon from '../common/Icon.vue'
 import RightPanel from '../layout/RightPanel.vue'
 import TouchNowPlaying from './TouchNowPlaying.vue'
+import TouchSidePanel from './TouchSidePanel.vue'
 import TouchMoreSheet from './TouchMoreSheet.vue'
 import defaultCover from '../../assets/default-cover.svg'
 
@@ -52,6 +53,27 @@ const { coverUrl } = useTrackCover(() => snapshot.value.trackId)
 
 const playerOpen = ref(false)
 const moreOpen = ref(false)
+
+/**
+ * 平板 / 大屏分屏：宽度足够时右侧常驻「正在播放」栏，左侧继续浏览曲库。
+ * 用 matchMedia 而非窗口宽度缓存，系统分屏、折叠屏展开、旋转都会实时切换。
+ */
+const SPLIT_QUERY = '(min-width: 900px)'
+const isWide = ref(false)
+let splitMedia: MediaQueryList | null = null
+function onSplitChange(event: MediaQueryListEvent): void {
+  isWide.value = event.matches
+}
+onMounted(() => {
+  if (typeof window === 'undefined' || !window.matchMedia) return
+  splitMedia = window.matchMedia(SPLIT_QUERY)
+  isWide.value = splitMedia.matches
+  splitMedia.addEventListener('change', onSplitChange)
+})
+onUnmounted(() => {
+  splitMedia?.removeEventListener('change', onSplitChange)
+  splitMedia = null
+})
 
 const track = computed(() => libraryStore.getTrack(snapshot.value.trackId))
 const hasTrack = computed(() => Boolean(track.value))
@@ -106,6 +128,15 @@ function openPlayer(): void {
 function openMore(): void {
   playerOpen.value = false
   moreOpen.value = true
+}
+
+/** 底部主按钮：真实播放/暂停切换，图标与状态一致；无曲目时展开播放页 */
+function onFabClick(): void {
+  if (!hasTrack.value) {
+    openPlayer()
+    return
+  }
+  void playerStore.toggle()
 }
 
 /** 关闭实验开关立即回到原界面（乐观更新由 lab store 完成） */
@@ -217,10 +248,10 @@ function onMiniTouchEnd(event: TouchEvent): void {
         <button
           type="button"
           class="touch-shell__mini-btn"
-          :aria-label="isPlaying ? t('lab.touchUi.miniPause') : t('lab.touchUi.miniPlay')"
-          @click.stop="playerStore.toggle()"
+          :aria-label="t('lab.touchUi.miniPrevious')"
+          @click.stop="playerStore.previous()"
         >
-          <Icon :name="isPlaying ? 'pause' : 'play'" :size="22" />
+          <Icon name="previous" :size="22" />
         </button>
         <button
           type="button"
@@ -232,6 +263,11 @@ function onMiniTouchEnd(event: TouchEvent): void {
         </button>
       </div>
     </main>
+
+    <!-- 平板宽屏：右侧常驻「正在播放」栏，与左侧曲库列表形成双栏分屏 -->
+    <aside v-if="isWide" class="touch-shell__side" :aria-label="t('lab.touchUi.sideTitle')">
+      <TouchSidePanel @expand="openPlayer()" />
+    </aside>
 
     <!-- 底部导航：拇指区常驻，全部 ≥48px 热区 -->
     <nav class="touch-shell__nav" :aria-label="t('lab.touchUi.tabletNavLabel')">
@@ -258,10 +294,10 @@ function onMiniTouchEnd(event: TouchEvent): void {
       <button
         type="button"
         class="touch-shell__nav-fab"
-        :aria-label="t('lab.touchUi.openPlayer')"
-        @click="openPlayer()"
+        :aria-label="isPlaying ? t('lab.touchUi.miniPause') : t('lab.touchUi.miniPlay')"
+        @click="onFabClick()"
       >
-        <Icon name="play" :size="26" />
+        <Icon :name="isPlaying ? 'pause' : 'play'" :size="26" />
       </button>
       <button
         type="button"
@@ -639,6 +675,41 @@ function onMiniTouchEnd(event: TouchEvent): void {
   .touch-shell__pad {
     padding: var(--space-4);
     padding-bottom: calc(var(--space-6) + 76px);
+  }
+}
+
+/* ---- 平板宽屏：左侧导航 / 中间曲库 / 右侧正在播放，形成双栏分屏 ---- */
+.touch-shell__side {
+  display: none;
+}
+
+@media (min-width: 900px) {
+  .app-shell.touch-shell {
+    grid-template-columns: 84px minmax(0, 1fr) minmax(300px, 34%);
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas:
+      'nav header side'
+      'nav content side';
+  }
+
+  .touch-shell__side {
+    display: flex;
+    grid-area: side;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    border-left: 1px solid var(--color-border-subtle);
+    background-color: var(--color-bg-surface);
+  }
+
+  /* 右侧已有进度与完整播放控制，迷你条不再叠加第二套 */
+  .touch-shell__mini {
+    display: none;
+  }
+
+  .touch-shell__pad {
+    padding-bottom: var(--space-6);
   }
 }
 

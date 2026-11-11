@@ -229,20 +229,15 @@ pub(crate) fn list_cue_files(dir: &Path) -> Vec<PathBuf> {
 /// 普通音频 parse_track 误入库；其中能成功解析为 SACD 的才进一步拆出虚拟分轨，
 /// 非 SACD 镜像（系统盘 / 游戏 ISO）静默忽略。
 ///
-/// **Android 端已明确放弃 SACD ISO 支持**：分区存储下整盘 ISO 需镜像到内部存储
-/// （动辄数 GB）才能读取，且引擎层本就返回 DECODE_UNSUPPORTED。这里直接返回空，
-/// 避免扫描阶段白白递归遍历大 ISO、生成永远无法播放的占位轨。桌面端行为不变。
-#[cfg(target_os = "android")]
-fn discover_sacd_files(_root: &Path) -> Vec<PathBuf> {
-    Vec::new()
-}
-
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
+/// Android 与桌面走同一套发现逻辑：Android 端直接读取用户所选目录的真实路径
+///（已授予存储权限；不再镜像复制到内部存储），曲库层用纯 Rust 解析轨表，
+/// 播放层用内置解包 + 进程内 ffmpeg 解码，不依赖 sacd_extract / ffmpeg 子进程。
+#[cfg(target_os = "linux")]
 fn discover_sacd_files(root: &Path) -> Vec<PathBuf> {
     without_junk(super::scan_linux::discover_files_checked(root, &["iso"]).files)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
 fn discover_sacd_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -1332,11 +1327,8 @@ pub(crate) fn collect_import_tracks(paths: &[PathBuf]) -> Vec<Track> {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_lowercase());
             match ext.as_deref() {
-                // Android 端放弃 SACD ISO：单文件导入也不再解析
-                #[cfg(not(target_os = "android"))]
+                // SACD ISO：桌面与 Android 都交给轨表解析生成虚拟分轨
                 Some("iso") => iso.push(raw.clone()),
-                #[cfg(target_os = "android")]
-                Some("iso") => {}
                 Some("cue") => {
                     cue.push(raw.clone());
                 }
@@ -1558,14 +1550,14 @@ pub fn sacd_duration_plan(
         .collect()
 }
 
-/// 按 `sacd_extract -P` 的探测结果计算需要校正的分轨时长 `(id, 新时长)`。
+/// 按区 TOC 的权威时长码计算需要校正的分轨时长 `(id, 新时长)`。
 ///
-/// DST 压缩区的存储数据量只有未压缩 DSD 的 ~25%，旧版本按「区间字节数 / 每帧字节数」
-/// 推算的时长会压到约 40%（Energy 每轨 5:52 显示成 2:22）。这类错值入库后不会自行
-/// 消失——扫描只对新增/变更文件重解析，SACD 虚拟分轨虽每轮重建，但用户不重扫就一直是
-/// 旧值。启动期用它就地校正，让升级即生效。
+/// 时长来自 `SACDTRL2` 的 MM:SS:FF（与 Windows `sacd_extract -P` 同源，纯 Rust 解析，
+/// Android 无外部工具同样可用）。DST 压缩区的存储数据量只有未压缩 DSD 的 ~25%，
+/// 旧版本按「区间字节数 / 每帧字节数」推算会压到约 40%（Energy 5:52 显示成 2:22）。
+/// 这类错值入库后不会自行消失——扫描只对新增/变更文件重解析，启动期就地校正让升级即生效。
 ///
-/// 探测失败（工具缺失/解析失败）的 ISO 不产生任何修改，仍保留原值。
+/// ISO 无法解析 / 没有权威时长码时不产生任何修改，仍保留原值。
 pub fn sacd_duration_fixes(plan: &[(String, Vec<(String, f64)>)]) -> Vec<(String, f64)> {
     let mut fixes: Vec<(String, f64)> = Vec::new();
     for (iso, existing) in plan {
@@ -1754,13 +1746,16 @@ mod tests {
         );
     }
 
-    /// 写一段可被 lofty 解析的静音 WAV（数据块非空，避免触发 ffprobe 兜底）。
-    fn write_short_wav(path: &Path) {
+    /// 写一段可被 lofty 解析的静音 WAV。
+    ///
+    /// 时长必须 >= 10s：scan.rs 会过滤「时长已探明且 < 10s」的通知音/提示音，
+    /// 用 0.2s 样本会让 parse_track 直接返回 None，测试断言随之失败。
+    fn write_test_wav(path: &Path) {
         let channels: u16 = 2;
         let bits: u16 = 16;
         let sample_rate: u32 = 44_100;
         let byte_rate = sample_rate * channels as u32 * bits as u32 / 8;
-        let data_len = (sample_rate / 5) * channels as u32 * bits as u32 / 8; // 0.2 秒
+        let data_len = (sample_rate * 11) * channels as u32 * bits as u32 / 8; // 11 秒
         let mut bytes: Vec<u8> = Vec::with_capacity(44 + data_len as usize);
         bytes.extend_from_slice(b"RIFF");
         bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -1786,7 +1781,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let audio = dir.join("refresh_case.wav");
-        write_short_wav(&audio);
+        write_test_wav(&audio);
         std::fs::write(
             dir.join("refresh_case.wav.tplayer-meta.json"),
             r#"{"version":1,"file":"refresh_case.wav","title":"真实标题","artists":["真实艺术家"],"album":"真实专辑","savedAt":"2026-01-01 00:00:00"}"#,

@@ -84,13 +84,13 @@ export interface CompatConfig {
   ffmpegWasmEnabled: boolean
   /** 一键回滚：为 true 时整体禁用补丁（含已进行中的兜底） */
   killSwitch: boolean
-  /** 埋点上报端点（null 表示仅本地统计） */
+  /** 统计端点（可选） */
   reportEndpoint: string | null
   /** 配置版本，用于区分灰度批次 */
   version: string
 }
 
-/** 埋点样本 */
+/** 统计样本 */
 export interface TelemetrySample {
   trackId: string
   /** 是否触发了兜底流程 */

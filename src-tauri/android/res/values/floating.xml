@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fl_title">Lyrics</string>
+    <string name="fl_close">Close floating lyrics</string>
+    <string name="fl_previous">Previous track</string>
+    <string name="fl_play">Play</string>
+    <string name="fl_next">Next track</string>
+    <string name="fl_no_lyrics">No lyrics</string>
+</resources>

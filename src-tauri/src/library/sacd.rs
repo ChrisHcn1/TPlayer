@@ -79,7 +79,7 @@ pub(crate) const DSF_HEADER_BYTES: u64 = 92;
 ///     还原出的 L 声道与参考**完全一致**（前 32 字节逐字节相同），而帧平面去交错不匹配。
 ///   - 位反转（MSB-first → DSF 的 LSB-first）保持不变。
 ///   - 载荷长度改为抽取后回填 DSF 头，缓存改用文件自身头声明的大小做自校验。
-const SACD_CACHE_VERSION: &str = "v11";
+const SACD_CACHE_VERSION: &str = "v12";
 /// ScarletBooks ISO 头部扫描长度：覆盖 Master TOC / 碟级与曲目文本 / 两张 tracklist
 /// （本样本中全部位于 < 0x114000，取 0x140000 留足余量且不深入音频区）。
 const SB_HEAD_SCAN: u64 = 0x140000;
@@ -87,6 +87,17 @@ const SB_HEAD_SCAN: u64 = 0x140000;
 const DSD64_FRAME_BYTES: u64 = 1176;
 /// DSD64 帧率（帧/秒）：DSD64 = 64×44100 样本/声道/秒，每帧 4704 样本/声道，故 600 帧/秒
 const DSD_FRAMES_PER_SEC: u64 = 600;
+/// ScarletBooks 区 TOC 帧率（MM:SS:FF 中的 FF，75fps）。
+const SACD_TOC_FPS: u32 = 75;
+/// `SACDTRL1` / `SACDTRL2` 的固定数组长度（每个 255 条）：
+/// start 数组占 255×4 字节，duration 数组紧随其后。
+const SACD_TOC_ARRAY_LEN: usize = 255;
+/// DSDIFF(DFF) 写入的 DSD 位率；ffmpeg 的 iff 解复用器会除以 8 得 352800Hz。
+const DFF_SAMPLE_RATE: u32 = 2_822_400;
+/// 单个 DST 帧最大字节数（sacd-ripper 的 MAX_DST_SIZE）。
+const MAX_DST_FRAME_SIZE: usize = 1024 * 64;
+/// DFF chunk 头：4 字节 id + 8 字节大端长度。
+const DFF_CHUNK_HEADER: usize = 12;
 
 /// SACD 区域类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,12 +147,18 @@ pub struct SacdDisc {
     pub unsupported: bool,
     /// 多声道（5.1）区曲目数（0 = 无多声道区）。两区曲目按相同顺序对应。
     pub multich_track_count: usize,
-    /// 由 `sacd_extract -P` 探测到的真实每轨时长（秒，索引 = 曲目序号）。
-    ///
-    /// DST 压缩区的存储数据量只有未压缩 DSD 的 ~25%，用「区间字节数 / 每帧字节数」
-    /// 推算帧数会把时长压到约 1/4（Energy 每轨 5:52 被显示成 2:44）。
-    /// ISO 的 Area TOC 只给区总帧数与各轨起点、不含每轨帧数，因此时长必须由
-    /// 解析了区 TOC 的 sacd_extract 提供；探测失败时为 None（回退为数据量推算）。
+    /// 多声道区独立曲目元数据（不再复用立体声区标题/时长）。
+    pub multich_tracks: Vec<SacdTrackMeta>,
+    /// 多声道区权威每轨时长（秒），来自 MCh 区 `SACDTRL2`。
+    multich_durations: Vec<f64>,
+    /// 多声道区音频结束扇区，供末轨 DST 帧抽取界定范围。
+    multich_audio_end_lsn: u64,
+    /// 两区各轨在区 TOC 里的起始时间码（75fps 帧号），用于裁剪每轨 DST 帧。
+    stereo_start_frames: Vec<u32>,
+    multich_start_frames: Vec<u32>,
+    /// 权威每轨时长（秒）：直接来自 `SACDTRL2` 的 MM:SS:FF 时长码，
+    /// 与 Windows `sacd_extract -P` 输出逐轨一致。Android 无外部工具时同样可用，
+    /// 不能再按 DST 压缩后的数据量推算（会把 5:52 显示成 2:22）。
     probed_durations: Option<Vec<f64>>,
 }
 
@@ -231,7 +248,17 @@ impl SacdDisc {
             }
             if filled > 0 {
                 head.truncate(filled);
-                disc = parse_scarletbooks(&head, iso_path, file_size, iso_mtime);
+                // 优先用 Master TOC 定位并按 LSN 读取两张 Area TOC：这是与
+                // Windows `sacd_extract -P` 完全相同的权威参数来源，且纯 Rust、
+                // 不依赖任何外部可执行文件，Android / 桌面逐轨结果一致。
+                disc = parse_scarletbooks_authoritative(
+                    &head,
+                    &mut file,
+                    iso_path,
+                    file_size,
+                    iso_mtime,
+                )
+                .or_else(|| parse_scarletbooks(&head, iso_path, file_size, iso_mtime));
             }
         }
 
@@ -242,46 +269,60 @@ impl SacdDisc {
     ///
     /// DSF 是标准 DSD 文件格式，ffmpeg 原生支持（现有 dsf 路径即可直接解码）。
     /// 仅用于未压缩 DSD 轨；DST 压缩轨返回 Err。
+    /// 导出为 DSF。`track_index` 为两区合并索引：前 n 条立体声区，其后为多声道区。
+    /// 多声道未压缩轨复用对应曲目的立体声元数据（起止扇区与帧数）。
     pub fn export_track_to_dsf(&self, track_index: usize, out_path: &Path) -> std::io::Result<()> {
-        let t = &self.tracks[track_index];
-        if t.is_dst {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "SACD 多声道区使用 DST 压缩，当前版本暂不支持 DST 解压；请选择立体声 2ch 区音轨",
-            ));
-        }
-        if self.unsupported {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "该 SACD 音频区为 DST 压缩（或非标准布局），当前版本无法解码；\
-                 请先用 sacd_extract 等工具转换为 DSF 后入库播放",
-            ));
-        }
-        // 音轨占用的扇区区间：[本轨起始扇区, 下一轨起始扇区)；末轨到音频区结束扇区。
-        // v6：audio_sector_header 位于每个扇区的偏移 0，故直接按 LBA 逐扇区解析。
-        let start_lba = t.start_lba;
-        let end_lba = if track_index + 1 < self.tracks.len() {
-            self.tracks[track_index + 1].start_lba
+        let stereo_len = self.tracks.len();
+        let (t, is_dst, unsupported, area_start_lba, area_end_lba) = if track_index < stereo_len {
+            let t = &self.tracks[track_index];
+            let end = if track_index + 1 < stereo_len {
+                self.tracks[track_index + 1].start_lba
+            } else {
+                self.audio_end_byte.div_ceil(SACD_SECTOR_SIZE).max(t.start_lba + 1)
+            };
+            (t, t.is_dst, self.unsupported, t.start_lba, end)
         } else {
-            self.audio_end_byte.div_ceil(SACD_SECTOR_SIZE).max(start_lba + 1)
+            let i = track_index - stereo_len;
+            let mc = self.multich_tracks.get(i).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "SACD 曲目索引越界")
+            })?;
+            let base = self.tracks.get(i).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "SACD 多声道轨元数据缺失")
+            })?;
+            let end = if i + 1 < self.multich_tracks.len() {
+                self.multich_tracks[i + 1].start_lba
+            } else {
+                self.multich_audio_end_lsn.max(mc.start_lba + 1)
+            };
+            (base, mc.is_dst, self.unsupported, mc.start_lba, end)
         };
-        let start_byte = start_lba * SACD_SECTOR_SIZE;
-        let end_byte = end_lba * SACD_SECTOR_SIZE;
+        if is_dst {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "SACD 该音轨为 DST 压缩，需解压为 DFF/DSF 后播放",
+            ));
+        }
+        if unsupported {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "该 SACD 音频区布局不受支持，无法直接导出 DSF",
+            ));
+        }
 
-        // 载荷长度无法预先精确预测（取决于实际音频包），先写占位 DSF 头，
-        // 抽取完成后按真实字节数回填。
+        // 载荷长度无法预先精确预测，先写占位 DSF 头，抽取完成后按真实字节数回填。
         let mut out = File::create(out_path)?;
         write_dsf_header(&mut out, 0, 2, self.dsd_sample_rate, 0)?;
 
         let payload_len = if self.block_headers {
-            export_dsd_stream(&self.iso_path, &mut out, start_lba, end_lba)?
+            export_dsd_stream(&self.iso_path, &mut out, area_start_lba, area_end_lba)?
         } else {
-            // 旧「SACDMTA」平坦布局：直接顺序拷贝，限制长度防止跨轨读入下一曲。
+            // 旧「SACDMTA」平坦布局：按本轨扇区区间顺序拷贝
+            let start_byte = area_start_lba * SACD_SECTOR_SIZE;
+            let end_byte = area_end_lba * SACD_SECTOR_SIZE;
             let mut file = File::open(&self.iso_path)?;
             file.seek(SeekFrom::Start(start_byte))?;
             use std::io::Write;
-            let remaining_total = end_byte.saturating_sub(start_byte);
-            let mut remaining = remaining_total as usize;
+            let mut remaining = end_byte.saturating_sub(start_byte) as usize;
             let mut buf = vec![0u8; 64 * 1024];
             let mut written: u64 = 0;
             while remaining > 0 {
@@ -297,10 +338,92 @@ impl SacdDisc {
             written
         };
 
-        // 回填真实 DSF 头（file_size / sample_count / data_size）
         out.seek(SeekFrom::Start(0))?;
         write_dsf_header(&mut out, 0, 2, self.dsd_sample_rate, payload_len)?;
         Ok(())
+    }
+
+    /// 把 DST 压缩轨抽取为 DSDIFF(DFF) 文件（Android / 桌面共用纯 Rust 路径）。
+    ///
+    /// Windows 有 `sacd_extract.exe` 可直接输出 DSF；Android 沙箱没有外部可执行文件，
+    /// 但内置 FFmpeg 含 `dst` 解码器，故把 ISO 里的 DST 帧按区 TOC 时间码裁剪后
+    /// 封装成标准 DFF（`CMPR=DST ` + `FRTE` + `DSTF`），交给 `FfmpegSource` 解码。
+    /// 两区参数、命名、裁剪边界来自同一份 Master/Area TOC，跨平台逐轨一致。
+    pub fn export_track_to_dff(
+        &self,
+        track_index: usize,
+        out_path: &Path,
+    ) -> std::io::Result<()> {
+        let stereo_len = self.tracks.len();
+        let (meta, start_lba, end_lba, start_frames, duration_frames) =
+            if track_index < stereo_len {
+                let t = &self.tracks[track_index];
+                let end = if track_index + 1 < stereo_len {
+                    self.tracks[track_index + 1].start_lba
+                } else {
+                    self.audio_end_byte.div_ceil(SACD_SECTOR_SIZE)
+                };
+                let dur = self
+                    .probed_durations
+                    .as_ref()
+                    .and_then(|v| v.get(track_index).copied())
+                    .unwrap_or_else(|| (t.frames as f64) / (DSD_FRAMES_PER_SEC as f64));
+                (
+                    t,
+                    t.start_lba,
+                    end,
+                    self.stereo_start_frames
+                        .get(track_index)
+                        .copied()
+                        .unwrap_or(0),
+                    (dur * SACD_TOC_FPS as f64).round() as u32,
+                )
+            } else {
+                let i = track_index - stereo_len;
+                let t = self.multich_tracks.get(i).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "SACD 曲目索引越界",
+                    )
+                })?;
+                let end = if i + 1 < self.multich_tracks.len() {
+                    self.multich_tracks[i + 1].start_lba
+                } else {
+                    self.multich_audio_end_lsn
+                };
+                let dur = self
+                    .multich_durations
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| (t.frames as f64) / (DSD_FRAMES_PER_SEC as f64));
+                (
+                    t,
+                    t.start_lba,
+                    end,
+                    self.multich_start_frames.get(i).copied().unwrap_or(0),
+                    (dur * SACD_TOC_FPS as f64).round() as u32,
+                )
+            };
+        if !meta.is_dst {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "该轨非 DST 压缩，应导出 DSF",
+            ));
+        }
+        if end_lba <= start_lba || duration_frames == 0 {
+            return Err(std::io::Error::other("SACD 分轨边界或时长无效"));
+        }
+        let frames = collect_dst_frames(
+            &self.iso_path,
+            start_lba,
+            end_lba,
+            start_frames,
+            duration_frames,
+        )?;
+        if frames.is_empty() {
+            return Err(std::io::Error::other("未抽取到任何完整 DST 帧"));
+        }
+        write_dff(out_path, meta.channels, &frames)
     }
 
     /// 用外部 sacd_extract 把某轨解码为 DSF 并写入 `out_path`。
@@ -318,6 +441,14 @@ impl SacdDisc {
         multich: bool,
         out_path: &Path,
     ) -> std::io::Result<()> {
+        // MSIX/Store 版只有纯 Rust 轨道导出 + 进程内自编译 DST 解码，
+        // 不查找也不执行包外 sacd_extract.exe（Store 沙箱禁止）。
+        if crate::deps::external_tools_forbidden() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "external decoder tools are disabled in self-built packaged builds",
+            ));
+        }
         let exe = resolve_sacd_extract().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -371,16 +502,35 @@ impl SacdDisc {
     /// 播放链路据此校验磁盘缓存是否与当前导出一致，避免复用旧版/损坏的 DSF（噪声）。
     /// 仅适用于内置（未压缩 DSD）导出路径。
     pub fn exported_dsf_len(&self, track_index: usize) -> u64 {
-        let t = &self.tracks[track_index];
-        // v9：与 export_track_to_dsf 保持一致——数据起点 = 扇区边界 + 32 字节块头
-        let start = t.start_lba * SACD_SECTOR_SIZE + SACD_SECTOR_HEADER;
-        let end = if track_index + 1 < self.tracks.len() {
-            self.tracks[track_index + 1].start_lba * SACD_SECTOR_SIZE
+        let stereo_len = self.tracks.len();
+        let (t, start_lba, end_lba) = if track_index < stereo_len {
+            let t = &self.tracks[track_index];
+            let end_lba = if track_index + 1 < stereo_len {
+                self.tracks[track_index + 1].start_lba
+            } else {
+                self.audio_end_byte.div_ceil(SACD_SECTOR_SIZE).max(t.start_lba + 1)
+            };
+            (t, t.start_lba, end_lba)
         } else {
-            self.audio_end_byte.max(start + 1)
+            let i = track_index - stereo_len;
+            let Some(mc) = self.multich_tracks.get(i) else {
+                return DSF_HEADER_BYTES;
+            };
+            let Some(base) = self.tracks.get(i) else {
+                return DSF_HEADER_BYTES;
+            };
+            let end_lba = if i + 1 < self.multich_tracks.len() {
+                self.multich_tracks[i + 1].start_lba
+            } else {
+                self.multich_audio_end_lsn.max(mc.start_lba + 1)
+            };
+            (base, mc.start_lba, end_lba)
         };
+        // v9：与 export_track_to_dsf 保持一致——数据起点 = 扇区边界 + 32 字节块头
+        let start = start_lba * SACD_SECTOR_SIZE + SACD_SECTOR_HEADER;
+        let end = end_lba * SACD_SECTOR_SIZE;
         let payload = if self.block_headers {
-            sacd_block_payload_len(start, end)
+            sacd_block_payload_len(start, end.max(start + 1))
         } else {
             t.frames * DSD64_FRAME_BYTES
         };
@@ -393,18 +543,17 @@ impl SacdDisc {
     /// （若有）同样每条一轨（`sacd_area = MultiCh`，标题带 `[5.1]` 后缀），
     /// 用户可在曲库中任选版本播放。`sacd_track_index` 为合并列表中的索引
     /// （前 n 条 = 立体声区，其后 = 多声道区）。
-    /// 探测每轨真实时长（扫描期每碟调用一次）。
+    /// 复核每轨真实时长。
     ///
-    /// DST 压缩区的存储数据量远小于未压缩 DSD，按字节推算的时长会被压缩率压低
-    /// （Energy 实测约 1/2.4）。ISO 的 Area TOC 不含每轨帧数，只有 `-P` 输出的
-    /// `Duration: MM:SS:FF` 是权威值（sacd_extract 自行解析区 TOC）。
-    /// 工具缺失 / 解析失败 / 曲目数不匹配时保持 None，回退为数据量推算。
+    /// 权威时长已在 `open()` 从区 TOC 的 `SACDTRL2` 时长码解析（MM:SS:FF，
+    /// 与 Windows `sacd_extract -P` 输出同源、逐轨一致），Android 无外部工具
+    /// 时同样可用。Windows 上若工具存在再用 `-P` 复核一次；工具缺失、解析失败
+    /// 或曲目数不匹配时保持 TOC 值，绝不回退「压缩数据量 / 每帧字节数」推算。
     pub fn probe_durations(&mut self) {
-        let Some(d) = probe_durations_via_external(&self.iso_path) else {
-            return;
-        };
-        if d.len() == self.tracks.len() {
-            self.probed_durations = Some(d);
+        if let Some(d) = probe_durations_via_external(&self.iso_path) {
+            if d.len() == self.tracks.len() {
+                self.probed_durations = Some(d);
+            }
         }
     }
 
@@ -413,25 +562,10 @@ impl SacdDisc {
         self.probed_durations.is_some()
     }
 
-    /// 该立体声区曲目的数据是否经过 DST 压缩。
-    ///
-    /// Area TOC 不携带「该区是否 DST」的可靠标志（Energy 2ch 区即被误判为未压缩），
-    /// 但压缩与否可由**真实时长 vs 镜像数据量**的倍率判定：DST 无损压缩率约 2~2.5 倍，
-    /// 按字节推算的帧数会显著小于真实帧数。真实时长来自 `sacd_extract -P`（探测后才有）。
+    /// 该轨是否 DST 压缩：直接取区 TOC 的 `frame_format`（0 = DST），
+    /// 不再用「真实时长 vs 数据量」倍率猜测——后者依赖外部 `-P`，Android 恒为 false。
     pub fn track_is_compressed(&self, index: usize) -> bool {
-        let Some(real) = self
-            .probed_durations
-            .as_ref()
-            .and_then(|v| v.get(index))
-            .copied()
-        else {
-            return false;
-        };
-        let Some(t) = self.tracks.get(index) else {
-            return false;
-        };
-        // 真实帧数明显大于按数据量推算的帧数 → 镜像里存的是压缩数据
-        real * (DSD_FRAMES_PER_SEC as f64) > (t.frames as f64) * 1.2
+        self.tracks.get(index).is_some_and(|t| t.is_dst) || self.unsupported
     }
 
     /// 单轨时长：优先探测值，否则按数据量推算（对未压缩区准确，DST 区偏短）
@@ -447,8 +581,10 @@ impl SacdDisc {
         let artist = self.artist.clone();
         let first_artist = artist.as_str();
         let album_id = Some(album_id_of(&album, first_artist));
+        let stereo_len = self.tracks.len();
 
-        let mut tracks: Vec<Track> = Vec::with_capacity(self.tracks.len() * 2);
+        let mut tracks: Vec<Track> =
+            Vec::with_capacity(stereo_len + self.multich_tracks.len());
         for (i, t) in self.tracks.iter().enumerate() {
             let duration = self.track_duration(i, t);
             let artists = t
@@ -461,17 +597,15 @@ impl SacdDisc {
             } else {
                 t.title.clone()
             };
-            // DST / 非标准布局：由外部 sacd_extract 解码，格式标记为 iso-dst。
-            // 压缩与否也可能是探测后才确定的（TOC 无可靠标志），见 track_is_compressed。
-            let fmt = if t.is_dst || self.unsupported || self.track_is_compressed(i) {
+            let fmt = if t.is_dst || self.unsupported {
                 "iso-dst"
             } else {
                 "iso-dsd"
             };
             tracks.push(Track {
                 id: sacd_track_id(&self.iso_path, t.track_number, false),
-                title: base_title.clone(),
-                artists: artists.clone(),
+                title: base_title,
+                artists,
                 album: album.clone(),
                 album_id: album_id.clone(),
                 duration,
@@ -481,13 +615,12 @@ impl SacdDisc {
                     Some(t.track_number)
                 },
                 year: self.year,
-                // 所有分轨共享 ISO 路径，与 CUE 分轨共享镜像路径同理
                 file_path: self.iso_path.to_string_lossy().to_string(),
                 file_size: self.file_size,
                 format: fmt.to_string(),
                 bitrate: None,
                 sample_rate: Some(self.dsd_sample_rate),
-                has_cover: false, // ISO 不内嵌图片，封面走同目录查找/在线匹配
+                has_cover: false,
                 replaygain_db: None,
                 replaygain_peak: None,
                 added_at: chrono::Utc::now().timestamp(),
@@ -505,24 +638,27 @@ impl SacdDisc {
             });
         }
 
-        // 多声道区：曲目数与立体声区相同（顺序对应），时长取立体声区对应轨
-        // （两区时长基本一致，误差 <2%，仅影响进度条显示）。
-        let n = self.tracks.len();
-        for i in 0..self.multich_track_count.min(n) {
-            let t = &self.tracks[i];
-            let duration = self.track_duration(i, t);
+        // 多声道区使用**自己的** Area TOC：独立曲目数、标题、时长码与压缩标志，
+        // 不再复用立体声区（实测 Energy 两区时长并不完全一致，如第 2/3/10 轨）。
+        for (i, t) in self.multich_tracks.iter().enumerate() {
+            let duration = self
+                .multich_durations
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| (t.frames as f64) / (DSD_FRAMES_PER_SEC as f64));
             let artists = t
                 .artist
                 .as_ref()
                 .map(|a| split_artists(a))
                 .unwrap_or_else(|| split_artists(&artist));
+            let base_title = if t.title.trim().is_empty() {
+                format!("Track {:02}", t.track_number)
+            } else {
+                t.title.clone()
+            };
             tracks.push(Track {
                 id: sacd_track_id(&self.iso_path, t.track_number, true),
-                title: format!("{} [5.1]", if t.title.trim().is_empty() {
-                    format!("Track {:02}", t.track_number)
-                } else {
-                    t.title.clone()
-                }),
+                title: format!("{base_title} [5.1]"),
                 artists,
                 album: album.clone(),
                 album_id: album_id.clone(),
@@ -535,8 +671,7 @@ impl SacdDisc {
                 year: self.year,
                 file_path: self.iso_path.to_string_lossy().to_string(),
                 file_size: self.file_size,
-                // 多声道区多为 DST 压缩，统一按 iso-dst 标记（由外部工具解码）
-                format: "iso-dst".to_string(),
+                format: if t.is_dst { "iso-dst" } else { "iso-dsd" }.to_string(),
                 bitrate: None,
                 sample_rate: Some(self.dsd_sample_rate),
                 has_cover: false,
@@ -547,7 +682,7 @@ impl SacdDisc {
                 is_cue: false,
                 cue_offset: None,
                 is_sacd: true,
-                sacd_track_index: (n + i) as u32,
+                sacd_track_index: (stereo_len + i) as u32,
                 sacd_area: Some(SacdArea::MultiCh),
                 sacd_dsd_rate: Some(self.dsd_sample_rate.to_string()),
                 codec: None,
@@ -659,6 +794,11 @@ fn parse_toc(
         audio_end_byte: file_size,
         unsupported: false,
         multich_track_count: 0,
+        multich_tracks: Vec::new(),
+        multich_durations: Vec::new(),
+        multich_audio_end_lsn: 0,
+        stereo_start_frames: Vec::new(),
+        multich_start_frames: Vec::new(),
         probed_durations: None,
     })
 }
@@ -865,7 +1005,6 @@ fn read_u16_be(buf: &[u8], off: usize) -> u16 {
 /// 用于缓存自校验：v6 起抽取按真实音频包组装，载荷长度**无法预先精确预测**，
 /// 故不再与 `exported_dsf_len` 的估算值比对，而是校验「文件实际大小 == 其自身 DSF 头
 /// 声明的大小」，既准确又只需读 20 字节。
-#[cfg(not(target_os = "android"))]
 pub(crate) fn dsf_declared_file_size(path: &Path) -> Option<u64> {
     use std::io::Read;
     let mut f = File::open(path).ok()?;
@@ -1270,8 +1409,536 @@ fn parse_scarletbooks(
         audio_end_byte: area_end_byte,
         unsupported,
         multich_track_count,
+        multich_tracks: Vec::new(),
+        multich_durations: Vec::new(),
+        multich_audio_end_lsn: 0,
+        stereo_start_frames: Vec::new(),
+        multich_start_frames: Vec::new(),
         probed_durations: None,
     })
+}
+
+/// 按 Master TOC 定位、按 LSN 读取的权威 Area TOC 信息。
+///
+/// 字段与 sacd-ripper 的 `scarletbook_read.c` / `scarletbook.h` 一致：
+/// - `TWOCHTOC` / `MULCHTOC`：+20 采样率码、+21 低 4 位 frame_format（0 = DST）、
+///   +32 声道数、+69 曲目数、+72/+76 区起止 LSN；
+/// - `SACDTRL1`：`track_start_lsn[255]` 后接 `track_length_lsn[255]`（大端 u32）；
+/// - `SACDTRL2`：`start[255]` / `duration[255]` 各占 255×4 字节，条目为 MM:SS:FF:flags。
+///   `-P` 打印的 `Duration` 正是 `duration[i]`，故纯 Rust 解析结果与 Windows 逐轨一致。
+#[derive(Debug, Clone)]
+struct AreaInfo {
+    track_count: usize,
+    channels: u16,
+    frame_format: u8,
+    sample_frequency: u8,
+    area_end_lsn: u64,
+    track_start_lsn: Vec<u64>,
+    start_frames: Vec<u32>,
+    durations: Vec<f64>,
+    titles: Vec<String>,
+    performers: Vec<Option<String>>,
+}
+
+/// 权威 ScarletBooks 解析：先读头部找 `SACDMTOC`，再按其中记录的 LSN 读取
+/// 两张 Area TOC（主/备各一份）。这样两张区（含位于镜像后部的 MULCHTOC）都能
+/// 覆盖，且不依赖 `sacd_extract -P`，Android 与桌面得到完全相同的分轨参数。
+fn parse_scarletbooks_authoritative(
+    head: &[u8],
+    file: &mut File,
+    iso_path: &Path,
+    file_size: u64,
+    iso_mtime: i64,
+) -> Option<SacdDisc> {
+    let mtoc = find_marker(head, b"SACDMTOC")?;
+    let a1_lsn = read_u32_be(head, mtoc + 0x40)? as u64;
+    let a1_backup = read_u32_be(head, mtoc + 0x44)? as u64;
+    let a2_lsn = read_u32_be(head, mtoc + 0x48)? as u64;
+    let a2_backup = read_u32_be(head, mtoc + 0x4c)? as u64;
+    let a1_size = read_u16_be(head, mtoc + 0x54) as u16;
+    let a2_size = read_u16_be(head, mtoc + 0x56) as u16;
+    if a1_lsn == 0 || a1_size == 0 {
+        return None;
+    }
+
+    let stereo_buf = read_area_toc(file, a1_lsn, a1_size, file_size)
+        .or_else(|| read_area_toc(file, a1_backup, a1_size, file_size))?;
+    let stereo = parse_area_toc(&stereo_buf)?;
+    let multich = if a2_lsn > 0 && a2_size > 0 {
+        read_area_toc(file, a2_lsn, a2_size, file_size)
+            .or_else(|| read_area_toc(file, a2_backup, a2_size, file_size))
+            .and_then(|b| parse_area_toc(&b))
+    } else {
+        None
+    };
+
+    let disc_text = parse_sb_text_table(head, b"SACDText");
+    let album = disc_text
+        .first()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            iso_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Unknown SACD")
+                .to_string()
+        });
+    let artist = disc_text
+        .get(1)
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "Unknown Artist".to_string());
+
+    let disc_artist = artist.clone();
+    let build_tracks = |area: &AreaInfo| -> (Vec<SacdTrackMeta>, Vec<f64>, Vec<u32>) {
+        let n = area
+            .track_count
+            .min(area.track_start_lsn.len())
+            .min(area.durations.len());
+        let mut metas = Vec::with_capacity(n);
+        let mut durations = Vec::with_capacity(n);
+        let mut starts = Vec::with_capacity(n);
+        for i in 0..n {
+            let start_lba = area.track_start_lsn[i];
+            let end_lba = if i + 1 < n {
+                area.track_start_lsn[i + 1]
+            } else {
+                area.area_end_lsn
+            };
+            let duration = area.durations[i];
+            if start_lba == 0 || end_lba <= start_lba || duration <= 0.0 {
+                continue;
+            }
+            let title = area
+                .titles
+                .get(i)
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("Track {:02}", i + 1));
+            metas.push(SacdTrackMeta {
+                track_number: (i + 1) as u32,
+                title,
+                artist: area
+                    .performers
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .or_else(|| Some(disc_artist.clone())),
+                start_lba,
+                frames: (duration * DSD_FRAMES_PER_SEC as f64).round() as u64,
+                is_dst: area.frame_format == 0,
+                channels: area.channels,
+            });
+            durations.push(duration);
+            starts.push(area.start_frames.get(i).copied().unwrap_or(0));
+        }
+        (metas, durations, starts)
+    };
+
+    let (tracks, stereo_durations, stereo_starts) = build_tracks(&stereo);
+    if tracks.is_empty() {
+        return None;
+    }
+    let (multich_tracks, multich_durations, multich_starts) = multich
+        .as_ref()
+        .map(build_tracks)
+        .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new()));
+
+    let stereo_is_dst = stereo.frame_format == 0;
+    let unsupported = stereo_is_dst
+        || !sacd_audio_has_sector_signature(iso_path, tracks[0].start_lba);
+    let audio_end_byte = (stereo.area_end_lsn * SACD_SECTOR_SIZE).min(file_size);
+    let multich_audio_end_lsn = multich
+        .as_ref()
+        .map(|a| a.area_end_lsn)
+        .unwrap_or(0);
+
+    Some(SacdDisc {
+        album,
+        artist,
+        year: None,
+        area: SacdArea::Stereo2ch,
+        dsd_sample_rate: dsd_rate_from_code(stereo.sample_frequency),
+        tracks,
+        iso_path: iso_path.to_path_buf(),
+        file_size,
+        iso_mtime,
+        block_headers: true,
+        audio_end_byte,
+        unsupported,
+        multich_track_count: multich_tracks.len(),
+        multich_tracks,
+        multich_durations,
+        multich_audio_end_lsn,
+        stereo_start_frames: stereo_starts,
+        multich_start_frames: multich_starts,
+        probed_durations: Some(stereo_durations),
+    })
+}
+
+fn dsd_rate_from_code(code: u8) -> u32 {
+    match code {
+        0x08 => 5_644_800,
+        0x10 => 11_289_600,
+        _ => 2_822_400,
+    }
+}
+
+fn read_area_toc(
+    file: &mut File,
+    lsn: u64,
+    sectors: u16,
+    file_size: u64,
+) -> Option<Vec<u8>> {
+    if lsn == 0 || sectors == 0 {
+        return None;
+    }
+    let len = sectors as usize * SACD_SECTOR_SIZE as usize;
+    let off = lsn.checked_mul(SACD_SECTOR_SIZE)?;
+    if off.saturating_add(len as u64) > file_size {
+        return None;
+    }
+    file.seek(SeekFrom::Start(off)).ok()?;
+    let mut buf = vec![0u8; len];
+    let mut filled = 0usize;
+    while filled < len {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    if filled == 0 {
+        return None;
+    }
+    buf.truncate(filled);
+    Some(buf)
+}
+
+fn parse_area_toc(buf: &[u8]) -> Option<AreaInfo> {
+    let base = find_marker(buf, b"TWOCHTOC")
+        .or_else(|| find_marker(buf, b"MULCHTOC"))?;
+    if base + 80 > buf.len() {
+        return None;
+    }
+    let track_count = (buf[base + 69] as usize).min(99);
+    if track_count == 0 {
+        return None;
+    }
+    let channels = buf[base + 32] as u16;
+    let frame_format = buf[base + 21] & 0x0f;
+    let sample_frequency = buf[base + 20];
+    let area_end_lsn = read_u32_be(buf, base + 76)? as u64;
+    let trl1 = find_marker(buf, b"SACDTRL1")?;
+    let trl2 = find_marker(buf, b"SACDTRL2")?;
+
+    let mut track_start_lsn = Vec::with_capacity(track_count);
+    for i in 0..track_count {
+        let v = read_u32_be(buf, trl1 + 8 + i * 4)? as u64;
+        if v == 0 {
+            return None;
+        }
+        track_start_lsn.push(v);
+    }
+    let start_off = trl2 + 8;
+    let duration_off = trl2 + 8 + SACD_TOC_ARRAY_LEN * 4;
+    let mut start_frames = Vec::with_capacity(track_count);
+    let mut durations = Vec::with_capacity(track_count);
+    for i in 0..track_count {
+        let (_, sf) = parse_msf_bytes(buf, start_off + i * 4)?;
+        let (d, _) = parse_msf_bytes(buf, duration_off + i * 4)?;
+        start_frames.push(sf);
+        durations.push(d);
+    }
+    let (titles, performers) = find_marker(buf, b"SACDTTxt")
+        .map(|txt| parse_area_track_texts(buf, txt, track_count))
+        .unwrap_or_else(|| (Vec::new(), Vec::new()));
+    Some(AreaInfo {
+        track_count,
+        channels,
+        frame_format,
+        sample_frequency,
+        area_end_lsn,
+        track_start_lsn,
+        start_frames,
+        durations,
+        titles,
+        performers,
+    })
+}
+
+/// MM:SS:FF（第 4 字节为 track flags）→ (秒, 75fps 帧号)。
+fn parse_msf_bytes(buf: &[u8], off: usize) -> Option<(f64, u32)> {
+    if off + 4 > buf.len() {
+        return None;
+    }
+    let frames = (buf[off] as u32 * 60 + buf[off + 1] as u32) * SACD_TOC_FPS
+        + buf[off + 2] as u32;
+    Some((frames as f64 / SACD_TOC_FPS as f64, frames))
+}
+
+fn parse_frame_tc(b: &[u8]) -> u32 {
+    (b[0] as u32 * 60 + b[1] as u32) * SACD_TOC_FPS + b[2] as u32
+}
+
+/// 解析 `SACDTTxt`：偏移表在 +8，每轨一个块；块内 `track_amount` 后是
+/// (track_type, 0x20, NUL 结尾字符串) 序列。0x01 = 标题，0x02 = 演奏者。
+fn parse_area_track_texts(
+    buf: &[u8],
+    txt: usize,
+    count: usize,
+) -> (Vec<String>, Vec<Option<String>>) {
+    let mut titles = vec![String::new(); count];
+    let mut performers = vec![None; count];
+    for i in 0..count {
+        let rel = read_u16_be(buf, txt + 8 + i * 2) as usize;
+        if rel == 0 {
+            continue;
+        }
+        let p = txt + rel;
+        if p + 4 > buf.len() {
+            continue;
+        }
+        let amount = (buf[p] as usize).min(16);
+        let mut q = p + 4;
+        for _ in 0..amount {
+            if q + 2 > buf.len() {
+                break;
+            }
+            let kind = buf[q];
+            q += 2;
+            if q >= buf.len() {
+                break;
+            }
+            let s = read_sb_string(buf, q);
+            while q < buf.len() && buf[q] != 0 {
+                q += 1;
+            }
+            while q < buf.len() && buf[q] == 0 {
+                q += 1;
+            }
+            match kind {
+                0x01 if !s.is_empty() => titles[i] = s,
+                0x02 if !s.is_empty() => performers[i] = Some(s),
+                _ => {}
+            }
+        }
+    }
+    (titles, performers)
+}
+
+/// 按 sacd-ripper `scarletbook_process_frames` 的扇区/数据包规则组装 DST 帧，
+/// 并用区 TOC 的起止时间码裁剪出单轨。DST 帧直接封装进 DFF 交给 FFmpeg 的
+/// `dst` 解码器，避免把压缩比特流当裸 DSD 去交错成白噪。
+fn collect_dst_frames(
+    iso_path: &Path,
+    start_lba: u64,
+    end_lba: u64,
+    start_frames: u32,
+    duration_frames: u32,
+) -> std::io::Result<Vec<Vec<u8>>> {
+    let mut file = File::open(iso_path)?;
+    let mut out = Vec::new();
+    let mut frame: Vec<u8> = Vec::new();
+    let mut frame_tc = 0u32;
+    let mut frame_sector_count = 0i32;
+    let mut frame_dst = false;
+    let mut frame_started = false;
+    let end_frame = start_frames.saturating_add(duration_frames);
+    const SECTORS_PER_CHUNK: u64 = 64;
+    let mut chunk = vec![0u8; SECTORS_PER_CHUNK as usize * SACD_SECTOR_SIZE as usize];
+    let mut lba = start_lba;
+
+    while lba < end_lba {
+        let want = SECTORS_PER_CHUNK.min(end_lba - lba) as usize;
+        let want_bytes = want * SACD_SECTOR_SIZE as usize;
+        file.seek(SeekFrom::Start(lba * SACD_SECTOR_SIZE))?;
+        let mut filled = 0usize;
+        while filled < want_bytes {
+            let n = file.read(&mut chunk[filled..want_bytes])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let got = filled / SACD_SECTOR_SIZE as usize;
+        if got == 0 {
+            break;
+        }
+        for s in 0..got {
+            let base = s * SACD_SECTOR_SIZE as usize;
+            let sec_end = base + SACD_SECTOR_SIZE as usize;
+            let h = chunk[base];
+            let dst_encoded = (h & 1) != 0;
+            let fi_count = ((h >> 2) & 7) as usize;
+            let pi_count = ((h >> 5) & 7) as usize;
+            let mut p = base + 1;
+            let mut packets = Vec::with_capacity(pi_count);
+            for _ in 0..pi_count {
+                if p + 2 > sec_end {
+                    break;
+                }
+                let b0 = chunk[p];
+                let b1 = chunk[p + 1];
+                p += 2;
+                packets.push((
+                    ((b0 >> 7) & 1) != 0,
+                    (b0 >> 3) & 7,
+                    (((b0 & 7) as usize) << 8) | b1 as usize,
+                ));
+            }
+            let fi_step = if dst_encoded { 4 } else { 3 };
+            let fi_base = p;
+            p += fi_step * fi_count;
+            let mut fi_idx = 0usize;
+            for (frame_start, data_type, len) in packets {
+                let audio = data_type == DATA_TYPE_AUDIO
+                    && len > 0
+                    && len as u64 <= MAX_PACKET_SIZE;
+                if audio && frame_start {
+                    if frame_started
+                        && !frame.is_empty()
+                        && frame_dst
+                        && frame_sector_count == 0
+                    {
+                        emit_dst_frame(&mut out, &frame, frame_tc, start_frames, end_frame);
+                    }
+                    frame.clear();
+                    frame_dst = dst_encoded;
+                    if fi_idx < fi_count {
+                        let fi = fi_base + fi_idx * fi_step;
+                        if fi + fi_step <= sec_end {
+                            let flags = chunk[fi + fi_step - 1];
+                            frame_sector_count = ((flags >> 2) & 0x1f) as i32;
+                            frame_tc = parse_frame_tc(&chunk[fi..fi + 3]);
+                        } else {
+                            frame_sector_count = 0;
+                            frame_tc = 0;
+                        }
+                        fi_idx += 1;
+                    } else {
+                        frame_sector_count = 0;
+                        frame_tc = 0;
+                    }
+                    frame_started = true;
+                }
+                if audio && frame_started {
+                    let end = (p + len).min(sec_end);
+                    if end > p && frame.len() + (end - p) <= MAX_DST_FRAME_SIZE {
+                        frame.extend_from_slice(&chunk[p..end]);
+                        if dst_encoded {
+                            frame_sector_count -= 1;
+                        }
+                    }
+                }
+                p = p.saturating_add(len).min(sec_end + 1);
+            }
+        }
+        lba += got as u64;
+        if (got as u64) < want as u64 {
+            break;
+        }
+    }
+    if frame_started && !frame.is_empty() && frame_dst && frame_sector_count == 0 {
+        emit_dst_frame(&mut out, &frame, frame_tc, start_frames, end_frame);
+    }
+    Ok(out)
+}
+
+fn emit_dst_frame(
+    out: &mut Vec<Vec<u8>>,
+    frame: &[u8],
+    tc: u32,
+    start: u32,
+    end: u32,
+) {
+    if !frame.is_empty() && tc >= start && tc < end {
+        out.push(frame.to_vec());
+    }
+}
+
+/// 写标准 DSDIFF(DFF) 文件：FRM8/DSD → FVER → PROP(SND/FS/CHNL/CMPR/LSCO)
+/// → DST(FRTE + 若干 DSTF)。chunk 长度为 8 字节大端（DSDIFF 与 IFF 不同）。
+fn write_dff(path: &Path, channels: u16, frames: &[Vec<u8>]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut dst_body = Vec::new();
+    let mut frte = Vec::new();
+    frte.extend_from_slice(&(frames.len() as u32).to_be_bytes());
+    frte.extend_from_slice(&(SACD_TOC_FPS as u16).to_be_bytes());
+    dff_chunk(&mut dst_body, b"FRTE", &frte);
+    for f in frames {
+        dst_body.extend_from_slice(b"DSTF");
+        dst_body.extend_from_slice(&(f.len() as u64).to_be_bytes());
+        dst_body.extend_from_slice(f);
+        if f.len() % 2 == 1 {
+            dst_body.push(0);
+        }
+    }
+
+    let mut prop = Vec::new();
+    prop.extend_from_slice(b"SND ");
+    dff_chunk(&mut prop, b"FS  ", &DFF_SAMPLE_RATE.to_be_bytes());
+    let mut chnl = Vec::new();
+    chnl.extend_from_slice(&channels.to_be_bytes());
+    for id in dff_channel_ids(channels) {
+        chnl.extend_from_slice(&id);
+    }
+    dff_chunk(&mut prop, b"CHNL", &chnl);
+    let mut cmpr = Vec::new();
+    cmpr.extend_from_slice(b"DST ");
+    cmpr.push(11);
+    cmpr.extend_from_slice(b"DST Encoded");
+    dff_chunk(&mut prop, b"CMPR", &cmpr);
+    dff_chunk(
+        &mut prop,
+        b"LSCO",
+        &(if channels >= 6 { 4u16 } else { 0u16 }).to_be_bytes(),
+    );
+
+    let mut form = Vec::new();
+    form.extend_from_slice(b"DSD ");
+    dff_chunk(&mut form, b"FVER", &0x01050000u32.to_be_bytes());
+    dff_chunk(&mut form, b"PROP", &prop);
+    dff_chunk(&mut form, b"DST ", &dst_body);
+
+    let mut out = Vec::with_capacity(DFF_CHUNK_HEADER + form.len());
+    out.extend_from_slice(b"FRM8");
+    out.extend_from_slice(&(form.len() as u64).to_be_bytes());
+    out.extend_from_slice(&form);
+    let mut file = File::create(path)?;
+    file.write_all(&out)?;
+    Ok(())
+}
+
+/// DFF 局部 chunk：4 字节 id + 8 字节大端长度 + 数据（奇数长度补 0，长度取偶数）。
+fn dff_chunk(buf: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
+    buf.extend_from_slice(id);
+    let size = (data.len() + (data.len() & 1)) as u64;
+    buf.extend_from_slice(&size.to_be_bytes());
+    buf.extend_from_slice(data);
+    if data.len() & 1 == 1 {
+        buf.push(0);
+    }
+}
+
+fn dff_channel_ids(channels: u16) -> Vec<[u8; 4]> {
+    match channels {
+        2 => vec![*b"SLFT", *b"SRGT"],
+        5 => vec![*b"MLFT", *b"MRGT", *b"C   ", *b"LS  ", *b"RS  "],
+        6 => vec![*b"MLFT", *b"MRGT", *b"C   ", *b"LFE ", *b"LS  ", *b"RS  "],
+        n => (0..n)
+            .map(|i| {
+                [
+                    b'C',
+                    b'0' + (i / 100) as u8,
+                    b'0' + ((i / 10) % 10) as u8,
+                    b'0' + (i % 10) as u8,
+                ]
+            })
+            .collect(),
+    }
 }
 
 /// 检测音频区是否为标准 Sony ScarletBooks 布局（未压缩裸 DSD）。
@@ -1414,6 +2081,10 @@ fn libxml2_compat_dir() -> Option<PathBuf> {
 ///
 /// `-P` 只解析 ISO 的区 TOC（不读音频数据），单碟耗时约几十毫秒，仅扫描期调用。
 fn probe_durations_via_external(iso: &Path) -> Option<Vec<f64>> {
+    // MSIX/Store 版跳过外部时长复核，直接回退到 ISO TOC 时长（纯 Rust 解析）。
+    if crate::deps::external_tools_forbidden() {
+        return None;
+    }
     let exe = resolve_sacd_extract()?;
     let mut cmd = crate::util::hidden_command(&exe);
     apply_sacd_extract_env(&mut cmd);
@@ -1500,7 +2171,9 @@ fn find_first_dsf(dir: &Path) -> Option<PathBuf> {
 }
 
 /// 获取 SACD ISO 临时 DSF 缓存目录（每张 ISO 一个目录，按 mtime 校验缓存有效性）。
-/// 缓存位于系统临时目录下 tplayer-sacd-<版本>/ 子目录（版本号见 SACD_CACHE_VERSION）。
+/// 缓存位于 `crate::paths::cache_dir()` 下的 tplayer-sacd-<版本>/ 子目录
+///（版本号见 SACD_CACHE_VERSION）；Android 上该根目录是应用私有 cacheDir，
+/// 绝不能用 std::env::temp_dir()（/data/local/tmp 对应用不可写，会导致分轨无法导出）。
 pub fn sacd_cache_dir(iso_path: &Path) -> Option<PathBuf> {
     let mut h = Sha256::new();
     h.update(iso_path.to_string_lossy().as_bytes());
@@ -1510,7 +2183,7 @@ pub fn sacd_cache_dir(iso_path: &Path) -> Option<PathBuf> {
         .take(8)
         .map(|b| format!("{:02x}", b))
         .collect();
-    let tmp = std::env::temp_dir()
+    let tmp = crate::paths::cache_dir()
         .join(format!("tplayer-sacd-{SACD_CACHE_VERSION}"))
         .join(digest);
     std::fs::create_dir_all(&tmp).ok()?;
@@ -1521,6 +2194,12 @@ pub fn sacd_cache_dir(iso_path: &Path) -> Option<PathBuf> {
 pub fn cached_dsf_path(iso_path: &Path, track_index: usize) -> Option<PathBuf> {
     let dir = sacd_cache_dir(iso_path)?;
     Some(dir.join(format!("track_{:03}.dsf", track_index)))
+}
+
+/// DST 压缩轨导出为 DFF 时的缓存路径（与 DSF 分开，避免互相误判缓存有效）。
+pub fn cached_dff_path(iso_path: &Path, track_index: usize) -> Option<PathBuf> {
+    let dir = sacd_cache_dir(iso_path)?;
+    Some(dir.join(format!("track_{:03}.dff", track_index)))
 }
 
 /// SACD 缓存版本戳：导出逻辑版本变化时整体清空缓存目录（丢弃可能含早期错误解包
@@ -1556,48 +2235,52 @@ pub(crate) fn pre_export_sacd_dsf(
     idx: usize,
 ) -> Result<PathBuf, String> {
     let stereo_len = disc.tracks.len();
-    let (meta, multich) = if idx < stereo_len {
-        (&disc.tracks[idx], false)
+    if idx >= stereo_len && idx - stereo_len >= disc.multich_track_count {
+        return Err(format!(
+            "SACD 曲目索引越界：{}/{}",
+            idx,
+            stereo_len + disc.multich_track_count
+        ));
+    }
+    let is_dst_meta = if idx < stereo_len {
+        disc.tracks[idx].is_dst
     } else {
-        let m = idx - stereo_len;
-        if m >= disc.multich_track_count {
-            return Err(format!(
-                "SACD 曲目索引越界：{}/{}",
-                idx,
-                stereo_len + disc.multich_track_count
-            ));
-        }
-        (&disc.tracks[m], true)
+        disc.multich_tracks
+            .get(idx - stereo_len)
+            .is_some_and(|t| t.is_dst)
     };
-    let multich = multich || meta.channels > 2;
-    let use_external = multich || disc.unsupported;
+    // 全平台统一：SACD ISO 解包由本仓库纯 Rust SACD 解码库完成，
+    // 不依赖外部 sacd_extract.exe（MSIX/Store 包内不含任何第三方解码二进制）。
+    // DST 压缩区导出标准 DFF，由自编译 libavcodec 的 dst 解码器在进程内解码；
+    // 未压缩区（含多声道）导出 DSF（export_track_to_dsf 支持两区合并索引）。
+    // 桌面与 Android 共用同一套 TOC 参数、缓存目录与命名，避免平台间不一致。
+    if is_dst_meta {
+        let dff_path = cached_dff_path(iso_path, idx)
+            .ok_or_else(|| "无法创建 SACD 临时缓存目录".to_string())?;
+        if let Some(dir) = dff_path.parent() {
+            ensure_sacd_cache_fresh(dir);
+        }
+        let valid = dff_path.metadata().map(|m| m.len() > 64).unwrap_or(false);
+        if !valid {
+            let _ = std::fs::remove_file(&dff_path);
+            disc.export_track_to_dff(idx, &dff_path)
+                .map_err(|e| format!("导出 SACD 分轨为 DFF 失败: {e}"))?;
+        }
+        return Ok(dff_path);
+    }
     let dsf_path = cached_dsf_path(iso_path, idx)
         .ok_or_else(|| "无法创建 SACD 临时缓存目录".to_string())?;
     if let Some(dir) = dsf_path.parent() {
         ensure_sacd_cache_fresh(dir);
     }
-    // 缓存校验：内置导出按精确字节数（旧版/截断即重导）；外部解码无法预知产出大小，
-    // 用「大于 DSF 头」判定存在性。
-    let cache_valid = if use_external {
-        dsf_path
-            .metadata()
-            .map(|m| m.len() > DSF_HEADER_BYTES)
-            .unwrap_or(false)
-    } else {
-        dsf_path
-            .metadata()
-            .map(|m| m.len() == disc.exported_dsf_len(idx))
-            .unwrap_or(false)
-    };
+    let cache_valid = dsf_path
+        .metadata()
+        .map(|m| m.len() > DSF_HEADER_BYTES)
+        .unwrap_or(false);
     if !cache_valid {
         let _ = std::fs::remove_file(&dsf_path);
-        if use_external {
-            disc.extract_track_via_external(meta.track_number, multich, &dsf_path)
-                .map_err(|e| format!("解码 SACD 音轨失败: {e}"))?;
-        } else {
-            disc.export_track_to_dsf(idx, &dsf_path)
-                .map_err(|e| format!("导出 SACD 分轨为 DSF 失败: {e}"))?;
-        }
+        disc.export_track_to_dsf(idx, &dsf_path)
+            .map_err(|e| format!("导出 SACD 分轨为 DSF 失败: {e}"))?;
     }
     Ok(dsf_path)
 }
@@ -1627,16 +2310,14 @@ mod sacd_export_tests {
         assert!((d[1] - (4.0 * 60.0 + 8.0)).abs() < 1e-6);
     }
 
-    /// 真实 ISO 端到端：DST 压缩区时长必须来自 -P（而非数据量推算）。
-    /// 设置 `SACD_TEST_ISO` 环境变量后运行；工具缺失时跳过。
+    /// 真实 ISO 端到端：DST 压缩区时长必须由区 TOC 的 MM:SS:FF 时长码给出，
+    /// 与 Windows `sacd_extract -P` 同源；不再按压缩后的数据量推算。
+    /// 设置 `SACD_TEST_ISO` 环境变量后运行；无外部工具（Android/CI）同样可跑。
     #[test]
     fn probe_real_iso_durations_when_available() {
         let Ok(iso) = std::env::var("SACD_TEST_ISO") else {
             return;
         };
-        if resolve_sacd_extract().is_none() {
-            return;
-        }
         let Some(mut disc) = SacdDisc::open(Path::new(&iso)) else {
             return;
         };
@@ -1652,8 +2333,7 @@ mod sacd_export_tests {
         let total: f64 = durations.iter().take(disc.tracks.len()).sum();
         assert!(total > 1800.0, "立体声区总时长应在 30 分钟以上：{total}");
 
-        // DST 识别：Energy 的 2ch 区 TOC 无压缩标志，靠「探测时长 vs 数据量」倍率判定，
-        // 否则播放会走内置裸 DSD 导出 → 白噪（只能靠 guard 失败后兜底重解）。
+        // 权威时长码与按 TOC 帧数推算值必须一致；压缩标志直接来自 frame_format。
         let derived = disc.tracks[0].frames as f64 / (DSD_FRAMES_PER_SEC as f64);
         eprintln!(
             "track0: derived={derived:.2}s probed={:.2}s format={} compressed={}",
@@ -1662,9 +2342,10 @@ mod sacd_export_tests {
             disc.track_is_compressed(0)
         );
         assert!(
-            tracks[0].duration > derived * 1.2,
-            "该碟 2ch 区为 DST 压缩，探测时长应显著大于按数据量推算的值"
+            (tracks[0].duration - derived).abs() < 1e-6,
+            "时长与区 TOC 帧数推算值应一致（不再用压缩数据量推算）"
         );
+        assert!(disc.track_is_compressed(0), "DST 区应识别为压缩");
         assert_eq!(tracks[0].format, "iso-dst", "DST 区应标记为 iso-dst");
     }
 
@@ -1742,6 +2423,12 @@ mod sacd_export_tests {
                 return;
             }
         };
+        // 本用例只针对未压缩裸 DSD 区（Sandy Lam 16 轨样本）；DST 压缩碟由
+        // energy_* 用例走 DFF 校验，不能拿压缩比特流做裸 DSD 去交错。
+        if disc.unsupported || disc.tracks.first().is_some_and(|t| t.is_dst) {
+            eprintln!("SACD_TEST_ISO 指向 DST 压缩碟 -> 跳过裸 DSD 导出回归");
+            return;
+        }
         assert!(disc.block_headers, "应识别为 ScarletBooks 立体声区（需去交错）");
         assert_eq!(disc.tracks.len(), 16, "应解析出 16 条音轨");
 
@@ -1911,5 +2598,122 @@ fn build_dsf_variant(out: &Path, raw: &[u8], deint: &str, rev: bool, sample_rate
     let _ = f.write_all(&l_plane[li..]);
     let _ = f.write_all(&r_plane[ri..]);
 }
+
+    /// 权威区 TOC 时长码：与 Windows `sacd_extract -P` 的 MM:SS:FF 同源。
+    #[test]
+    fn parse_msf_bytes_matches_75fps() {
+        let (secs, frames) = parse_msf_bytes(&[5, 52, 6, 0], 0).unwrap();
+        assert_eq!(frames, 352 * 75 + 6);
+        assert!((secs - (352.0 + 6.0 / 75.0)).abs() < 1e-9);
+        // 帧号 60/68/75 等边界不能被误当十进制秒处理
+        assert_eq!(parse_msf_bytes(&[4, 57, 60, 0], 0).unwrap().1, 297 * 75 + 60);
+    }
+
+    /// DSDIFF 局部 chunk：4 字节 id + 8 字节大端长度 + 奇数补齐。
+    #[test]
+    fn dff_chunk_uses_64bit_big_endian_size() {
+        let mut buf = Vec::new();
+        dff_chunk(&mut buf, b"TEST", &[1, 2, 3]);
+        assert_eq!(&buf[0..4], b"TEST");
+        assert_eq!(u64::from_be_bytes(buf[4..12].try_into().unwrap()), 4);
+        assert_eq!(&buf[12..16], &[1, 2, 3, 0]);
+    }
+
+    /// 真实样本（Fourplay Energy）：双区各 10 轨，时长/压缩标志/命名逐轨对齐 Windows。
+    /// 设置 `SACD_TEST_ISO` 指向该 ISO 后运行；未设置则跳过。
+    #[test]
+    fn energy_toc_matches_windows_reference() {
+        let Ok(iso) = std::env::var("SACD_TEST_ISO") else {
+            return;
+        };
+        let path = Path::new(&iso);
+        if !path.exists() {
+            return;
+        }
+        let disc = SacdDisc::open(path).expect("应解析出 SACD ISO");
+        // Windows `sacd_extract -P` 的 2 Channel 区 Duration（MM:SS:FF @75fps）
+        let expected = [
+            5.0 * 60.0 + 52.0 + 6.0 / 75.0,
+            5.0 * 60.0 + 25.0 + 6.0 / 75.0,
+            4.0 * 60.0 + 17.0 + 13.0 / 75.0,
+            4.0 * 60.0 + 57.0 + 60.0 / 75.0,
+            5.0 * 60.0 + 7.0 + 7.0 / 75.0,
+            3.0 * 60.0 + 9.0,
+            6.0 * 60.0 + 35.0 + 29.0 / 75.0,
+            5.0 * 60.0 + 21.0 + 15.0 / 75.0,
+            4.0 * 60.0 + 54.0 + 68.0 / 75.0,
+            4.0 * 60.0 + 45.0 + 40.0 / 75.0,
+        ];
+        assert_eq!(disc.tracks.len(), 10, "立体声区轨数");
+        assert_eq!(disc.multich_tracks.len(), 10, "多声道区轨数");
+        assert!(disc.unsupported, "该碟两区均为 DST");
+        assert!(disc.tracks.iter().all(|t| t.is_dst));
+        let probed = disc.probed_durations.as_ref().expect("TOC 权威时长");
+        for (i, &want) in expected.iter().enumerate() {
+            assert!(
+                (probed[i] - want).abs() < 1e-6,
+                "stereo track {i}: {} vs {want}",
+                probed[i]
+            );
+        }
+        let tracks = disc.to_tracks();
+        assert_eq!(tracks.len(), 20, "两区合并分轨数");
+        assert!(tracks.iter().all(|t| t.format == "iso-dst"));
+        assert!(
+            !tracks[0].title.starts_with("Track "),
+            "应解析出区 TOC 的真实曲名，而非占位名：{}",
+            tracks[0].title
+        );
+        assert_eq!(tracks[0].sacd_track_index, 0);
+        assert_eq!(tracks[10].sacd_track_index, 10);
+        assert!(tracks[10].title.ends_with("[5.1]"));
+        // MCh 末轨 04:46:60 与立体声末轨 04:45:40 不同，证明不再复用立体声时长
+        let want_mch_last = 4.0 * 60.0 + 46.0 + 60.0 / 75.0;
+        assert!(
+            (tracks[19].duration - want_mch_last).abs() < 1e-6,
+            "mch last duration: {} vs {want_mch_last}",
+            tracks[19].duration
+        );
+    }
+
+    /// 真实样本 DST 轨导出 DFF：结构合法、帧数与权威时长一致。
+    #[test]
+    fn energy_dff_export_is_well_formed() {
+        let Ok(iso) = std::env::var("SACD_TEST_ISO") else {
+            return;
+        };
+        let path = Path::new(&iso);
+        if !path.exists() {
+            return;
+        }
+        let disc = SacdDisc::open(path).expect("应解析出 SACD ISO");
+        let dir = std::env::temp_dir().join("tplayer-sacd-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("energy_t01.dff");
+        let _ = std::fs::remove_file(&out);
+        disc.export_track_to_dff(0, &out)
+            .expect("DST 轨应能导出 DFF");
+        let data = std::fs::read(&out).unwrap();
+        assert_eq!(&data[0..4], b"FRM8");
+        assert_eq!(&data[12..16], b"DSD ");
+        let declared = u64::from_be_bytes(data[4..12].try_into().unwrap()) as usize;
+        assert_eq!(declared + 12, data.len(), "FRM8 声明长度");
+        assert!(data.windows(4).any(|w| w == b"DST "), "CMPR/DST chunk");
+        let frte = data
+            .windows(4)
+            .position(|w| w == b"FRTE")
+            .expect("FRTE chunk");
+        let num = u32::from_be_bytes(data[frte + 12..frte + 16].try_into().unwrap());
+        let want = (352.0 * 75.0 + 6.0) as u32;
+        assert!(
+            (num as i64 - want as i64).abs() <= 2,
+            "DST 帧数 {num} vs 权威时长 {want}"
+        );
+        if std::env::var_os("SACD_TEST_KEEP_DFF").is_some() {
+            eprintln!("DFF kept at {}", out.display());
+        } else {
+            let _ = std::fs::remove_file(&out);
+        }
+    }
 
 } // mod sacd_export_tests

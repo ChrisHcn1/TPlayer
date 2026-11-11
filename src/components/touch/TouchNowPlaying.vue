@@ -544,9 +544,9 @@ function onTouchEnd(event: TouchEvent): void {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin: var(--space-1) 0;
+  justify-content: center;
+  gap: clamp(10px, 3vw, 22px);
+  margin: var(--space-2) 0;
 }
 
 .touch-np__side-btn,
@@ -555,18 +555,25 @@ function onTouchEnd(event: TouchEvent): void {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 48px;
-  height: 48px;
-  color: rgba(255, 255, 255, 0.82);
-  background: transparent;
+  width: 52px;
+  height: 52px;
+  color: rgba(255, 255, 255, 0.86);
+  background: rgba(255, 255, 255, 0.08);
   border: 0;
   border-radius: var(--radius-full);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
 }
 
+.touch-np__side-btn:active,
+.touch-np__skip:active {
+  background: rgba(255, 255, 255, 0.18);
+}
+
 .touch-np__skip {
   color: #fff;
+  width: 56px;
+  height: 56px;
 }
 
 .touch-np__play {
@@ -574,15 +581,15 @@ function onTouchEnd(event: TouchEvent): void {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 68px;
-  height: 68px;
+  width: 74px;
+  height: 74px;
   color: var(--color-bg-base, #0b0b0f);
   background-color: #fff;
   border: 0;
   border-radius: var(--radius-full);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 38%);
 }
 
 .touch-np__play:active {
@@ -591,27 +598,30 @@ function onTouchEnd(event: TouchEvent): void {
 
 .touch-np__tools {
   flex: 0 0 auto;
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-1);
+  gap: 8px;
   margin-top: var(--space-3);
 }
 
 .touch-np__tool {
   display: inline-flex;
-  flex: 1 1 0;
-  min-width: 0;
   align-items: center;
   justify-content: center;
-  min-height: 48px;
+  min-width: 0;
+  min-height: 50px;
   padding: 0;
-  color: rgba(255, 255, 255, 0.82);
+  color: rgba(255, 255, 255, 0.86);
   background-color: rgba(255, 255, 255, 0.12);
   border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: var(--radius-full);
+  border-radius: 14px;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+}
+
+.touch-np__tool:active {
+  background-color: rgba(255, 255, 255, 0.2);
 }
 
 .touch-np__tool--on {

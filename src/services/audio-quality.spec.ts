@@ -40,6 +40,27 @@ describe('classifyQuality', () => {
     expect(classifyQuality(make({ isSacd: true, sacdDsdRate: 2822400 }))).toBe('dsd')
   })
 
+  it('APE：独立格式等级，不并入 SQ / HR / Hi-Res', () => {
+    expect(classifyQuality(make({ format: 'ape' }))).toBe('ape')
+    expect(classifyQuality(make({ format: 'ape', sampleRate: 44100 }))).toBe('ape')
+    expect(classifyQuality(make({ format: 'ape', sampleRate: 96000 }))).toBe('ape')
+    expect(classifyQuality(make({ format: 'APE', bitrate: 960000 }))).toBe('ape')
+  })
+
+  it('DTS：独立格式等级，全系列统一，不再按 profile / 采样率 / 码率细分', () => {
+    expect(classifyQuality(make({ format: 'dts', codec: 'dts', codecProfile: 'DTS', bitrate: 320000 }))).toBe('dts')
+    expect(classifyQuality(make({ format: 'dtshd', codec: 'dts', codecProfile: 'DTS-HD MA', sampleRate: 96000 }))).toBe('dts')
+    expect(classifyQuality(make({ format: 'dts', codec: 'dts', codecProfile: 'DTS-HD HRA', sampleRate: 48000 }))).toBe('dts')
+    // 封在 .wav 容器里的 DTS 音轨也归入 DTS
+    expect(classifyQuality(make({ format: 'wav', codec: 'dts', codecProfile: 'DTS-HD MA' }))).toBe('dts')
+    // 缺 profile / 码率仍能按格式判定
+    expect(classifyQuality(make({ format: 'dts', codec: 'dts' }))).toBe('dts')
+  })
+
+  it('DSD 优先于其它判定（SACD 虚拟分轨）', () => {
+    expect(classifyQuality(make({ isSacd: true, sacdDsdRate: 2822400, format: 'dsf' }))).toBe('dsd')
+  })
+
   it('无损按采样率分 SQ / HR / Hi-Res', () => {
     expect(classifyQuality(make({ format: 'flac', sampleRate: 44100 }))).toBe('sq')
     expect(classifyQuality(make({ format: 'flac', sampleRate: 48000 }))).toBe('hr')
@@ -64,39 +85,8 @@ describe('classifyQuality', () => {
     expect(classifyQuality(make({ format: 'mp3', bitrate: null }))).toBeNull()
   })
 
-  it('DTS 核心（有损）按比特率分 HQ / 标准', () => {
-    expect(classifyQuality(make({ format: 'dts', codec: 'dts', codecProfile: 'DTS', bitrate: 320000 }))).toBe('hq')
-    expect(classifyQuality(make({ format: 'dts', codec: 'dts', codecProfile: 'DTS', bitrate: 192000 }))).toBe('standard')
-  })
-
-  it('DTS-HD MA（无损母带）按采样率分 hires / hr / sq', () => {
-    expect(
-      classifyQuality(make({ format: 'dtshd', codec: 'dts', codecProfile: 'DTS-HD MA', sampleRate: 96000 })),
-    ).toBe('hires')
-    expect(
-      classifyQuality(make({ format: 'dtshd', codec: 'dts', codecProfile: 'DTS-HD MA', sampleRate: 48000 })),
-    ).toBe('hr')
-    expect(
-      classifyQuality(make({ format: 'dtshd', codec: 'dts', codecProfile: 'DTS-HD MA', sampleRate: 44100 })),
-    ).toBe('sq')
-  })
-
-  it('DTS-HD HRA（有损高解析）按采样率分 hires / hr', () => {
-    expect(
-      classifyQuality(make({ format: 'dts', codec: 'dts', codecProfile: 'DTS-HD HRA', sampleRate: 96000 })),
-    ).toBe('hires')
-    expect(
-      classifyQuality(make({ format: 'dts', codec: 'dts', codecProfile: 'DTS-HD HRA', sampleRate: 48000 })),
-    ).toBe('hr')
-  })
-
-  it('DTS 容器包裹在 wav 中也能按 profile 识别', () => {
-    expect(
-      classifyQuality(make({ format: 'wav', codec: 'dts', codecProfile: 'DTS-HD MA', sampleRate: 96000 })),
-    ).toBe('hires')
-  })
-
-  it('DTS 缺 profile 且缺比特率无法判定', () => {
-    expect(classifyQuality(make({ format: 'dts', codec: 'dts', codecProfile: null, bitrate: null }))).toBeNull()
+  it('解析占位曲目不展示任何徽章', () => {
+    expect(classifyQuality(make({ format: 'ape', metadataPending: true }))).toBeNull()
+    expect(classifyQuality(make({ format: 'dts', isoPlaceholder: true }))).toBeNull()
   })
 })

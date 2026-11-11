@@ -36,7 +36,7 @@ function webSave(state: LabState): void {
   try {
     localStorage.setItem(LAB_STORAGE_KEY, JSON.stringify(state))
   } catch {
-    /* 隐私模式等忽略 */
+    /* 存储不可用等忽略 */
   }
 }
 

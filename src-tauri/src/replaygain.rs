@@ -2,24 +2,45 @@
 //!
 //! 增益来源分两级：
 //! 1. 优先读取音频文件内嵌 ReplayGain 标签（见 library/scan.rs，入库时已解析）；
-//! 2. 无标签的曲目在首次播放时，用 ffmpeg 的 EBU R128（ebur128）滤波器测量
-//!    综合响度（Integrated LUFS）与峰值，按目标响度换算建议增益（dB），
-//!    并写回曲库持久化，此后播放直接复用。
+//! 2. 无标签的曲目在首次播放时，测量综合响度（Integrated LUFS）与峰值，按目标
+//!    响度换算建议增益（dB），并写回曲库持久化，此后播放直接复用。
 //!
-//! 说明：本项目本地闭环、无在线依赖，ffmpeg 已随 Tauri 打包可用（同 M0 时长探测）。
+//! 测量方式按构建分流：
+//! - 启用 `ffmpeg-decode`（生产 / 自编译测试构建）：**进程内**用自编译 ffmpeg
+//!   (`FfmpegSource`) 解码，再按 ITU-R BS.1770 / EBU R128 做 K 加权 + 门限统计，
+//!   **完全不派生外部 ffmpeg/ffprobe CLI 进程**。
+//! - 默认构建：外部 ffmpeg `ebur128` 子进程（沿用原逻辑）。
 //!
-//! 平台差异（Linux）：DEB 安装包可把 ffmpeg 内置到 `/usr/lib/tplayer/bin`
+//! 平台差异（Linux，仅默认构建）：DEB 安装包可把 ffmpeg 内置到 `/usr/lib/tplayer/bin`
 //! （或自定义前缀的 lib/tplayer/bin），该目录不一定在 PATH 中——直接
 //! `Command::new("ffmpeg")` 会找不到程序，导致无标签曲目的 ReplayGain
 //! 分析静默失效（音量归一化能力缺失）。Linux 统一改走引擎的
 //! `resolve_ffmpeg()`（祖先目录 / 固定安装路径 / PATH 四级查找，并校验
 //! ELF 魔数）；Windows 保持原 PATH 直调，行为零变化。
 
+/// 目标综合响度（LUFS），与设置中的默认一致
+pub const TARGET_LUFS: f32 = -14.0;
 
-
-/// 无标签曲目在播放时触发的后台响度分析（ffmpeg ebur128）
+/// 无标签曲目在播放时触发的后台响度分析。
 /// 返回 `(建议增益 dB, 峰值线性)`；静音/失败返回 None。
+#[cfg(feature = "ffmpeg-decode")]
 pub fn analyze_loudness(path: &str) -> Option<(f32, f32)> {
+    analyze_loudness_inprocess(path)
+}
+
+/// 无标签曲目在播放时触发的后台响度分析（默认构建，外部 ffmpeg CLI）。
+/// 返回 `(建议增益 dB, 峰值线性)`；静音/失败返回 None。
+#[cfg(not(feature = "ffmpeg-decode"))]
+pub fn analyze_loudness(path: &str) -> Option<(f32, f32)> {
+    analyze_loudness_cli(path)
+}
+
+// ---------------------------------------------------------------------------
+// 默认构建：外部 ffmpeg ebur128 子进程（原逻辑，完整保留）
+// ---------------------------------------------------------------------------
+
+#[cfg(not(feature = "ffmpeg-decode"))]
+fn analyze_loudness_cli(path: &str) -> Option<(f32, f32)> {
     // Linux：曲库路径可能是非 UTF-8 文件名的容错编码，先还原真实路径；
     // ffmpeg 程序也走统一解析（含随包内置路径）。
     #[cfg(target_os = "linux")]
@@ -52,24 +73,11 @@ pub fn analyze_loudness(path: &str) -> Option<(f32, f32)> {
     let integrated = parse_lufs(&stderr)?;
     let peak_db = parse_peak_dbfs(&stderr);
 
-    // 建议增益 = 目标响度 - 实测综合响度（目标默认 -14 LUFS，与主流流媒体一致）
-    let gain_db = TARGET_LUFS - integrated;
-    if gain_db < -24.0 || gain_db > 24.0 {
-        // 明显异常（静音或失真数据）不给建议，避免把音量推到极端
-        return None;
-    }
-
-    let peak = match peak_db {
-        Some(db) => (10.0_f32).powf(db / 20.0).clamp(0.0, 1.0),
-        None => 1.0,
-    };
-    Some((gain_db, peak))
+    gain_and_peak(integrated, peak_db)
 }
 
-/// 目标综合响度（LUFS），与设置中的默认一致
-pub const TARGET_LUFS: f32 = -14.0;
-
 /// 从 ebur128 stderr 文本中解析综合响度（兼容新旧 ffmpeg 输出格式）
+#[cfg(not(feature = "ffmpeg-decode"))]
 fn parse_lufs(stderr: &str) -> Option<f32> {
     for line in stderr.lines() {
         let line = line.trim();
@@ -94,6 +102,7 @@ fn parse_lufs(stderr: &str) -> Option<f32> {
 }
 
 /// 从 ebur128 stderr 文本中解析采样峰值（dBFS）
+#[cfg(not(feature = "ffmpeg-decode"))]
 fn parse_peak_dbfs(stderr: &str) -> Option<f32> {
     for line in stderr.lines() {
         let line = line.trim();
@@ -113,4 +122,206 @@ fn parse_peak_dbfs(stderr: &str) -> Option<f32> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// 进程内自编译 ffmpeg：FfmpegSource 解码 + EBU R128（ITU-R BS.1770）
+// ---------------------------------------------------------------------------
+
+/// 由实测综合响度与峰值换算建议增益；异常（过小/过大）返回 None。
+#[cfg(not(feature = "ffmpeg-decode"))]
+fn gain_and_peak(integrated: f32, peak_db: Option<f32>) -> Option<(f32, f32)> {
+    // 建议增益 = 目标响度 - 实测综合响度（目标默认 -14 LUFS，与主流流媒体一致）
+    let gain_db = TARGET_LUFS - integrated;
+    if gain_db < -24.0 || gain_db > 24.0 {
+        // 明显异常（静音或失真数据）不给建议，避免把音量推到极端
+        return None;
+    }
+
+    let peak = match peak_db {
+        Some(db) => (10.0_f32).powf(db / 20.0).clamp(0.0, 1.0),
+        None => 1.0,
+    };
+    Some((gain_db, peak))
+}
+
+/// K 加权 + 门限统计（EBU R128 / ITU-R BS.1770），进程内解码，不派生外部进程。
+#[cfg(feature = "ffmpeg-decode")]
+fn analyze_loudness_inprocess(path: &str) -> Option<(f32, f32)> {
+    use std::collections::VecDeque;
+
+    use rodio::Source as _;
+
+    use crate::player::ffmpeg_decoder::FfmpegSource;
+
+    // FfmpegSource 固定输出 s16 交织立体声、保持源采样率
+    const CH: usize = 2;
+
+    let mut src = FfmpegSource::open(std::path::Path::new(path), 0, None).ok()?;
+    let rate = src.sample_rate() as f64;
+    if !(rate.is_finite()) || rate < 8000.0 {
+        return None;
+    }
+
+    // 两段 K 加权滤波器（1：高架；2：高通），系数按采样率计算
+    let shelf = k_shelf(rate);
+    let hp = k_highpass(rate);
+    let mut shelf_st = [BiquadState::default(); CH];
+    let mut hp_st = [BiquadState::default(); CH];
+
+    // 100ms 跳步 → 每 4 个跳步组合为 400ms 门限块（75% 重叠）
+    let hop_frames = (0.1 * rate).round().max(1.0) as usize;
+    let mut cur_hop = [0.0f64; CH];
+    let mut hop_count = 0usize;
+    let mut hop_queue: VecDeque<[f64; CH]> = VecDeque::with_capacity(4);
+    let mut blocks: Vec<f64> = Vec::new();
+
+    // 采样峰值（线性 0..1）
+    let mut peak: f32 = 0.0;
+
+    let mut have_left = false;
+    let mut left = 0i16;
+    for sample in src.by_ref() {
+        if !have_left {
+            left = sample;
+            have_left = true;
+            continue;
+        }
+        let frame = [left, sample];
+        for (c, &s) in frame.iter().enumerate() {
+            let x = s as f64 / 32768.0;
+            let ax = x.abs() as f32;
+            if ax > peak {
+                peak = ax;
+            }
+            let y = shelf.process(&mut shelf_st[c], x);
+            let z = hp.process(&mut hp_st[c], y);
+            cur_hop[c] += z * z;
+        }
+        hop_count += 1;
+        have_left = false;
+
+        if hop_count >= hop_frames {
+            hop_queue.push_back(cur_hop);
+            if hop_queue.len() > 4 {
+                hop_queue.pop_front();
+            }
+            if hop_queue.len() == 4 {
+                let block_frames = hop_frames * 4;
+                let mut z = 0.0f64;
+                for q in &hop_queue {
+                    for &e in q.iter() {
+                        z += e / block_frames as f64;
+                    }
+                }
+                blocks.push(z);
+            }
+            cur_hop = [0.0f64; CH];
+            hop_count = 0;
+        }
+    }
+
+    if blocks.is_empty() {
+        // 不足 400ms 或全静音：不做归一化建议
+        return None;
+    }
+
+    let lufs_of = |z: f64| -0.691 + 10.0 * z.max(1e-15).log10();
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+
+    // 绝对门限 -70 LUFS
+    let abs_passed: Vec<f64> = blocks
+        .iter()
+        .copied()
+        .filter(|&z| lufs_of(z) > -70.0)
+        .collect();
+    if abs_passed.is_empty() {
+        return None;
+    }
+    // 相对门限 = 绝对门限通过块的平均响度 - 10 LU
+    let rel_gate = lufs_of(mean(&abs_passed)) - 10.0;
+    let mut gated: Vec<f64> = abs_passed
+        .iter()
+        .copied()
+        .filter(|&z| lufs_of(z) > rel_gate)
+        .collect();
+    if gated.is_empty() {
+        gated = abs_passed;
+    }
+    let integrated = lufs_of(mean(&gated)) as f32;
+
+    let gain_db = TARGET_LUFS - integrated;
+    if gain_db < -24.0 || gain_db > 24.0 {
+        return None;
+    }
+    Some((gain_db, peak.clamp(0.0, 1.0)))
+}
+
+/// 二阶 IIR（Direct Form I）滤波器
+#[cfg(feature = "ffmpeg-decode")]
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+#[cfg(feature = "ffmpeg-decode")]
+#[derive(Clone, Copy, Default)]
+struct BiquadState {
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+#[cfg(feature = "ffmpeg-decode")]
+impl Biquad {
+    fn process(&self, st: &mut BiquadState, x: f64) -> f64 {
+        let y = self.b0 * x + self.b1 * st.x1 + self.b2 * st.x2
+            - self.a1 * st.y1
+            - self.a2 * st.y2;
+        st.x2 = st.x1;
+        st.x1 = x;
+        st.y2 = st.y1;
+        st.y1 = y;
+        y
+    }
+}
+
+/// K 加权第一段：高架滤波器（ITU-R BS.1770 参考参数，按采样率归一化）。
+#[cfg(feature = "ffmpeg-decode")]
+fn k_shelf(rate: f64) -> Biquad {
+    let f0 = 1681.974450955533_f64;
+    let gain_db = 3.999843853973347_f64;
+    let q = 0.7071752369554196_f64;
+    let k = (std::f64::consts::PI * f0 / rate).tan();
+    let vh = 10f64.powf(gain_db / 20.0);
+    let vb = vh.powf(0.4996667741545416);
+    let a0 = 1.0 + k / q + k * k;
+    Biquad {
+        b0: (vh + vb * k / q + k * k) / a0,
+        b1: 2.0 * (k * k - vh) / a0,
+        b2: (vh - vb * k / q + k * k) / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
+    }
+}
+
+/// K 加权第二段：高通滤波器（去直流 / 低频，按采样率归一化）。
+#[cfg(feature = "ffmpeg-decode")]
+fn k_highpass(rate: f64) -> Biquad {
+    let f0 = 38.13547087602444_f64;
+    let q = 0.5003270373238773_f64;
+    let k = (std::f64::consts::PI * f0 / rate).tan();
+    let a0 = 1.0 + k / q + k * k;
+    Biquad {
+        b0: 1.0 / a0,
+        b1: -2.0 / a0,
+        b2: 1.0 / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
+    }
 }

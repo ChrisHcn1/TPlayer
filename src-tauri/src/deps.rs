@@ -159,7 +159,7 @@ pub fn platform_key() -> &'static str {
 /// 因此放在应用数据目录（与 `config.json` / `library.db` 同源，即
 /// `app_data_dir()` 对应的 `%APPDATA%\com.tplayer`）：
 ///   - 与安装目录分离，覆盖安装 / 卸载均不触碰 → 已装依赖直接复用；
-///   - 与用户数据同源，卸载主程序时依赖仍在（用户可在设置页显式卸载）；
+///   - 与应用数据同源，卸载主程序时依赖仍在（用户可在设置页显式卸载）；
 ///   - 无需管理员权限即可读写。
 ///
 /// 目录布局见模块文档。
@@ -285,8 +285,43 @@ pub enum ToolSource {
     ProgramDir,
     /// 系统 PATH / 固定安装路径
     System,
+    /// 应用自带自编译解码库（MSIX/Store 包内的 libav* DLL + 纯 Rust SACD 解码）
+    Bundled,
     /// 未找到
     Missing,
+}
+
+/// 当前进程是否运行在「自带自编译解码库」的 MSIX/Store 容器中。
+///
+/// 该渠道的包内已平铺自编译 FFmpeg 8.0.x 共享库（`ffmpeg-decode` 默认 feature
+/// 静态链接进 TPlayer.exe 的导入表），SACD ISO 解析/DSF/DFF 导出为纯 Rust，
+/// DST 由自编译 libavcodec 在进程内解码，**不需要也不允许**从包外安装或执行
+/// 第三方 ffmpeg/ffprobe/sacd_extract.exe（Store 沙箱也不允许执行包外二进制）。
+/// `Package::Current()` 只在打包容器内成功，普通 NSIS 安装 / 开发模式返回 Err。
+pub fn bundled_in_process_decode() -> bool {
+    #[cfg(all(windows, feature = "ffmpeg-decode"))]
+    {
+        windows::ApplicationModel::Package::Current()
+            .and_then(|p| p.Id())
+            .is_ok()
+    }
+    #[cfg(not(all(windows, feature = "ffmpeg-decode")))]
+    {
+        false
+    }
+}
+
+/// MSIX/Store 渠道是否禁止定位或执行任何外部解码工具二进制。
+///
+/// 该渠道只包含「进程内自编译 libav* + 纯 Rust SACD 解析/导出」：
+///   - Store 沙箱不允许执行包外可执行文件，也不允许运行时下载并落盘第三方 exe；
+///   - 宿主机器上残留的 `ffmpeg.exe` / `ffprobe.exe` / `sacd_extract.exe`
+///     绝不能被误当成依赖命中并执行（那会让包间接依赖第三方预编译库）。
+///
+/// 所有外部 CLI 的定位与执行都必须在入口处按此开关短路，避免各调用点各自
+/// 判断导致遗漏。非 MSIX 安装版（NSIS / 开发模式）返回 false，行为不变。
+pub fn external_tools_forbidden() -> bool {
+    bundled_in_process_decode()
 }
 
 /// 单个工具的状态
@@ -329,6 +364,8 @@ pub struct DepsStatus {
     pub ok: bool,
     /// 是否可从网络安装（清单里有当前平台的包）
     pub installable: bool,
+    /// 是否使用应用自带的自编译解码库（MSIX/Store 渠道，无需外部工具）
+    pub bundled: bool,
 }
 
 /// 工具是否为播放必需
@@ -343,13 +380,21 @@ pub fn status() -> DepsStatus {
     let deps_dir = deps_root();
     let deps_dir_str = deps_dir.to_string_lossy().to_string();
 
+    // MSIX/Store 包内的自编译解码库已覆盖全部解码/探测能力：不再探测外部 CLI，
+    // 也不把「找不到 ffmpeg.exe」误报成缺组件（否则会弹出 Store 沙箱内无法完成的
+    // 安装引导，并让设置页显示错误的警告）。
+    let bundled = bundled_in_process_decode();
+
     let mut tools = Vec::new();
     let mut missing = Vec::new();
     for name in MANAGED_TOOLS {
-        let located = crate::tools::locate_tool(name);
-        let (installed, path, source, pack_version) = match located {
-            Some(found) => (true, Some(found.path.to_string_lossy().to_string()), found.source, found.pack_version),
-            None => (false, None, ToolSource::Missing, None),
+        let (installed, path, source, pack_version) = if bundled {
+            (true, None, ToolSource::Bundled, None)
+        } else {
+            match crate::tools::locate_tool(name) {
+                Some(found) => (true, Some(found.path.to_string_lossy().to_string()), found.source, found.pack_version),
+                None => (false, None, ToolSource::Missing, None),
+            }
         };
         if !installed {
             missing.push(name.to_string());
@@ -364,14 +409,15 @@ pub fn status() -> DepsStatus {
         });
     }
 
-    let ok = tools.iter().all(|t| t.installed || !t.required);
+    let ok = bundled || tools.iter().all(|t| t.installed || !t.required);
     let outdated = match (&installed_pack, parse_version(&manifest.pack_version)) {
         (Some(installed), Some(expected)) => parse_version(installed)
             .map(|v| v < expected)
             .unwrap_or(false),
         _ => false,
     };
-    let installable = manifest
+    // Store 沙箱不允许下载并执行包外二进制，自编译渠道永远不可「安装依赖包」。
+    let installable = !bundled && manifest
         .packs
         .iter()
         .any(|p| p.platform == platform_key() && !p.url.is_empty());
@@ -386,6 +432,7 @@ pub fn status() -> DepsStatus {
         missing,
         ok,
         installable,
+        bundled,
     }
 }
 

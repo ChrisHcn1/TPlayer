@@ -16,6 +16,7 @@
  * meta.nav + meta.titleKey 驱动，该兼容字段已删除——避免路由与组件两处维护同一文案。
  */
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
+import { HIDDEN_TOOLS_PATHS, isHiddenToolsUnlocked } from '../utils/hiddenPages'
 import { PLATFORM_CAPS } from '../utils/platform'
 
 /**
@@ -180,6 +181,18 @@ export const router = createRouter({
   // 桌面端使用 hash 模式，避免 tauri:// 自定义协议下的 history 兜底问题
   history: createWebHashHistory(),
   routes,
+})
+
+/**
+ * 隐藏工具页守卫：「工具」（音频转换）默认不在任何导航中，也不允许直接改地址栏进入。
+ * 只有 `/tools` 命令会先调用 unlockHiddenTools() 再跳转，因此这里放行；
+ * 刷新页面时解锁状态仍在 sessionStorage 中，可正常停留。
+ */
+router.beforeEach((to) => {
+  if (HIDDEN_TOOLS_PATHS.includes(to.path) && !isHiddenToolsUnlocked()) {
+    return { path: '/songs' }
+  }
+  return true
 })
 
 export default router

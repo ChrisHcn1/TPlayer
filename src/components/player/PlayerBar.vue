@@ -1116,8 +1116,8 @@ function openArtist(): void {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  padding: 0 var(--app-inset-right)
-    calc(var(--app-playerbar-h) + var(--app-inset-bottom)) var(--app-inset-left);
+  padding: 0 var(--app-inset-right, 0px)
+    calc(var(--app-playerbar-h) + var(--app-inset-bottom, 16px)) var(--app-inset-left, 0px);
   background-color: color-mix(in srgb, var(--color-bg-base) 70%, transparent);
 }
 
@@ -1265,7 +1265,7 @@ function openArtist(): void {
 
   /* 横屏播放条已收窄，底部操作面板避让高度同步下调 */
   .mobile-extras__layer {
-    padding-bottom: calc(104px + var(--app-inset-bottom));
+    padding-bottom: calc(104px + var(--app-inset-bottom, 16px));
   }
 }
 </style>

@@ -12,7 +12,7 @@ dist/linux/
 src-tauri/target
 src-tauri/gen
 
-# 升级签名密钥（私钥绝不能入库；公钥已写入 tauri.conf.json）
+# 升级签名密钥目录（勿入库）
 src-tauri/.tauri-signing/
 # 自动升级安装包与签名产物
 *.nsis.zip

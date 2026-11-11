@@ -61,8 +61,6 @@ export async function pickAudioFiles(): Promise<string[] | null> {
   }
 }
 
-/** 选择单个 CUE / SACD ISO 分轨源文件（已合并进 pickAudioFiles 的统一过滤器） */
-
 /** 选择解码组件依赖包（zip）；Android 已内置无损解码，不再提供该能力 */
 export async function pickDepsPackage(): Promise<string | null> {
   if (!isTauriRuntime() || isAndroid()) return null

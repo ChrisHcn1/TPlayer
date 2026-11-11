@@ -10,7 +10,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { callCommand, IpcUnavailableError, isTauriRuntime } from './ipc'
 
 /** 依赖来源（与后端 ToolSource 对齐） */
-export type DepSource = 'deps' | 'programDir' | 'system' | 'missing'
+export type DepSource = 'deps' | 'programDir' | 'system' | 'bundled' | 'missing'
 
 /** 单个工具状态 */
 export interface DepToolStatus {
@@ -34,6 +34,8 @@ export interface DepsStatus {
   missing: string[]
   ok: boolean
   installable: boolean
+  /** 是否使用应用自带的自编译解码库（MSIX/Store 渠道） */
+  bundled: boolean
 }
 
 /** 安装进度 */

@@ -34,13 +34,13 @@ import type { BackdropMode } from '../services/lab'
 import { metaVerifyStatus } from '../services/lab'
 import { isTauriRuntime } from '../services/ipc'
 import { PLATFORM_CAPS } from '../utils/platform'
+import { useFloatingLyricsSettings } from '../stores/floatingLyricsSettings'
+import { androidFloatingLyrics } from '../native/floatingLyrics'
 
 const caps = PLATFORM_CAPS
 
-/** Android 无独立窗口 / 托盘 / 外部解码组件，这些实验功能不提供 */
+/** Android 无托盘 / 外部解码组件，这些实验功能不提供；悬浮歌词以应用内浮层实现 */
 const MOBILE_HIDDEN_FEATURES: ReadonlySet<string> = new Set([
-  'cue-sacd-convert',
-  'floating-lyrics',
   'tray-release-memory',
   // 元数据增强依赖 ffprobe（ffmpeg 子进程），Android 沙箱不可用 → 隐藏入口
   'enhanced-metadata',
@@ -73,6 +73,18 @@ import {
 
 const lab = useLabStore()
 const floatingLyrics = useFloatingLyrics()
+/** Android 原生悬浮歌词外观配置（仅原生模式使用） */
+const flSettings = useFloatingLyricsSettings()
+/** 已授予「显示在其他应用上」权限（用于提示引导） */
+const overlayPermission = ref(androidFloatingLyrics.canDrawOverlay())
+function requestOverlayPermission(): void {
+  androidFloatingLyrics.requestPermission()
+  // 用户在系统设置页授予后会返回；延后重新读取一次校正提示状态。
+  window.setTimeout(() => {
+    overlayPermission.value = androidFloatingLyrics.canDrawOverlay()
+  }, 800)
+}
+
 
 /** 顶层实验室卡片：自定义壁纸作为「皮肤配色」的子模块，不再单独成卡 */
 const topFeatures = computed(() =>
@@ -92,7 +104,7 @@ function onFeatureToggle(f: { id: string }, enabled: boolean): void {
   if (f.id === 'enhanced-metadata' && enabled) {
     void refreshVerifyStatus()
   }
-  // 悬浮歌词：开启即弹出独立窗口，关闭则销毁（与现有功能完全隔离，零影响）
+  // 悬浮歌词：开启即显示，关闭则隐藏（桌面用独立窗口，移动端用应用内浮层）
   if (f.id === 'floating-lyrics') {
     if (enabled) void floatingLyrics.open()
     else void floatingLyrics.close()
@@ -687,15 +699,56 @@ function onFitChange(fit: 'cover' | 'contain'): void {
         </details>
       </div>
 
-      <!-- 悬浮歌词：开启后弹出独立窗口，支持显隐切换 -->
+      <!-- 悬浮歌词：开启后可随时显隐；桌面为独立窗口，Android 为原生系统级悬浮窗，移动端预览为应用内浮层 -->
       <div v-else-if="f.id === 'floating-lyrics' && f.enabled" class="lab__group">
         <div class="lab__wallpaper-row">
           <button class="lab__btn" @click="floatingLyrics.toggleVisible()">
             {{ floatingLyrics.isOpen.value ? t('lab.floatingLyrics.hide') : t('lab.floatingLyrics.show') }}
           </button>
         </div>
-        <p class="lab__hint">{{ t('lab.floatingLyrics.desc') }}</p>
-        <p class="lab__hint">{{ t('lab.floatingLyrics.features') }}</p>
+        <p class="lab__hint">
+          {{ caps.floatingLyricsWindow ? t('lab.floatingLyrics.desc') : t('lab.floatingLyrics.mobileDesc') }}
+        </p>
+        <p v-if="caps.floatingLyricsWindow" class="lab__hint">{{ t('lab.floatingLyrics.features') }}</p>
+
+        <!-- Android 原生悬浮窗：外观配置 + 悬浮窗权限引导 -->
+        <template v-if="caps.nativeFloatingLyrics">
+          <p class="lab__hint">{{ t('lab.floatingLyrics.androidDesc') }}</p>
+
+          <div v-if="!overlayPermission" class="storage-access" role="status">
+            <p class="storage-access__title">{{ t('lab.floatingLyrics.permissionNeeded') }}</p>
+            <button class="lab__btn" type="button" @click="requestOverlayPermission">
+              {{ t('lab.floatingLyrics.grantPermission') }}
+            </button>
+          </div>
+
+          <div class="fl-settings">
+            <label class="fl-settings__row">
+              <span class="fl-settings__label">{{ t('lab.floating.fontSize') }}</span>
+              <input type="range" min="12" max="48" step="1" v-model.number="flSettings.fontSize" />
+              <span class="fl-settings__val">{{ flSettings.fontSize }}px</span>
+            </label>
+            <label class="fl-settings__row">
+              <span class="fl-settings__label">{{ t('lab.floating.opacity') }}</span>
+              <input type="range" min="0.3" max="1" step="0.05" v-model.number="flSettings.opacity" />
+              <span class="fl-settings__val">{{ Math.round(flSettings.opacity * 100) }}%</span>
+            </label>
+            <label class="fl-settings__row">
+              <span class="fl-settings__label">{{ t('lab.floating.width') }}</span>
+              <input type="range" min="200" max="600" step="10" v-model.number="flSettings.width" />
+              <span class="fl-settings__val">{{ flSettings.width }}dp</span>
+            </label>
+            <label class="fl-settings__row">
+              <span class="fl-settings__label">{{ t('lab.floating.color') }}</span>
+              <input type="color" v-model="flSettings.textColor" />
+            </label>
+            <label class="fl-settings__row">
+              <span class="fl-settings__label">{{ t('lab.floating.bgColor') }}</span>
+              <input type="color" v-model="flSettings.bgColor" />
+            </label>
+          </div>
+          <p class="lab__hint">{{ t('lab.floatingLyrics.positionHint') }}</p>
+        </template>
       </div>
 
       <!-- 未实现的占位功能提示（已实现但无需面板的功能已排除） -->
@@ -704,7 +757,6 @@ function onFitChange(fit: 'cover' | 'contain'): void {
           f.id !== 'theme-colors' &&
           f.id !== 'equalizer' &&
           f.id !== 'enhanced-metadata' &&
-          f.id !== 'cue-sacd-convert' &&
           f.id !== 'audio-visualizer' &&
           f.id !== 'floating-lyrics' &&
           f.id !== 'tray-release-memory'
@@ -1109,6 +1161,47 @@ function onFitChange(fit: 'cover' | 'contain'): void {
   /* 等宽数字：拖动时数值不跳动 */
   font-variant-numeric: tabular-nums;
   color: var(--color-text-secondary, #9aa4b2);
+}
+
+/* ---- Android 原生悬浮歌词外观配置 ---- */
+.fl-settings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+  margin-top: var(--space-3, 12px);
+  padding: var(--space-3, 12px);
+  border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.08));
+  border-radius: var(--radius-md, 10px);
+  background-color: var(--color-bg-surface, rgba(255, 255, 255, 0.02));
+}
+.fl-settings__row {
+  display: grid;
+  grid-template-columns: 84px 1fr 56px;
+  align-items: center;
+  gap: var(--space-3, 12px);
+  font-size: var(--font-size-sm, 13px);
+  color: var(--color-text-primary, #e6e9ef);
+}
+.fl-settings__label {
+  white-space: nowrap;
+}
+.fl-settings__val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary, #9aa4b2);
+}
+.fl-settings__row input[type='range'] {
+  width: 100%;
+  accent-color: var(--color-accent, #4f8cff);
+}
+.fl-settings__row input[type='color'] {
+  width: 40px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--color-border-subtle, rgba(255, 255, 255, 0.12));
+  border-radius: var(--radius-sm, 6px);
+  background: transparent;
+  cursor: pointer;
 }
 
 

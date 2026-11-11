@@ -270,7 +270,7 @@ export const useConverterStore = defineStore('converter', () => {
     await converterService.cancel()
   }
 
-  // 分轨转换已并入统一 start()：输入列表中的 .cue / .iso 会由后端自动识别展开。
+  // CUE/SACD 分轨是工具页原生能力：.cue / .iso 可与普通音频混排，由后端自动展开。
 
   /** 清除已完成 / 已失败 / 已取消的任务 */
   function clearFinished(): void {

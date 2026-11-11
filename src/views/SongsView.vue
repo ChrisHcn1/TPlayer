@@ -64,6 +64,7 @@ function playAll(): void {
 
     <ListToolbar
       :title="t('nav.songs')"
+      :hide-title="!caps.desktopLayout"
       :subtitle="t('common.trackCount', { count: displayedTracks.length })"
       v-model:keyword="keyword"
       :filter-placeholder="t('songs.filterPlaceholder')"

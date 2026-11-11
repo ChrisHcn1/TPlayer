@@ -22,5 +22,26 @@ fn main() {
         // 16KB 对齐段；该产物在 4KB 页设备上同样可加载。
         println!("cargo:rustc-link-arg=-Wl,-z,max-page-size=16384");
     }
+    // Windows 桌面：将 ffmpeg 共享库 DLL 复制到可执行文件同级目录，
+    // 供 ffmpeg-the-third 运行时经 OS 搜索（exe 所在目录）加载。
+    #[cfg(all(windows, not(target_os = "android")))]
+    {
+        if let (Ok(ffmpeg_dir), Ok(out_dir)) = (std::env::var("FFMPEG_DIR"), std::env::var("OUT_DIR")) {
+            let bin_dir = std::path::Path::new(&ffmpeg_dir).join("bin");
+            if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+                // OUT_DIR = target/<profile>/build/<pkg>-<hash>/out，上溯 3 级即 profile 目录
+                // （target/<profile>/，可执行文件所在目录），把 DLL 放其旁以便运行时加载。
+                if let Some(profile_dir) = std::path::Path::new(&out_dir).ancestors().nth(3) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) == Some("dll") {
+                            let _ = std::fs::copy(&path, &profile_dir.join(path.file_name().unwrap()));
+                        }
+                    }
+                    println!("cargo:rerun-if-changed={}", bin_dir.join("avcodec-62.dll").display());
+                }
+            }
+        }
+    }
     tauri_build::build()
 }

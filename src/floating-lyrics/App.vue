@@ -89,7 +89,7 @@ function save(key: string, val: unknown): void {
   try {
     localStorage.setItem(STORE_PREFIX + key, JSON.stringify(val))
   } catch {
-    /* 隐私模式等：忽略 */
+    /* 存储不可用等：忽略 */
   }
 }
 

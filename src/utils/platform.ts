@@ -59,7 +59,9 @@ export function isDesktop(): boolean {
 /**
  * 平台能力表：一项能力在 Android 上为 false 时，对应 UI 不渲染、对应命令不调用。
  * desktopPaths = 以绝对路径白名单 + std::fs::read_dir 递归扫描为模型的媒体库；
- * safLibrary = 通过系统目录访问框架（ACTION_OPEN_DOCUMENT_TREE）授权并镜像到应用内部缓存。
+ * safLibrary = 一次性全局存储授权后的 Android 目录访问：默认调用系统目录选择器
+ *（ACTION_OPEN_DOCUMENT_TREE）只选目录，换算成真实路径后直接读原文件建库，不镜像；
+ * 设备无 DocumentsUI 时回退应用内目录浏览器。
  */
 export interface PlatformCaps {
   windowControls: boolean
@@ -71,6 +73,8 @@ export interface PlatformCaps {
   globalShortcuts: boolean
   windowEffects: boolean
   floatingLyricsWindow: boolean
+  /** Android 原生悬浮歌词（WindowManager 系统级悬浮窗，可覆盖其他应用） */
+  nativeFloatingLyrics: boolean
   trayReleaseMemory: boolean
   safLibrary: boolean
   desktopPaths: boolean
@@ -78,7 +82,6 @@ export interface PlatformCaps {
   fileAssociations: boolean
   smtc: boolean
   desktopLayout: boolean
-  cueSacd: boolean
 }
 
 const DESKTOP_CAPS: PlatformCaps = {
@@ -91,6 +94,7 @@ const DESKTOP_CAPS: PlatformCaps = {
   globalShortcuts: true,
   windowEffects: true,
   floatingLyricsWindow: true,
+  nativeFloatingLyrics: false,
   trayReleaseMemory: true,
   safLibrary: false,
   desktopPaths: true,
@@ -98,7 +102,6 @@ const DESKTOP_CAPS: PlatformCaps = {
   fileAssociations: true,
   smtc: true,
   desktopLayout: true,
-  cueSacd: true,
 }
 
 const ANDROID_CAPS: PlatformCaps = {
@@ -111,6 +114,7 @@ const ANDROID_CAPS: PlatformCaps = {
   globalShortcuts: false,
   windowEffects: false,
   floatingLyricsWindow: false,
+  nativeFloatingLyrics: true,
   trayReleaseMemory: false,
   safLibrary: true,
   desktopPaths: false,
@@ -118,13 +122,12 @@ const ANDROID_CAPS: PlatformCaps = {
   fileAssociations: false,
   smtc: false,
   desktopLayout: false,
-  cueSacd: false,
 }
 
 export const PLATFORM_CAPS: PlatformCaps = isMobile() ? ANDROID_CAPS : DESKTOP_CAPS
 
 /**
- * 存储键前缀：Windows 桌面端与浏览器预览保持历史值 `tplayer-next`（线上用户数据零影响）；
+ * 存储键前缀：Windows 桌面端与浏览器预览保持历史值 `tplayer-next`（保持既有设置可用）；
  * Linux 桌面端与 Android 使用新键 `tplayer`（Android 为全新设备，无历史数据需迁移）。
  */
 export const STORAGE_KEY_PREFIX: string =

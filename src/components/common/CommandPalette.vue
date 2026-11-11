@@ -16,7 +16,14 @@ import { usePlaylistStore } from '../../stores/playlist'
 import { usePlayerStore } from '../../stores/player'
 import type { Album, Artist, Playlist, Track } from '../../types'
 import Icon from './Icon.vue'
-import { isAndroid } from '../../utils/platform'
+import {
+  formatUsage,
+  groupSuggestions,
+  isActionableCommandLine,
+  isSlashCommandInput,
+  suggestSlashCommands,
+} from '../../utils/commandCatalog'
+import { runSlashCommand } from '../../utils/slashCommandRuntime'
 
 interface PaletteEntry {
   key: string
@@ -25,6 +32,8 @@ interface PaletteEntry {
   hint: string
   icon: string
   run: () => void
+  /** 带参数的命令：点选后把命令前缀填入输入框，等待补全参数 */
+  fill?: string
 }
 
 const router = useRouter()
@@ -32,7 +41,7 @@ const libraryStore = useLibraryStore()
 const playlistStore = usePlaylistStore()
 const playerStore = usePlayerStore()
 const { theme, toggleTheme } = useTheme()
-const { isOpen, close } = useCommandPalette()
+const { isOpen, close, initialQuery, openSequence } = useCommandPalette()
 const { tracks, albums, cueAlbums, sacdAlbums, artists } = storeToRefs(libraryStore)
 const { playlists } = storeToRefs(playlistStore)
 
@@ -46,6 +55,25 @@ function includes(text: string, key: string): boolean {
 
 const groups = computed<{ title: string; entries: PaletteEntry[] }[]>(() => {
   const key = query.value.trim().toLowerCase()
+
+  // 命令模式：只展示分组命令，与顶部输入框共用识别规则与建议列表
+  if (isSlashCommandInput(query.value)) {
+    return groupSuggestions(suggestSlashCommands(query.value)).map((group) => ({
+      title: t(group.labelKey),
+      entries: group.items.map((def) => ({
+        key: `cmd-${def.name}`,
+        group: t(group.labelKey),
+        label: formatUsage(def),
+        hint: t(def.descriptionKey),
+        icon: 'settings',
+        fill: def.arg.kind === 'none' ? undefined : `${def.command} `,
+        run: () => {
+          void runSlashCommand(def.command)
+        },
+      })),
+    }))
+  }
+
   const result: { title: string; entries: PaletteEntry[] }[] = []
 
   // ---- 曲目 ----
@@ -139,7 +167,7 @@ const groups = computed<{ title: string; entries: PaletteEntry[] }[]>(() => {
     { key: 'go-songs', group: t('palette.groupActions'), label: t('palette.goSongs'), hint: '', icon: 'music-note', run: () => router.push('/songs') },
     { key: 'go-recent', group: t('palette.groupActions'), label: t('palette.goRecent'), hint: '', icon: 'clock', run: () => router.push('/recent') },
     { key: 'go-favorites', group: t('palette.groupActions'), label: t('palette.goFavorites'), hint: '', icon: 'heart', run: () => router.push('/favorites') },
-    { key: 'go-converter', group: t('palette.groupActions'), label: t('palette.goConverter'), hint: '', icon: 'swap', run: () => router.push('/converter') },
+    // 「工具」页默认隐藏，/converter 受路由守卫保护；命令面板不再提供绕行入口
     { key: 'go-settings', group: t('palette.groupActions'), label: t('palette.goSettings'), hint: '', icon: 'settings', run: () => router.push('/settings') },
     {
       key: 'toggle-theme',
@@ -149,12 +177,7 @@ const groups = computed<{ title: string; entries: PaletteEntry[] }[]>(() => {
       icon: theme.value === 'dark' ? 'sun' : 'moon',
       run: () => toggleTheme(),
     },
-  ].filter(
-    (entry) =>
-      (!key || includes(entry.label, key)) &&
-      // Android 无桌面 FFmpeg，音频转换不可用，隐藏命令面板入口
-      !(entry.key === 'go-converter' && isAndroid()),
-  )
+  ].filter((entry) => !key || includes(entry.label, key))
   if (actions.length > 0) result.push({ title: t('palette.groupQuickActions'), entries: actions })
 
   return result
@@ -163,10 +186,10 @@ const groups = computed<{ title: string; entries: PaletteEntry[] }[]>(() => {
 const flatEntries = computed(() => groups.value.flatMap((group) => group.entries))
 
 watch(
-  () => isOpen.value,
-  async (open) => {
-    if (!open) return
-    query.value = ''
+  openSequence,
+  async () => {
+    if (!isOpen.value) return
+    query.value = initialQuery.value
     activeIndex.value = 0
     await nextTick()
     inputRef.value?.focus()
@@ -178,13 +201,34 @@ watch(query, () => {
 })
 
 function execute(entry: PaletteEntry | undefined): void {
+  const raw = query.value
+
+  if (isSlashCommandInput(raw)) {
+    // 精确命令或组合命令：整行交给执行器（含参数与错误提示）
+    if (isActionableCommandLine(raw)) {
+      const result = runSlashCommand(raw)
+      if (result === 'browse' || result === 'unknown' || result === 'invalid') return
+      close()
+      return
+    }
+    // 浏览态：选中项若是带参命令则补齐前缀，否则直接执行该条目
+    if (entry?.fill) {
+      query.value = entry.fill
+      void nextTick(() => inputRef.value?.focus())
+      return
+    }
+    if (!entry) return
+    close()
+    entry.run()
+    return
+  }
+
   close()
   if (entry) {
     entry.run()
     return
   }
-  // 无直接命中：进入搜索结果页
-  const q = query.value.trim()
+  const q = raw.trim()
   if (q) router.push({ path: '/search', query: { q } })
 }
 

@@ -74,6 +74,20 @@ pub async fn player_snapshot(app: AppHandle) -> AppResult<PlaybackSnapshot> {
     .map_err(|e| AppError::Player(format!("获取播放快照任务执行失败: {e}")))?
 }
 
+/// 音频输出设备变化（耳机插拔 / 蓝牙连接或断开）后重建输出流并从当前位置恢复。
+///
+/// 由 Android 侧 MediaSessionController 派发的 `android-audio-device` 事件触发；
+/// 其它平台调用同样安全（等价于重新打开默认输出设备）。
+#[tauri::command]
+pub async fn player_reopen_output(app: AppHandle) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>().inner();
+        state.player.lock().unwrap().reopen_output()
+    })
+    .await
+    .map_err(|e| AppError::Player(format!("重建音频输出任务失败: {e}")))?
+}
+
 /// 播放指定曲目
 #[tauri::command]
 pub async fn player_play(app: AppHandle, track_id: String, context: Option<PlayContext>) -> AppResult<()> {

@@ -96,7 +96,7 @@ function readBackdropMode(): BackdropMode {
     const v = localStorage.getItem(BACKDROP_KEY)
     if (isBackdropMode(v)) return v
   } catch {
-    /* 隐私模式等忽略 */
+    /* 存储不可用等忽略 */
   }
   return DEFAULT_BACKDROP
 }

@@ -423,14 +423,16 @@ mod tests {
         assert!(is_self_write(path));
     }
 
-    /// 构造最小可解析 WAV（0.1 秒静音 PCM），供 lofty 读写标签。
+    /// 构造最小可解析 WAV（11 秒静音 PCM），供 lofty 读写标签。
+    ///
+    /// 短于 10 秒会被 scan.rs 的「过短音频」规则过滤，导致 parse_track 返回 None。
     fn write_min_wav(path: &Path) {
         use std::io::Write;
         let channels: u16 = 2;
         let bits: u16 = 16;
         let sample_rate: u32 = 44_100;
         let byte_rate = sample_rate * channels as u32 * bits as u32 / 8;
-        let num_samples = sample_rate / 10;
+        let num_samples = sample_rate * 11;
         let data_len = num_samples * channels as u32 * bits as u32 / 8;
         let mut bytes: Vec<u8> = Vec::with_capacity(44 + data_len as usize);
         bytes.extend_from_slice(b"RIFF");

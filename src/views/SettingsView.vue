@@ -12,7 +12,7 @@
  *  - 主题唯一事实源 useTheme，本页只做切换 UI；
  *  - 曲库目录白名单经 settings store；Tauri 下走系统目录选择器（services/dialog），
  *    浏览器降级为 prompt 文本输入；
- *  - 在线模块默认关闭；即使开启，allowLibraryUpload 仍需单独同意（privacy-first）。
+ *  - 在线模块默认关闭；即使开启，allowLibraryUpload 仍需单独同意。
  *  - 支持 /settings/:tab 直达（外观 / 播放 / 媒体库 / 歌词 / 工具 / 更新 / 关于）。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -36,12 +36,18 @@ import LabView from './LabView.vue'
 import { useLayout } from '../composables/useLayout'
 import { PLATFORM_CAPS } from '../utils/platform'
 import {
-  pickLibraryTree,
   syncLibraryTrees,
   releaseLibraryTree,
   forgetTree,
+  importLocalDirs,
+  getStorageAccessInfo,
+  requestAllFilesAccess,
+  systemPickerAvailable,
+  pickLibraryTree,
   isPickerCancelled,
+  isSystemPickerUnavailable,
 } from '../services/androidLibrary'
+import AndroidFolderPicker from '../components/common/AndroidFolderPicker.vue'
 import { useUpdaterStore } from '../stores/updater'
 import { useDepsStore } from '../stores/deps'
 import { useRoute, useRouter } from 'vue-router'
@@ -136,11 +142,29 @@ const builtinDecodeFormats = [
   'MP3',
   'Vorbis',
   'ADPCM',
+  'DSD (DSF/DFF)',
+  'DTS',
+  'APE',
+  'WavPack',
+  'TTA',
+  'TAK',
+  'WMA',
+  'CUE',
+  'SACD ISO',
 ]
 
-/** 页签分组已按平台构造，这里只过滤理论上可能出现的空组 */
+/**
+ * 「工具」页默认隐藏：不生成左侧导航入口，用户看不到也点不到，只能由 `/tools`
+ * 命令直达。TAB_KEYS 仍从 TAB_GROUPS 派生，因此 `tools` 依旧是合法 tab 值，
+ * /settings/tools 的内容能正常渲染；路由守卫负责拦截未经命令解锁的直接访问。
+ */
+const HIDDEN_TABS: ReadonlySet<SettingsTab> = new Set<SettingsTab>(['tools'])
+
 const visibleTabGroups = computed<ReadonlyArray<TabGroup>>(() =>
-  TAB_GROUPS.filter((group) => group.tabs.length > 0),
+  TAB_GROUPS.map((group) => ({
+    ...group,
+    tabs: group.tabs.filter((tab) => !HIDDEN_TABS.has(tab.key)),
+  })).filter((group) => group.tabs.length > 0),
 )
 
 const settingsStore = useSettingsStore()
@@ -158,6 +182,13 @@ function onLocaleChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value
   void setLocale(value)
 }
+
+/** 在线歌词源选项（免 Key 多源回退顺序） */
+const lyricSourceOptions = computed(() => [
+  { value: 'netease', label: t('settings.providerNetease') },
+  { value: 'qq', label: t('settings.providerQq') },
+  { value: 'kugou', label: t('settings.providerKugou') },
+])
 
 const DEFAULT_TAB: SettingsTab = 'appearance'
 const activeTab = ref<SettingsTab>(DEFAULT_TAB)
@@ -233,6 +264,9 @@ onMounted(() => {
       unlistenDeps = unlisten
     })
   }
+  // 存储权限已在首次启动时一次性全局授予：这里只读取状态，不触发任何授权弹窗
+  void refreshStorageAccess()
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 // 浏览器前进/后退或地址栏变化时同步页签
@@ -249,7 +283,38 @@ watch(
 onUnmounted(() => {
   unlistenWatcher?.()
   unlistenDeps?.()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
+
+/**
+ * 存储权限状态（仅 Android）。默认 true：已授予时不渲染任何权限相关 UI，
+ * 用户可无中断地使用选目录 / 扫描 / 播放等全部功能。
+ *
+ * 自动授权引导只在安装后首次启动（或新设备首次加载）发生一次，之后绝不重复弹出。
+ * 这里仅在检测到「权限未授予」时显示一条**静态状态 + 用户主动点击的手动入口**，
+ * 用于首次引导被拒绝后的恢复，不构成自动弹窗。
+ */
+const storageGranted = ref(true)
+
+async function refreshStorageAccess(): Promise<void> {
+  if (!caps.safLibrary) return
+  const info = await getStorageAccessInfo()
+  if (info) storageGranted.value = info.readGranted || info.allFilesGranted
+}
+
+/** 用户主动打开系统权限设置；从设置返回后由 visibilitychange 自动刷新状态 */
+async function openStorageAccess(): Promise<void> {
+  try {
+    await requestAllFilesAccess()
+  } catch (cause) {
+    toastStore.error(t('android.library.permissionOpenFailed') + normalizeError(cause).message)
+  }
+  await refreshStorageAccess()
+}
+
+function onVisibilityChange(): void {
+  if (document.visibilityState === 'visible') void refreshStorageAccess()
+}
 
 /**
  * 主题控件：全应用只有标题栏一枚主题图标与设置页这一个主题控件，
@@ -301,38 +366,45 @@ function selectTab(tab: SettingsTab, event?: MouseEvent): void {
   scrollTabIntoView(event?.currentTarget ?? null)
 }
 
-/** Android：镜像目录是内部缓存路径，列表里只展示系统返回的目录名 */
+/** Android：镜像目录是内部缓存路径，列表里展示原始文件夹名而非内部缓存路径 */
 function displayDir(dir: string): string {
   if (!caps.safLibrary) return dir
+  const norm = dir.replace(/\\/g, '/')
+  // 本地多选目录：镜像路径形如 …/saf/local/<hash>_<原始文件夹名>
+  const localMatch = norm.match(/\/saf\/local\/[0-9a-f]{8}_(.+)$/)
+  if (localMatch) return localMatch[1]
+  // 旧版整盘导入占位
+  if (norm.endsWith('/saf/local')) return t('android.library.localStorage')
   return dir.split(/[\\/]/).filter(Boolean).pop() ?? dir
 }
 
+const folderPickerOpen = ref(false)
+
 async function addLibraryDir(): Promise<void> {
-  // Android 走系统目录访问框架：选目录 → 持久化授权 → 镜像到内部缓存目录
+  // Android 优先调用系统自身的目录选择器（DocumentsUI），交互与系统文件管理器一致。
+  // 系统选择器只用来「选哪个目录」：权限来自首次启动的一次性全局授权，不按目录申请，
+  // 也不复制（镜像）文件。车机 / 精简 ROM 无 DocumentsUI 或 provider 无法映射真实
+  // 路径时自动回退应用内目录浏览器，保证任何设备都能添加目录。
   if (caps.safLibrary) {
-    libraryStage.value = 'picking'
-    try {
-      const root = await pickLibraryTree()
-      if (!root) return // 用户主动取消，静默返回
-      if (settingsStore.libraryDirs.includes(root.rootPath)) {
-        toastStore.info(t('settings.dirExists'))
+    if (await systemPickerAvailable()) {
+      libraryStage.value = 'picking'
+      try {
+        const root = await pickLibraryTree()
+        await onFolderPickerConfirm([root.rootPath])
         return
+      } catch (cause) {
+        if (isPickerCancelled(cause)) return
+        if (isSystemPickerUnavailable(cause)) {
+          toastStore.info(t('android.library.systemPickerFallback'))
+        } else {
+          toastStore.error(t('android.library.pickFailed') + normalizeError(cause).message)
+          return
+        }
+      } finally {
+        if (libraryStage.value === 'picking') libraryStage.value = 'idle'
       }
-      await persistLibraryDir(
-        () => settingsStore.addLibraryDir(root.rootPath),
-        t('android.library.picked', { name: root.displayName, count: root.fileCount }),
-      )
-    } catch (cause) {
-      // 授权被回收 / 插件异常 / 镜像失败：过去被吞成「点了没反应」，现在明确提示
-      if (isPickerCancelled(cause)) return
-      toastStore.error(
-        (isSyncInProgressError(cause)
-          ? t('android.library.syncInProgress')
-          : t('android.library.pickFailed')) + normalizeError(cause).message,
-      )
-    } finally {
-      libraryStage.value = 'idle'
     }
+    folderPickerOpen.value = true
     return
   }
   const picked = await pickDirectory()
@@ -367,6 +439,28 @@ async function addLibraryDir(): Promise<void> {
   await persistLibraryDir(() => settingsStore.addLibraryDir(dir), t('settings.dirAdded'))
 }
 
+/** 应用内目录多选确认：把勾选目录的真实路径加入白名单后立即扫描（不复制、不申请授权）。 */
+async function onFolderPickerConfirm(dirs: string[]): Promise<void> {
+  folderPickerOpen.value = false
+  if (!dirs.length) return
+  libraryStage.value = 'syncing'
+  try {
+    const roots = await importLocalDirs(dirs)
+    for (const root of roots) {
+      if (!settingsStore.libraryDirs.includes(root.rootPath)) {
+        await settingsStore.addLibraryDir(root.rootPath)
+      }
+    }
+    toastStore.success(t('android.library.pickedMulti', { count: roots.length }))
+  } catch (cause) {
+    toastStore.error(t('android.library.pickFailed') + normalizeError(cause).message)
+  } finally {
+    libraryStage.value = 'idle'
+  }
+  // 选定后直接扫描，让曲库立即生效
+  await scanNow()
+}
+
 /**
  * 统一处理曲库目录写入：成功提示，失败给出可定位错误。
  * 原先 store 的持久化失败被静默吞掉，UI 仍提示"已添加"，
@@ -388,14 +482,15 @@ async function removeLibraryDir(dir: string): Promise<void> {
     confirmText: t('settings.removeConfirm'),
   })
   if (!confirmed) return
-  // Android：同时撤销系统目录授权并清理镜像缓存
+  // Android：同步原生侧的「已选目录清单」，避免下次 syncAll 把该目录重新加回白名单。
+  // 存储权限是全局一次授予的，这里**不撤销任何全局权限**，也不删除用户原文件。
   if (caps.safLibrary) {
     const uri = forgetTree(dir)
     if (uri) {
       try {
         await releaseLibraryTree(uri)
       } catch {
-        // 授权可能已被系统回收，继续移除本地白名单即可
+        // 目录清单可能已被系统侧清理，继续移除本地白名单即可
       }
     }
   }
@@ -722,17 +817,29 @@ async function copyVersionInfo(): Promise<void> {
           </label>
           <div class="setting-row setting-row--column" :class="{ 'setting-row--disabled': !settingsStore.online.enabled }">
             <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.provider') }}</span>
+              <span class="setting-row__label">{{ t('settings.lyricSources') }}</span>
+              <span class="setting-row__hint">{{ t('settings.lyricSourcesHint') }}</span>
             </span>
-            <select
-              class="select"
-              :value="settingsStore.online.provider"
-              disabled
-              :title="t('settings.providerMore')"
-            >
-              <option value="netease">{{ t('settings.providerNetease') }}</option>
-              <option value="none">{{ t('settings.providerNone') }}</option>
-            </select>
+            <div class="check-group">
+              <label
+                v-for="src in lyricSourceOptions"
+                :key="src.value"
+                class="check"
+              >
+                <input
+                  type="checkbox"
+                  :checked="settingsStore.online.lyricsProviders?.includes(src.value)"
+                  :disabled="!settingsStore.online.enabled"
+                  @change="
+                    settingsStore.toggleLyricProvider(
+                      src.value,
+                      ($event.target as HTMLInputElement).checked,
+                    )
+                  "
+                />
+                <span>{{ src.label }}</span>
+              </label>
+            </div>
           </div>
 
           <div class="panel__actions">
@@ -844,6 +951,13 @@ async function copyVersionInfo(): Promise<void> {
           <p class="setting-card__desc">
             {{ caps.safLibrary ? t('android.library.dirDesc') : t('settings.dirDesc') }}
           </p>
+          <!-- 权限已授予时整块不渲染（无中断）；未授予时仅为静态状态 + 用户主动入口 -->
+          <div v-if="caps.safLibrary && !storageGranted" class="storage-access" role="status">
+            <p class="storage-access__hint">{{ t('android.library.permissionMissing') }}</p>
+            <BaseButton variant="subtle" size="sm" @click="openStorageAccess">
+              {{ t('android.library.permissionAction') }}
+            </BaseButton>
+          </div>
           <ul v-if="settingsStore.libraryDirs.length > 0" class="dir-list">
             <li v-for="dir in settingsStore.libraryDirs" :key="dir" class="dir-list__item">
               <Icon name="folder" :size="17" />
@@ -905,6 +1019,12 @@ async function copyVersionInfo(): Promise<void> {
             </p>
           </div>
         </section>
+
+        <AndroidFolderPicker
+          :open="folderPickerOpen"
+          @confirm="onFolderPickerConfirm"
+          @cancel="folderPickerOpen = false"
+        />
 
         <section class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.startupTitle') }}</h2>
@@ -1597,6 +1717,26 @@ async function copyVersionInfo(): Promise<void> {
   }
 }
 
+/* ---- 未授予存储权限时的静态状态（非弹窗、已授权时不渲染） ---- */
+.storage-access {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border, rgba(255, 255, 255, 0.12));
+  border-radius: var(--radius-md, 10px);
+  background: var(--color-surface-2, rgba(255, 255, 255, 0.04));
+}
+
+.storage-access__hint {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-sm);
+  color: var(--color-text-tertiary);
+}
+
 /* ---- 曲库目录列表 ---- */
 .dir-list {
   margin: 0 0 var(--space-3);
@@ -1794,6 +1934,31 @@ async function copyVersionInfo(): Promise<void> {
 .select:focus-visible {
   outline: 2px solid var(--color-focus-ring);
   outline-offset: 1px;
+}
+
+/* ---- 歌词源多选 ---- */
+.check-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+  color: var(--color-text-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.check input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-accent, #4f8cff);
+  cursor: pointer;
 }
 
 /* ---- 主题卡片 ---- */
