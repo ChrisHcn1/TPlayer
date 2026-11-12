@@ -57,14 +57,43 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/sync-release.mjs --out site/releases.json
 
-      - name: Commit snapshot if changed
+      # 快照内容先存到工作树外：切分支后文件会被 checkout 覆盖，需要复用同一份结果。
+      - name: Stash generated snapshot
+        run: cp site/releases.json "$RUNNER_TEMP/releases.json"
+
+      - name: Commit snapshot to default branch if changed
         run: |
-          if git diff --quiet -- site/releases.json; then
-            echo '快照无变化，无需提交。'
-            exit 0
-          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git diff --quiet -- site/releases.json; then
+            echo '默认分支快照无变化。'
+          else
+            git add site/releases.json
+            git commit -m 'chore(site): 同步 GitHub Release 版本信息'
+            git push
+          fi
+
+      # 网站 index.html 的 CDN 固定读 @main，而仓库默认分支是 tplayer-next。
+      # 若只提交到默认分支，网站会一直停在上一版（v2.0.4 就漏过一次）。
+      # 因此额外把同一份快照同步到 main，保证每次发版网站都能拿到最新版本。
+      - name: Sync snapshot to main (website CDN reads @main)
+        run: |
+          if [ "${{ github.event.repository.default_branch }}" = "main" ]; then
+            echo '默认分支即 main，无需额外同步。'
+            exit 0
+          fi
+          git fetch origin main
+          git checkout -B main origin/main
+          cp "$RUNNER_TEMP/releases.json" site/releases.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if git diff --quiet -- site/releases.json; then
+            echo 'main 快照已是最新。'
+            exit 0
+          fi
           git add site/releases.json
-          git commit -m 'chore(site): 同步 GitHub Release 版本信息'
-          git push
+          git commit -m 'chore(site): 同步 GitHub Release 版本信息到 main'
+          git push origin main
+
+          # jsDelivr 会缓存分支文件，主动刷新以免网站最长滞后一天。
+          curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/site/releases.json" || true
