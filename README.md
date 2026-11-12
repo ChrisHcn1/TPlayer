@@ -1,6 +1,6 @@
 # TPlayer (v2)
 
-> 桌面音乐播放器 TPlayer 的**下一代重设计版本**，与旧版 `E:\TPlayer` 完全隔离、可共存、不互相覆盖。
+> 桌面音乐播放器 TPlayer 的**下一代重设计版本**，与旧版 `TPlayer` 完全隔离、可共存、不互相覆盖。
 > 旧版保持可用，待 v2 稳定后再进行版本迭代替换。
 
 - 目标平台：Windows / macOS / Linux（桌面）
@@ -11,7 +11,7 @@
 
 | 项目 | 旧版 | v2（本仓库） |
 |---|---|---|
-| 仓库/目录 | `E:\TPlayer` | `E:\TPlayerNext` |
+| 仓库/目录 | TPlayer` | `TPlayerNext` |
 | 版本线 | 1.x | 2.x |
 | 前端形态 | 单体 `App.vue`（8985 行） | 分层 + Pinia，强制组件拆分 |
 | 播放后端 | rodio 与外部 `ffplay` 进程双引擎并行 | 统一 `Player` 接口 + 可替换 Engine 后端 |
@@ -40,7 +40,7 @@
 ## 目录速览
 
 ```
-E:\TPlayerNext\
+TPlayerNext\
 ├── ARCHITECTURE.md        # 架构分层 / Player 接口 / 数据流与状态机 / 安全边界
 ├── ROADMAP.md             # M0-M4 分期里程碑、验收标准、旧版功能映射
 ├── index.html  package.json  vite.config.ts  tsconfig*.json
