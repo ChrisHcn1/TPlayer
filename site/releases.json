@@ -1,33 +1,69 @@
 {
-  "updated_at": "2026-11-01T10:40:37.485Z",
+  "updated_at": "2026-11-12T02:25:31.378Z",
   "repo": "ChrisHcn1/TPlayer",
   "latest": {
-    "version": "2.0.3",
-    "tag": "v2.0.3",
-    "name": "TPlayer Next v2.0.3",
-    "published_at": "2026-10-31T04:17:12Z",
-    "url": "https://github.com/ChrisHcn1/TPlayer/releases/tag/v2.0.3",
+    "version": "2.0.4",
+    "tag": "v2.0.4",
+    "name": "TPlayer v2.0.4",
+    "published_at": "2026-11-12T02:25:20Z",
+    "url": "https://github.com/ChrisHcn1/TPlayer/releases/tag/v2.0.4",
     "prerelease": false,
-    "body": "## TPlayer Next v2.0.3\n\n### 安装\n- Windows：下载 `TPlayer_2.0.3_x64-setup.exe` 双击安装（自动升级用户无需手动操作）。\n- Microsoft Store：`.msix` 包（`TPlayer_2.0.3.0_x64.msix`）为 Store 渠道构建，签名证书需受信任根认可。\n\n### 更新内容\n- **性能**：专辑 / 艺术家 / 分轨专辑的聚合查询由相关子查询重写为物化 CTE + 窗口函数，聚合耗时从约 50 秒降至 0.5 秒 —— 解决「扫描完成后专辑 / 艺术家 / 分轨专辑一直显示 0」\n- **稳定性**：全部播放命令改为异步执行（`spawn_blocking`），修复「点下一首后界面假死」\n- **音频**：修复多声道 PCM WAV / FLAC 播放为白噪音的问题（改为经 ffmpeg 管道显式下混）\n- **曲库**：修复旧库中「专辑 / 艺术家 / 分轨专辑」为空；修复双扫描根下同名 CUE 专辑被折叠为一张\n- **新增**：程序内「官方网站」入口（设置 → 更新），并于首次安装完成后自动打开官网一次\n- **打包**：新增 Microsoft Store（MSIX）打包链路",
+    "body": "# TPlayer v2.0.4\r\n\r\n## Android：系统级悬浮歌词（车机 / 后台播放）\r\n\r\n- 新增原生悬浮窗（`WindowManager` / `TYPE_APPLICATION_OVERLAY`），由 Android 进程持有；应用退到后台、锁屏或车机环境下仍可覆盖在任意应用之上显示歌词。\r\n- **单行显示当前句**，超长自动截断（行尾省略号），去掉标题栏，尽量压缩占用面积。\r\n- **控制栏默认隐藏**，点击歌词切换显隐，闲置 3 秒自动收起；支持自由拖动并记忆位置。\r\n- 播放控制（上一首 / 播放暂停 / 下一首 / 关闭）复用系统媒体会话 `dispatch` 通道，与锁屏、蓝牙线控同源。\r\n- 按墙钟时间推算当前行，WebView 冻结时仍能持续更新，前端低频推送进度做漂移校正。\r\n- 实验室新增外观配置：字号、透明度、宽度、文字色 / 背景色，以及「显示在其他应用上」权限引导；配置本地持久化。\r\n- 悬浮歌词无障碍文案与设置项提供中英双语。\r\n\r\n## 触摸端播放体验\r\n\r\n- 新增触摸封面 + 歌词播放器，Android 默认使用触摸 UI。\r\n- FFmpeg 解码进度与 seek 优化。\r\n\r\n## 桌面端与通用改进\r\n\r\n- 实验室新增「关闭到托盘释放内存」，与悬浮歌词解耦。\r\n- 封面改为缩略图缓存，修复破图。\r\n- 设置页整合、音质标识、构建 / 调试配置优化。\r\n- 修复播放假死与聚合列表为空；补充官网入口。\r\n- 元数据识别手动重试时，排除与当前标题高度相似的命中。\r\n- 移除 Android 曲库设置里多余的「应用内浏览」手动按钮（保留无 DocumentsUI 车机的自动回退）。\r\n\r\n## 打包与发布链路\r\n\r\n- **Windows**：补齐 NSIS 安装包与 MSIX（Microsoft Store）打包链路；MSIX 仅包含自编译 FFmpeg 依赖（7 个 DLL 逐字节 SHA256 校验、二进制白名单），生成 `deps.json` 审计清单并提供 `verify-msix-deps.ps1` 独立复核。\r\n- **Android**：新增 `build-android.ps1` / `sign-android-apk.ps1`，签名产物持久化命名为 `TPlayer.apk`。\r\n- **CI**：新增 Release 版本信息自动同步链路；修复依赖合规检查、Linux 构建失败与 `license-checker` 因 `third_party` 目录缺失导致的失败。\r\n\r\n## 下载\r\n\r\n| 平台 | 文件 | 说明 |\r\n| --- | --- | --- |\r\n| Windows | `TPlayer_2.0.4_x64-setup.exe` | NSIS 安装包（x64） |\r\n| Microsoft Store | `TPlayer_2.0.4.0_x64.msix` | Store 提交用 MSIX 包 |\r\n| Android | `TPlayer.apk` | arm64-v8a / aarch64，已签名 |\r\n\r\n## 备注\r\n\r\n- 应用版本 `2.0.4`，MSIX 版本 `2.0.4.0`；Android `applicationId` 仍为 `com.tplayer`，可直接覆盖安装。\r\n- MSIX 使用自签名打包证书以满足包格式要求，提交 Store 后由微软重新签名。\r\n- 本次 NSIS 未启用自动升级签名（`createUpdaterArtifacts=false`），不提供 `.sig` / `latest.json`。\r\n",
     "assets": [
       {
-        "name": "TPlayer_2.0.3.0_x64.msix",
-        "size": 196596297,
-        "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.3/TPlayer_2.0.3.0_x64.msix"
+        "name": "TPlayer.apk",
+        "size": 49504889,
+        "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer.apk"
       },
       {
-        "name": "TPlayer_2.0.3_x64-setup.exe",
-        "size": 134723636,
-        "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.3/TPlayer_2.0.3_x64-setup.exe"
+        "name": "TPlayer_2.0.4.0_x64.msix",
+        "size": 17548776,
+        "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer_2.0.4.0_x64.msix"
+      },
+      {
+        "name": "TPlayer_2.0.4_x64-setup.exe",
+        "size": 14681758,
+        "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer_2.0.4_x64-setup.exe"
       }
     ],
     "installer": {
-      "name": "TPlayer_2.0.3_x64-setup.exe",
-      "size": 134723636,
-      "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.3/TPlayer_2.0.3_x64-setup.exe"
+      "name": "TPlayer_2.0.4_x64-setup.exe",
+      "size": 14681758,
+      "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer_2.0.4_x64-setup.exe"
     }
   },
   "releases": [
+    {
+      "version": "2.0.4",
+      "tag": "v2.0.4",
+      "name": "TPlayer v2.0.4",
+      "published_at": "2026-11-12T02:25:20Z",
+      "url": "https://github.com/ChrisHcn1/TPlayer/releases/tag/v2.0.4",
+      "prerelease": false,
+      "body": "# TPlayer v2.0.4\r\n\r\n## Android：系统级悬浮歌词（车机 / 后台播放）\r\n\r\n- 新增原生悬浮窗（`WindowManager` / `TYPE_APPLICATION_OVERLAY`），由 Android 进程持有；应用退到后台、锁屏或车机环境下仍可覆盖在任意应用之上显示歌词。\r\n- **单行显示当前句**，超长自动截断（行尾省略号），去掉标题栏，尽量压缩占用面积。\r\n- **控制栏默认隐藏**，点击歌词切换显隐，闲置 3 秒自动收起；支持自由拖动并记忆位置。\r\n- 播放控制（上一首 / 播放暂停 / 下一首 / 关闭）复用系统媒体会话 `dispatch` 通道，与锁屏、蓝牙线控同源。\r\n- 按墙钟时间推算当前行，WebView 冻结时仍能持续更新，前端低频推送进度做漂移校正。\r\n- 实验室新增外观配置：字号、透明度、宽度、文字色 / 背景色，以及「显示在其他应用上」权限引导；配置本地持久化。\r\n- 悬浮歌词无障碍文案与设置项提供中英双语。\r\n\r\n## 触摸端播放体验\r\n\r\n- 新增触摸封面 + 歌词播放器，Android 默认使用触摸 UI。\r\n- FFmpeg 解码进度与 seek 优化。\r\n\r\n## 桌面端与通用改进\r\n\r\n- 实验室新增「关闭到托盘释放内存」，与悬浮歌词解耦。\r\n- 封面改为缩略图缓存，修复破图。\r\n- 设置页整合、音质标识、构建 / 调试配置优化。\r\n- 修复播放假死与聚合列表为空；补充官网入口。\r\n- 元数据识别手动重试时，排除与当前标题高度相似的命中。\r\n- 移除 Android 曲库设置里多余的「应用内浏览」手动按钮（保留无 DocumentsUI 车机的自动回退）。\r\n\r\n## 打包与发布链路\r\n\r\n- **Windows**：补齐 NSIS 安装包与 MSIX（Microsoft Store）打包链路；MSIX 仅包含自编译 FFmpeg 依赖（7 个 DLL 逐字节 SHA256 校验、二进制白名单），生成 `deps.json` 审计清单并提供 `verify-msix-deps.ps1` 独立复核。\r\n- **Android**：新增 `build-android.ps1` / `sign-android-apk.ps1`，签名产物持久化命名为 `TPlayer.apk`。\r\n- **CI**：新增 Release 版本信息自动同步链路；修复依赖合规检查、Linux 构建失败与 `license-checker` 因 `third_party` 目录缺失导致的失败。\r\n\r\n## 下载\r\n\r\n| 平台 | 文件 | 说明 |\r\n| --- | --- | --- |\r\n| Windows | `TPlayer_2.0.4_x64-setup.exe` | NSIS 安装包（x64） |\r\n| Microsoft Store | `TPlayer_2.0.4.0_x64.msix` | Store 提交用 MSIX 包 |\r\n| Android | `TPlayer.apk` | arm64-v8a / aarch64，已签名 |\r\n\r\n## 备注\r\n\r\n- 应用版本 `2.0.4`，MSIX 版本 `2.0.4.0`；Android `applicationId` 仍为 `com.tplayer`，可直接覆盖安装。\r\n- MSIX 使用自签名打包证书以满足包格式要求，提交 Store 后由微软重新签名。\r\n- 本次 NSIS 未启用自动升级签名（`createUpdaterArtifacts=false`），不提供 `.sig` / `latest.json`。\r\n",
+      "assets": [
+        {
+          "name": "TPlayer.apk",
+          "size": 49504889,
+          "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer.apk"
+        },
+        {
+          "name": "TPlayer_2.0.4.0_x64.msix",
+          "size": 17548776,
+          "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer_2.0.4.0_x64.msix"
+        },
+        {
+          "name": "TPlayer_2.0.4_x64-setup.exe",
+          "size": 14681758,
+          "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer_2.0.4_x64-setup.exe"
+        }
+      ],
+      "installer": {
+        "name": "TPlayer_2.0.4_x64-setup.exe",
+        "size": 14681758,
+        "url": "https://github.com/ChrisHcn1/TPlayer/releases/download/v2.0.4/TPlayer_2.0.4_x64-setup.exe"
+      }
+    },
     {
       "version": "2.0.3",
       "tag": "v2.0.3",
