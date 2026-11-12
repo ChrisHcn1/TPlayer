@@ -40,14 +40,21 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
-      - name: Build TPlayer.app / .dmg
+      # APPLE_* 必须整体不出现，连空字符串都不行：Tauri bundler 只要检测到
+      # 变量存在就会执行 security import 导入证书，空值会让 codesign 阶段失败。
+      - name: Build TPlayer.app / .dmg (unsigned)
+        if: ${{ !inputs.notarize }}
+        run: bash scripts/build-macos.sh
+
+      - name: Build TPlayer.app / .dmg (signed and notarized)
+        if: ${{ inputs.notarize }}
         run: bash scripts/build-macos.sh
         env:
-          APPLE_CERTIFICATE: ${{ inputs.notarize && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ inputs.notarize && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_ID: ${{ inputs.notarize && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ inputs.notarize && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ inputs.notarize && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
