@@ -11,12 +11,13 @@ name: Sync Release to Site
 #   4. workflow_dispatch    —— 手动补跑（Actions 页面点一下）
 #
 # 产出如何到达网站：
-#   - 快照提交进仓库后，jsDelivr 等 GitHub CDN 会自动同步（约 1 分钟），
-#     网站运行时直接从 CDN 拉取 → **不需要重新部署网站**；
+#   - 本仓库只保留 main 一个分支，且 main 即默认分支；快照直接提交到 main。
+#   - 网站从 jsDelivr 的 @main 快照读取，提交后主动 purge 缓存以免滞后；
+#     → **不需要重新部署网站**。
 #   - 仓库里的 site/releases.json 同时作为可追溯的版本数据源，
 #     也可在部署网站时一并上传（同源路径，命中即零延迟）。
 #
-# 注意：release 事件下 GITHUB_REF 是 tag，必须显式 checkout 默认分支，
+# 注意：release 事件下 GITHUB_REF 是 tag，必须显式 checkout main，
 #       否则会处于 detached HEAD 且无法 push。
 # =============================================================================
 
@@ -41,10 +42,12 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout default branch
+      - name: Checkout main
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          # 本仓库只保留 main，且 release 事件下 GITHUB_REF 是 tag，
+          # 必须显式指定分支，否则处于 detached HEAD 无法 push。
+          ref: main
           fetch-depth: 1
 
       - name: Setup Node.js
@@ -57,43 +60,19 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/sync-release.mjs --out site/releases.json
 
-      # 快照内容先存到工作树外：切分支后文件会被 checkout 覆盖，需要复用同一份结果。
-      - name: Stash generated snapshot
-        run: cp site/releases.json "$RUNNER_TEMP/releases.json"
-
-      - name: Commit snapshot to default branch if changed
+      - name: Commit snapshot if changed
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           if git diff --quiet -- site/releases.json; then
-            echo '默认分支快照无变化。'
-          else
-            git add site/releases.json
-            git commit -m 'chore(site): 同步 GitHub Release 版本信息'
-            git push
-          fi
-
-      # 网站 index.html 的 CDN 固定读 @main，而仓库默认分支是 tplayer-next。
-      # 若只提交到默认分支，网站会一直停在上一版（v2.0.4 就漏过一次）。
-      # 因此额外把同一份快照同步到 main，保证每次发版网站都能拿到最新版本。
-      - name: Sync snapshot to main (website CDN reads @main)
-        run: |
-          if [ "${{ github.event.repository.default_branch }}" = "main" ]; then
-            echo '默认分支即 main，无需额外同步。'
+            echo '快照无变化，无需提交。'
             exit 0
           fi
-          git fetch origin main
-          git checkout -B main origin/main
-          cp "$RUNNER_TEMP/releases.json" site/releases.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if git diff --quiet -- site/releases.json; then
-            echo 'main 快照已是最新。'
-            exit 0
-          fi
           git add site/releases.json
-          git commit -m 'chore(site): 同步 GitHub Release 版本信息到 main'
+          git commit -m 'chore(site): 同步 GitHub Release 版本信息'
           git push origin main
 
-          # jsDelivr 会缓存分支文件，主动刷新以免网站最长滞后一天。
-          curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/site/releases.json" || true
+      # jsDelivr 会缓存分支文件，主动刷新以免网站最长滞后一天。
+      - name: Purge website CDN cache
+        if: always()
+        run: curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/site/releases.json" || true
