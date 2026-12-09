@@ -1,0 +1,11 @@
+/* 悬浮歌词独立透明窗口：body 必须透明才能露出桌面；
+   窗口置顶 + 无边框由 Rust 端设置。原内联 <style> 触发 Vite 6
+   html-inline-proxy 在多入口构建下的已知缺陷，故外置为独立样式表。 */
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}

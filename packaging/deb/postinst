@@ -1,0 +1,181 @@
+#!/bin/sh
+# postinst — TPlayer（Debian 原生打包）
+#
+# 安装后处理逻辑：
+#   1) 刷新桌面数据库 / MIME 数据库 / 图标缓存 / man 索引；
+#   2) 为现有桌面用户直接创建「桌面快捷方式」并标记为可信，装完即可双击启动；
+#      应用菜单项来自 $PREFIX/share/applications/tplayer.desktop（系统级，已注册；
+#      文件名与 Wayland app_id 一致，Dock 图标靠它匹配）；
+#   3) 完整性自检：二进制存在且可执行、为 ELF、架构与包声明一致；
+#   4) 自检失败仅告警，不阻断安装（无头环境/交叉架构场景仍应允许装上新包）。
+#
+# 桌面快捷方式约定：
+#   - 文件名固定 TPlayer.desktop，内容带 X-TPlayer-DebShortcut=1 标记；
+#   - 仅覆盖/删除「带本包标记」的文件，绝不改动用户自己创建的同名启动器；
+#   - 以目标用户身份执行 gio set metadata::trusted，避免 GNOME 首次双击弹
+#     「未信任的应用程序启动器」；无图形会话时静默跳过（首次会询问一次）。
+set -e
+
+PREFIX=@PREFIX@
+BIN=@BIN_NAME@
+PKG=@PACKAGE@
+PKG_ARCH=@ARCHITECTURE@
+LIB_BIN_DIR=@LIB_DIR@/bin
+
+SHORTCUT_NAME=TPlayer.desktop
+SHORTCUT_MARK='X-TPlayer-DebShortcut=1'
+
+refresh_caches() {
+  command -v update-desktop-database >/dev/null 2>&1 && \
+    update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true
+  command -v update-mime-database >/dev/null 2>&1 && \
+    update-mime-database "$PREFIX/share/mime" >/dev/null 2>&1 || true
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+    gtk-update-icon-cache -q -t -f "$PREFIX/share/icons/hicolor" 2>/dev/null || true
+  # man 索引刷新命令在 Debian/Ubuntu 上是 mandb（update-man-db 不存在，旧写法恒为 no-op）
+  command -v mandb >/dev/null 2>&1 && \
+    mandb -q >/dev/null 2>&1 || true
+}
+
+# 生成桌面快捷方式。下面 heredoc 中的 @占位符@ 在打包时已由 render() 替换，
+# 运行时用单引号 heredoc 防止 shell 二次展开。
+write_shortcut() {
+  dest=$1 uid=$2 gid=$3
+  # 已存在但不是本包创建的（用户自己的同名文件）：保持原样
+  if [ -f "$dest" ] && ! grep -q "^$SHORTCUT_MARK" "$dest" 2>/dev/null; then
+    return 0
+  fi
+  if ! cat > "$dest" <<'EOF'
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=TPlayer
+Name[zh_CN]=TPlayer 音乐播放器
+Comment=本地优先的桌面音乐播放器
+Exec=@PREFIX@/bin/@BIN_NAME@ %U
+Icon=@PREFIX@/share/icons/hicolor/256x256/apps/tplayer.png
+Terminal=false
+StartupNotify=true
+StartupWMClass=@WM_CLASS@
+Categories=AudioVideo;Audio;Player;Music;
+X-TPlayer-DebShortcut=1
+EOF
+  then
+    return 1   # 目录不可写等异常情况：仅跳过该用户，绝不中断安装
+  fi
+  chown "$uid:$gid" "$dest" 2>/dev/null || true
+  chmod 0755 "$dest" 2>/dev/null || true
+}
+
+# 定位用户真实的 XDG 桌面目录（中文系统通常是 ~/桌面）
+desktop_dir_for() {
+  user=$1 home=$2 d=
+  if command -v runuser >/dev/null 2>&1 && command -v xdg-user-dir >/dev/null 2>&1; then
+    d=$(runuser -u "$user" -- env HOME="$home" xdg-user-dir DESKTOP 2>/dev/null || true)
+  fi
+  case "$d" in
+    /*) [ -d "$d" ] && { printf '%s' "$d"; return 0; } ;;
+  esac
+  for cand in "$home/Desktop" "$home/桌面"; do
+    [ -d "$cand" ] && { printf '%s' "$cand"; return 0; }
+  done
+  printf '%s' "$home/Desktop"
+}
+
+# GNOME 桌面图标要求 metadata::trusted=true 才能直接双击启动
+mark_trusted() {
+  user=$1 uid=$2 dest=$3
+  command -v gio >/dev/null 2>&1 || return 0
+  # 当前进程已是目标用户（如本机自测/用户态调用）：直接用现有会话总线
+  if [ "$(id -u)" -eq "$uid" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    gio set "$dest" metadata::trusted true >/dev/null 2>&1 || true
+    return 0
+  fi
+  # dpkg 安装时是 root：切到目标用户，并显式指向该用户的会话总线
+  [ -S "/run/user/$uid/bus" ] || return 0
+  command -v runuser >/dev/null 2>&1 || return 0
+  runuser -u "$user" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    gio set "$dest" metadata::trusted true >/dev/null 2>&1 || true
+}
+
+create_desktop_shortcuts() {
+  [ "$PREFIX" = "/usr" ] || return 0
+  if command -v getent >/dev/null 2>&1; then
+    passwd_db=$(getent passwd)
+  else
+    passwd_db=$(cat /etc/passwd)
+  fi
+  printf '%s\n' "$passwd_db" | while IFS=: read -r u _ uid gid _ home _; do
+    case "$uid" in ''|*[!0-9]*) continue ;; esac
+    [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] || continue
+    [ -d "$home" ] || continue
+    dir=$(desktop_dir_for "$u" "$home")
+    mkdir -p "$dir" 2>/dev/null || continue
+    chown "$uid:$gid" "$dir" 2>/dev/null || true
+    dest="$dir/$SHORTCUT_NAME"
+    write_shortcut "$dest" "$uid" "$gid" || true
+    mark_trusted "$u" "$uid" "$dest"
+  done || true
+  # 之后新建的用户：从 skel 模板继承（useradd 复制时会自动改属主）
+  if [ -d /etc/skel ] && mkdir -p /etc/skel/Desktop 2>/dev/null; then
+    write_shortcut "/etc/skel/Desktop/$SHORTCUT_NAME" 0 0 || true
+  fi
+}
+
+case "$1" in
+  configure)
+    create_desktop_shortcuts
+    ;;
+  triggered)
+    : # 其它包更新了 MIME / 图标 / applications 目录（见 DEBIAN/triggers）
+    ;;
+  abort-upgrade|abort-remove|abort-deconfigure)
+    : # 升级/卸载中止：无需回滚
+    ;;
+esac
+
+refresh_caches
+
+# ---------------------------------------------------------------- 完整性自检
+status=0
+if [ ! -x "$PREFIX/bin/$BIN" ]; then
+  echo "$PKG: 警告：未找到可执行文件 $PREFIX/bin/$BIN" >&2
+  status=1
+elif command -v file >/dev/null 2>&1; then
+  desc=$(file -b "$PREFIX/bin/$BIN" 2>/dev/null || true)
+  case "$desc" in
+    *ELF*)
+      case "$PKG_ARCH" in
+        amd64) want="x86-64" ;;
+        arm64) want="ARM aarch64" ;;
+        *)     want="" ;;
+      esac
+      if [ -n "$want" ]; then
+        case "$desc" in
+          *"$want"*) : ;;
+          *) echo "$PKG: 警告：二进制架构（$desc）与包架构（$PKG_ARCH）不符" >&2; status=1 ;;
+        esac
+      fi
+      ;;
+    *)
+      echo "$PKG: 警告：$PREFIX/bin/$BIN 不是 ELF 可执行文件（$desc）" >&2
+      status=1
+      ;;
+  esac
+fi
+
+# 内置 FFmpeg 工具的可执行性（未随包分发时目录不存在，自动跳过）
+if [ -d "$LIB_BIN_DIR" ]; then
+  for tool in ffmpeg ffprobe; do
+    if [ -e "$LIB_BIN_DIR/$tool" ] && [ ! -x "$LIB_BIN_DIR/$tool" ]; then
+      echo "$PKG: 警告：$LIB_BIN_DIR/$tool 不可执行" >&2
+      status=1
+    fi
+  done
+fi
+
+if [ "$status" -eq 0 ]; then
+  echo "$PKG: 安装完成。双击桌面上的 TPlayer 图标，或从应用菜单启动。"
+fi
+
+exit 0

@@ -1,0 +1,38 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: tplayer
+Upstream-Contact: TPlayer Contributors <noreply@tplayer.local>
+Source: @HOMEPAGE@
+
+Files: *
+Copyright: 2024-2026 TPlayer Contributors
+License: ISC
+ Permission to use, copy, modify, and/or distribute this software for any
+ purpose with or without fee is hereby granted, provided that the above
+ copyright notice and this permission notice appear in all copies.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+License: ISC
+ See above.
+
+Files: usr/bin/tplayer (statically linked FFmpeg libraries)
+Copyright: 2000-2026 FFmpeg developers
+License: LGPL-2.1-or-later
+ 本包将自编译的 FFmpeg 8.0.3 静态链接进 /usr/bin/tplayer，用于进程内解码
+ APE/FLAC/ALAC/WavPack/TTA/TAK/DTS/DSD(DSF/DFF)/DST 等无损与高清音频格式，
+ 以及 CUE / SACD ISO 分轨播放。构建配置为「--disable-everything + 仅启用播放
+ 所需的解码器/解复用器」，未启用 --enable-gpl / --enable-version3 /
+ --enable-nonfree，因此按 LGPL 2.1 或更高版本分发。包内不含任何
+ ffmpeg / ffprobe / sacd_extract 可执行程序。
+ .
+ 源码：https://ffmpeg.org/download.html 或 https://github.com/FFmpeg/FFmpeg
+ （tag n8.0.3）。本仓库 scripts/build-ffmpeg-linux.sh 可完整复现该静态库，
+ 用户可用自行编译的同版本库重新链接（LGPL 静态链接的重新链接要求）。
+ On Debian systems, the complete text of the GNU Lesser General Public License
+ version 2.1 can be found in "/usr/share/common-licenses/LGPL-2.1".

@@ -1,0 +1,4 @@
+# 曾把 bin/*.exe 标记为 LFS，但 Gitee / 部分免费 Git 托管不支持 LFS，
+# 而这三个 exe 单体 < 60MB（ffmpeg / ffprobe / sacd_extract），直接当普通 blob 入库完全可行。
+# 如需重新启用 LFS，在付费版 Gitee / GitHub 上取消注释即可：
+# bin/*.exe filter=lfs diff=lfs merge=lfs -text

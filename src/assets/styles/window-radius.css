@@ -1,0 +1,32 @@
+/* ==========================================================================
+   窗口化圆角（仅桌面端）
+   --------------------------------------------------------------------------
+   生效条件：`<html data-window-shape="normal">`，由 composables/useWindowShape.ts
+   按真实窗口状态写入。最大化 / 全屏（maximized / fullscreen）与移动端 / 车机
+   都没有该属性 → 本表全部规则不命中，界面与现状像素级一致。
+
+   为什么逐个表层加圆角而不是只裁外壳：窗口常驻 transparent:true + decorations:false，
+   而 `position: fixed` 的表层（底纹层、放大层、弹层遮罩）按**视口**定位，
+   不受 `.app-shell` 的 overflow / border-radius 裁剪；teleport 到 body 的弹层更在 #app 之外。
+   因此凡是铺满全窗且自带背景/遮罩的层都要自己圆角，否则四角仍被涂成直角。
+
+   body 同步透明：body 背景会传播到画布（canvas）并铺满整个视口，
+   不置透明则四角露出的是主题底色而非桌面，圆角看不出来。
+   ========================================================================== */
+
+html[data-window-shape='normal'] body {
+  background-color: transparent;
+}
+
+html[data-window-shape='normal'] .app-shell,
+html[data-window-shape='normal'] .app-backdrop,
+html[data-window-shape='normal'] .drag-overlay,
+html[data-window-shape='normal'] .now-overlay,
+html[data-window-shape='normal'] .penpot-lyrics,
+html[data-window-shape='normal'] .penpot-queue,
+html[data-window-shape='normal'] .modal-overlay,
+html[data-window-shape='normal'] .palette-overlay {
+  border-radius: var(--radius-lg);
+  /* 自身的 absolute 铺满子层（封面图、渐变遮罩）随父层一起裁切 */
+  overflow: hidden;
+}

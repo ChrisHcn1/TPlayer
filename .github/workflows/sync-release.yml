@@ -1,0 +1,78 @@
+name: Sync Release to Site
+
+# =============================================================================
+# 把 GitHub Release 的版本信息同步成网站可消费的 JSON 快照（site/releases.json）。
+#
+# 触发方式（四条，全部自动，无需人工干预）：
+#   1. release: published  —— 发版自动触发（主路径）
+#   2. workflow_run        —— Release 工作流跑完即触发（兜底：GitHub 偶发不派发
+#                            release 事件时仍能同步，保证不漏更新）
+#   3. schedule            —— 每日 03:23 UTC 巡检（防止 Release 被事后编辑 / 草稿迟发）
+#   4. workflow_dispatch    —— 手动补跑（Actions 页面点一下）
+#
+# 产出如何到达网站：
+#   - 本仓库只保留 main 一个分支，且 main 即默认分支；快照直接提交到 main。
+#   - 网站从 jsDelivr 的 @main 快照读取，提交后主动 purge 缓存以免滞后；
+#     → **不需要重新部署网站**。
+#   - 仓库里的 site/releases.json 同时作为可追溯的版本数据源，
+#     也可在部署网站时一并上传（同源路径，命中即零延迟）。
+#
+# 注意：release 事件下 GITHUB_REF 是 tag，必须显式 checkout main，
+#       否则会处于 detached HEAD 且无法 push。
+# =============================================================================
+
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ['Release']
+    types: [completed]
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          # 本仓库只保留 main，且 release 事件下 GITHUB_REF 是 tag，
+          # 必须显式指定分支，否则处于 detached HEAD 无法 push。
+          ref: main
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Sync release metadata
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/sync-release.mjs --out site/releases.json
+
+      - name: Commit snapshot if changed
+        run: |
+          if git diff --quiet -- site/releases.json; then
+            echo '快照无变化，无需提交。'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add site/releases.json
+          git commit -m 'chore(site): 同步 GitHub Release 版本信息'
+          git push origin main
+
+      # jsDelivr 会缓存分支文件，主动刷新以免网站最长滞后一天。
+      - name: Purge website CDN cache
+        if: always()
+        run: curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/site/releases.json" || true

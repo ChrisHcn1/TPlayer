@@ -1,0 +1,51 @@
+{
+  "format": "tplayer-skin-package",
+  "formatVersion": 1,
+  "package": "com.example.mint-paper",
+  "name": "Mint Paper",
+  "version": "1.0.0",
+  "author": "TPlayer",
+  "description": "薄荷纸完整皮肤：浅色薄荷描边按钮、下划线页签、封面浮动与柔和淡入、清爽滚动条。",
+  "homepage": "https://example.com/skins/mint-paper",
+  "license": "MIT",
+  "minAppVersion": "2.0.0",
+  "preview": "preview",
+  "tokens": {
+    "--color-bg-base": "#f3f7f4",
+    "--color-bg-surface": "#ffffff",
+    "--color-bg-elevated": "#eef3ef",
+    "--color-bg-sidebar": "#e7efe9",
+    "--color-border-subtle": "rgba(31,170,143,0.14)",
+    "--color-border": "#d3e2db",
+    "--color-border-strong": "#b9cfc5",
+    "--color-text-primary": "#1d2b27",
+    "--color-text-secondary": "#4f615a",
+    "--color-text-tertiary": "#81948c",
+    "--color-brand": "#1faa8f",
+    "--color-brand-solid": "#1a9580",
+    "--color-brand-hover": "#27bfa1",
+    "--color-brand-active": "#17806d",
+    "--color-on-brand": "#ffffff",
+    "--color-focus-ring": "#1faa8f",
+    "--radius-sm": "10px",
+    "--radius-md": "14px",
+    "--radius-lg": "18px",
+    "--shadow-elevation-1": "0 1px 2px rgba(20,40,33,0.10)",
+    "--shadow-elevation-2": "0 10px 26px rgba(20,40,33,0.12)"
+  },
+  "css": "/* 按钮：薄荷描边 + 悬浮填充 */\n.theme-option,\n.media-card,\n.track-row {\n  border-radius: 12px;\n  transition: background-color .2s ease, transform .12s ease, box-shadow .2s ease;\n}\n.theme-option {\n  background: var(--color-bg-surface);\n  border: 1px solid color-mix(in srgb, var(--color-brand) 35%, var(--color-border-strong));\n}\n.theme-option:hover { background: color-mix(in srgb, var(--color-brand) 10%, var(--color-bg-surface)); transform: translateY(-1px); }\n.theme-option--active { background: var(--color-brand); color: var(--color-on-brand); border-color: transparent; }\n.theme-option:active { transform: translateY(1px); }\n.media-card:hover, .track-row:hover { transform: translateY(-2px); box-shadow: 0 10px 24px -12px rgba(20,40,33,.25); }\n\n/* 页签：下划线药丸 */\n.mobile-nav__item { border-radius: 999px; transition: background-color .25s ease; }\n.mobile-nav__item--current {\n  background: color-mix(in srgb, var(--color-brand) 12%, transparent);\n  box-shadow: inset 0 -2px 0 0 var(--color-brand);\n}\n.mobile-nav__label { font-weight: 600; letter-spacing: .02em; }\n\n/* 页面：柔和淡入 */\n.view, .panel { animation: mp-fade .3s ease both; }\n\n/* 播放器封面：圆角 + 薄荷柔光 + 缓慢浮动 + 资源背景 */\n.now-playing__cover,\n.player-mobile__cover {\n  background-image: url(bg);\n  background-size: cover;\n  border-radius: 18px;\n  box-shadow: 0 0 0 1px var(--color-border-strong), 0 12px 28px -12px color-mix(in srgb, var(--color-brand) 40%, transparent);\n}\n.now-playing__cover-img,\n.player-mobile__cover-img { border-radius: 18px; animation: mp-float 6s ease-in-out infinite; }\n\n/* 滚动条 / 选区 */\n* { scrollbar-color: color-mix(in srgb, var(--color-brand) 40%, transparent) transparent; }\n*::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--color-brand) 35%, transparent); border-radius: 999px; }\n::selection { background: color-mix(in srgb, var(--color-brand) 30%, transparent); }\n\n@keyframes mp-fade { from { opacity: 0; } to { opacity: 1; } }\n@keyframes mp-float { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-6px); } }",
+  "resources": [
+    {
+      "name": "preview",
+      "path": "preview.svg",
+      "mediaType": "image/svg+xml",
+      "dataUri": "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='320'%20height='180'%3E%3Crect%20width='320'%20height='180'%20fill='rgb(243,247,244)'/%3E%3Ccircle%20cx='160'%20cy='82'%20r='54'%20fill='rgb(31,170,143)'/%3E%3Ctext%20x='160'%20y='168'%20fill='rgb(29,43,39)'%20font-family='sans-serif'%20font-size='14'%20text-anchor='middle'%3EMint%20Paper%3C/text%3E%3C/svg%3E"
+    },
+    {
+      "name": "bg",
+      "path": "assets/bg.svg",
+      "mediaType": "image/svg+xml",
+      "dataUri": "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='80'%20height='80'%3E%3Cdefs%3E%3CradialGradient%20id='g'%3E%3Cstop%20offset='0'%20stop-color='rgb(31,170,143)'/%3E%3Cstop%20offset='1'%20stop-color='rgb(243,247,244)'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect%20width='80'%20height='80'%20fill='url(%23g)'/%3E%3C/svg%3E"
+    }
+  ]
+}

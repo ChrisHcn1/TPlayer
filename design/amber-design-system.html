@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TPlayer 琥珀金设计系统 · 交付包 v1.0</title>
+<style>
+/* ============ 设计 Token（与 src/assets/styles/theme.css + src/skins/amber.ts 同源） ============ */
+:root, html[data-theme='dark'] {
+  --bg-base: #121417;
+  --bg-surface: #1A1C20;
+  --bg-elevated: #23262B;
+  --border-subtle: #2E3238;
+  --text-primary: #F2F3F5;
+  --text-secondary: #A8ADB5;
+  --text-tertiary: #6F757E;
+  --gold: #D8A23A;
+  --gold-solid: #E09E32;
+  --gold-hover: #F4BD66;
+  --gold-active: #D29427;
+  --gold-subtle: rgba(240,178,84,.16);
+  --gold-glow: rgba(240,178,84,.10);
+  --on-brand: #221A08;
+  --dsd-bg: #F0B254;
+  --dsd-fg: #221A08;
+  --info: #4C8BF5;
+  --success: #4CAF50;
+  --warning: #FFB74D;
+  --danger: #E57373;
+}
+html[data-theme='light'] {
+  --bg-base: #F5F5F7;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #ECECEF;
+  --border-subtle: #D9DBDF;
+  --text-primary: #1B1D21;
+  --text-secondary: #5A6068;
+  --text-tertiary: #9AA0A8;
+  --gold: #B97A10;
+  --gold-solid: #D29427;
+  --gold-hover: #A86E0C;
+  --gold-active: #96620A;
+  --gold-subtle: rgba(224,158,50,.14);
+  --gold-glow: rgba(224,158,50,.10);
+  --on-brand: #FFFFFF;
+  --dsd-bg: #E09E32;
+  --dsd-fg: #221A08;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  font-family: Inter, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  background: var(--bg-base); color: var(--text-primary);
+  font-size: 14px; line-height: 1.43;
+  transition: background .25s ease, color .25s ease;
+}
+.wrap { max-width: 1180px; margin: 0 auto; padding: 32px 24px 80px; }
+header.hero { padding: 48px 0 24px; }
+h1 { font-size: 28px; font-weight: 700; }
+h1 .gold { color: var(--gold); }
+.sub { color: var(--text-secondary); margin-top: 8px; }
+.meta { display:flex; gap:8px; flex-wrap:wrap; margin-top:16px; }
+.pill { padding:4px 12px; border:1px solid var(--border-subtle); border-radius:999px; font-size:12px; color:var(--text-secondary); }
+h2 { font-size: 20px; font-weight: 700; margin: 48px 0 6px; padding-top: 24px; border-top: 1px solid var(--border-subtle); }
+h2 .idx { color: var(--gold); margin-right: 8px; }
+.desc { color: var(--text-secondary); font-size: 13px; margin-bottom: 16px; }
+.card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 12px; padding: 20px; }
+.grid { display:grid; gap:12px; }
+.note { font-size:12px; color:var(--text-tertiary); margin-top:10px; }
+code { background: var(--bg-elevated); padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+pre { background: var(--bg-elevated); border-radius: 8px; padding: 14px; overflow-x:auto; font-size:12px; line-height:1.5; color: var(--text-secondary); }
+table { width:100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border-subtle); vertical-align: top; }
+th { color: var(--text-tertiary); font-weight: 600; font-size: 12px; }
+.demo-toggle { position:fixed; top:16px; right:16px; z-index:99; }
+
+/* ============ 组件：按钮 ============ */
+.btn { display:inline-flex; align-items:center; gap:8px; height:40px; padding:0 20px; border:0; border-radius:999px; font:inherit; font-size:14px; font-weight:600; cursor:pointer; transition: background-color .18s ease, color .18s ease, transform .1s ease; }
+.btn-primary { background: var(--gold-solid); color: var(--on-brand); }
+.btn-primary:hover { background: var(--gold-hover); }
+.btn-primary:active { background: var(--gold-active); transform: scale(.97); }
+.btn-primary:disabled { opacity:.45; cursor:not-allowed; }
+.btn-ghost { background:transparent; color:var(--text-primary); border:1px solid var(--border-subtle); }
+.btn-ghost:hover { background: var(--bg-elevated); }
+.btn-sm { height:32px; padding:0 14px; font-size:13px; }
+
+/* ============ 组件：芯片 / 徽标 ============ */
+.chip { display:inline-flex; align-items:center; gap:8px; height:32px; padding:0 14px; border-radius:999px; font-size:13px; color:var(--text-secondary); background:var(--bg-elevated); border:1px solid var(--border-subtle); cursor:pointer; transition: all .18s ease; }
+.chip:hover { color:var(--text-primary); }
+.chip.on { background: var(--gold-solid); color: var(--on-brand); border-color: transparent; font-weight:600; }
+.chip .n { font-size:11px; opacity:.75; }
+.badge { display:inline-flex; align-items:center; padding:0 8px; height:20px; border-radius:4px; font-size:11px; }
+.badge-dsd { background: var(--dsd-bg); color: var(--dsd-fg); font-weight:600; }
+.badge-flac { color: var(--text-secondary); border:1px solid var(--border-subtle); }
+
+/* ============ 组件：曲目行 ============ */
+.trow { display:grid; grid-template-columns: 40px 40px minmax(0,3fr) minmax(0,2fr) minmax(0,2fr) 76px 64px 40px; align-items:center; gap:0; padding:0 8px; height:48px; border-radius:8px; cursor:pointer; }
+.trow:hover { background: var(--bg-elevated); }
+.trow.current { background: var(--gold-subtle); box-shadow: inset 3px 0 0 var(--gold); }
+.trow .tt { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.trow.current .tt { color: var(--gold); font-weight:600; }
+.trow .ta { font-size:13px; color:var(--text-secondary); }
+.eq { display:inline-flex; gap:2px; align-items:flex-end; height:12px; }
+.eq i { width:3px; background:var(--gold); border-radius:1px; animation:eq 1s ease-in-out infinite; }
+.eq i:nth-child(2){ animation-delay:.2s } .eq i:nth-child(3){ animation-delay:.4s }
+@keyframes eq { 0%,100%{height:4px} 50%{height:12px} }
+
+/* ============ 组件：播放条 ============ */
+.pbar { display:flex; align-items:center; gap:16px; background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:12px; padding:10px 16px; }
+.pbar .cover { width:44px; height:44px; border-radius:8px; background:var(--bg-elevated); position:relative; }
+.pbar .cover::after { content:''; position:absolute; left:8px; bottom:8px; width:28px; height:3px; border-radius:2px; background:var(--gold); }
+.pbar .meta { flex:1; min-width:0; }
+.pbar .t1 { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.pbar .t2 { font-size:12px; color:var(--text-secondary); }
+.play { width:44px; height:44px; border-radius:50%; border:0; background:var(--gold-solid); color:var(--on-brand); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; font-size:16px; transition: transform .12s ease; }
+.play:hover { background: var(--gold-hover); }
+.play:active { transform: scale(.92); }
+.progress { height:4px; border-radius:2px; background:var(--border-subtle); position:relative; margin:8px 0 4px; }
+.progress .fill { position:absolute; inset:0 62% 0 0; border-radius:2px; background:var(--gold); }
+.progress .dot { position:absolute; top:50%; left:38%; width:10px; height:10px; border-radius:50%; background:var(--dsd-bg); transform:translate(-50%,-50%); }
+
+/* ============ 组件：正在播放卡片（移动端） ============ */
+.np { width:300px; margin:0 auto; padding:24px 20px; border-radius:24px; background:
+  radial-gradient(60% 38% at 18% 0%, var(--gold-glow), transparent 70%),
+  radial-gradient(52% 34% at 86% 10%, var(--gold-glow), transparent 72%),
+  var(--bg-base); border:1px solid var(--border-subtle); text-align:center; }
+.np .cover { width:min(220px,70%); aspect-ratio:1; margin:12px auto; border-radius:20px; background:var(--bg-elevated); box-shadow:0 18px 48px rgba(0,0,0,.45); }
+.np .t { font-size:18px; font-weight:600; }
+.np .a { font-size:13px; color:var(--text-secondary); margin-top:4px; }
+.tools { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:16px; }
+.tools .tool { display:flex; flex-direction:column; gap:3px; align-items:center; padding:8px 0; font-size:10px; color:var(--text-secondary); background:rgba(128,128,128,.12); border:1px solid var(--border-subtle); border-radius:14px; cursor:pointer; transition: all .15s ease; }
+.tools .tool:hover { border-color: var(--gold); color: var(--gold); }
+.tools .tool .ic { font-size:16px; }
+
+/* ============ 组件：弹窗 / Toast / 空态 ============ */
+.dialog { width:360px; background:var(--bg-surface); border:1px solid var(--border-subtle); border-radius:12px; padding:20px; box-shadow:0 24px 64px rgba(0,0,0,.4); }
+.dialog h3 { font-size:16px; margin-bottom:8px; }
+.dialog p { font-size:13px; color:var(--text-secondary); margin-bottom:16px; }
+.btn-danger { background: var(--danger); color:#fff; }
+.toast { display:inline-flex; align-items:center; gap:8px; height:44px; padding:0 16px; border-radius:8px; background:var(--bg-elevated); border:1px solid var(--gold); color:var(--gold); font-size:13px; animation: slideUp .3s cubic-bezier(.2,.8,.2,1); }
+@keyframes slideUp { from { transform:translateY(12px); opacity:0 } to { transform:none; opacity:1 } }
+.empty { text-align:center; padding:40px 24px; border:1px dashed var(--border-subtle); border-radius:12px; }
+.empty .plus { width:64px; height:64px; margin:0 auto 16px; border:1px solid var(--border-subtle); border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:24px; color:var(--text-tertiary); }
+.empty .et { font-weight:600; margin-bottom:6px; }
+.empty .ed { font-size:13px; color:var(--text-secondary); margin-bottom:16px; }
+
+/* ============ 动效 ============ */
+.mo { display:flex; gap:16px; flex-wrap:wrap; }
+.mo .box { width:120px; height:64px; display:flex; align-items:center; justify-content:center; background:var(--bg-elevated); border-radius:8px; font-size:12px; color:var(--text-secondary); }
+.mo .b1 { animation: slideUp .35s cubic-bezier(.2,.8,.2,1); }
+.mo .b2 { transition: background .18s ease; } .mo .b2:hover { background: var(--gold-subtle); }
+.mo .b3 { animation: pulse 1.6s ease-in-out infinite; } @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.6} }
+
+/* ============ 响应式 ============ */
+.vp { display:grid; grid-template-columns: repeat(3, 1fr); gap:12px; }
+.vp .vp-card { background:var(--bg-elevated); border-radius:8px; padding:14px; font-size:12px; color:var(--text-secondary); }
+.vp .vp-card b { display:block; color:var(--text-primary); margin-bottom:4px; }
+@media (max-width: 900px) { .vp { grid-template-columns: 1fr; } .grid.g3 { grid-template-columns: 1fr; } }
+@media (max-width: 600px) { .trow { grid-template-columns: minmax(0,1.5fr) minmax(0,1fr) 48px 40px; } .trow .hide-m { display:none; } }
+.g2 { grid-template-columns: 1fr 1fr; } .g3 { grid-template-columns: repeat(3, 1fr); }
+.sw { display:flex; align-items:center; gap:12px; padding:10px; border-radius:8px; }
+.sw i { width:40px; height:40px; border-radius:8px; flex:none; border:1px solid var(--border-subtle); }
+.sw .n { font-size:12px; color:var(--text-secondary); } .sw .n b { display:block; color:var(--text-primary); font-size:13px; }
+</style>
+</head>
+<body>
+<button class="btn btn-ghost demo-toggle" onclick="const h=document.documentElement;h.dataset.theme=h.dataset.theme==='dark'?'light':'dark'">◐ 主题切换</button>
+<div class="wrap">
+
+<header class="hero">
+  <h1>TPlayer <span class="gold">琥珀金</span>设计系统 <span style="font-size:14px;color:var(--text-tertiary)">Amber Design System v1.0</span></h1>
+  <p class="sub">专业音频机的琥珀金 + 深灰。一条铁律贯穿全局：<b style="color:var(--gold)">金色只用于「音质徽标」与「当前播放」</b>——这是 TPlayer 区别于普通播放器的核心视觉信号。</p>
+  <div class="meta">
+    <span class="pill">实验室开关 amber-ui · 默认关闭 · 原界面零影响</span>
+    <span class="pill">代码基座 src/skins/amber.ts</span>
+    <span class="pill">DSD 2.8MHz 徽标 = 唯一金色徽章</span>
+  </div>
+</header>
+
+<h2><span class="idx">01</span>色彩系统</h2>
+<p class="desc">三层灰阶承载信息层级，琥珀金只做强调。浅色主题下金色加深（#B97A10 系）保证对比度。</p>
+<div class="card grid g3">
+  <div>
+    <div class="sw"><i style="background:#121417"></i><div class="n"><b>bg-base #121417</b>页面底色（深灰）</div></div>
+    <div class="sw"><i style="background:#1A1C20"></i><div class="n"><b>bg-surface #1A1C20</b>卡片 / 播放条</div></div>
+    <div class="sw"><i style="background:#23262B"></i><div class="n"><b>bg-elevated #23262B</b>悬浮层 / 输入框</div></div>
+    <div class="sw"><i style="background:#2E3238"></i><div class="n"><b>border #2E3238</b>描边 / 分割线</div></div>
+  </div>
+  <div>
+    <div class="sw"><i style="background:#D8A23A"></i><div class="n"><b>gold #D8A23A</b>主强调 · 进度 / 激活态</div></div>
+    <div class="sw"><i style="background:#E09E32"></i><div class="n"><b>gold-solid #E09E32</b>实心按钮 / 大播放键</div></div>
+    <div class="sw"><i style="background:#F0B254"></i><div class="n"><b>dsd-gold #F0B254</b>DSD 徽标专用（--q-dsd-bg）</div></div>
+    <div class="sw"><i style="background:#221A08"></i><div class="n"><b>on-brand #221A08</b>金色底上的文字</div></div>
+  </div>
+  <div>
+    <div class="sw"><i style="background:#F2F3F5"></i><div class="n"><b>text-primary</b>标题 / 曲目名</div></div>
+    <div class="sw"><i style="background:#A8ADB5"></i><div class="n"><b>text-secondary</b>艺术家 / 说明</div></div>
+    <div class="sw"><i style="background:#6F757E"></i><div class="n"><b>text-tertiary</b>时长 / 占位</div></div>
+    <div class="sw"><i style="background:#E57373"></i><div class="n"><b>danger</b>删除 / 错误（success #4CAF50 · warning #FFB74D · info #4C8BF5）</div></div>
+  </div>
+</div>
+<p class="note">CSS 变量：开启 amber-ui 时由 <code>src/skins/amber.ts</code> 注入 <code>html[data-amber-ui]</code> 作用域；关闭开关时整段移除，恢复原蓝紫令牌。</p>
+
+<h2><span class="idx">02</span>字体层级</h2>
+<div class="card">
+  <div style="font-size:24px;font-weight:700">标题 Title · 24/32 · Bold</div>
+  <div style="font-size:16px;font-weight:600;margin-top:10px">区块标题 Section · 16/24 · SemiBold</div>
+  <div style="margin-top:10px">正文 Body · 14/20 · Regular —— 曲目列表、设置项说明</div>
+  <div style="font-size:12px;color:var(--text-secondary);margin-top:10px">辅助 Secondary · 12/16 —— 时间戳、格式标签</div>
+  <div style="font-size:11px;color:var(--text-tertiary);margin-top:10px">徽标 Micro · 11 —— DSD 2.8MHz · SHA256</div>
+  <p class="note">数字一律 <code>font-variant-numeric: tabular-nums</code>（时长 / 采样率 / 计数）。</p>
+</div>
+
+<h2><span class="idx">03</span>间距 / 圆角</h2>
+<div class="card grid g2">
+  <div>
+    <p class="desc">间距刻度 4 / 8 / 12 / 16 / 24 / 32：组件内 4–12 · 组件间 16–24 · 区块间 32。</p>
+    <pre>--space-1: 4px   --space-2: 8px
+--space-3: 12px --space-4: 16px
+--space-5: 24px --space-6: 32px</pre>
+  </div>
+  <div>
+    <p class="desc">圆角：chip 999 · 徽标 4 · 卡片 12–16 · 播放页封面 20 · 全屏播放页容器 24。</p>
+    <div style="display:flex;gap:10px;align-items:flex-end">
+      <div style="width:56px;height:40px;background:var(--bg-elevated);border-radius:4px"></div>
+      <div style="width:56px;height:40px;background:var(--bg-elevated);border-radius:12px"></div>
+      <div style="width:56px;height:40px;background:var(--bg-elevated);border-radius:16px"></div>
+      <div style="width:96px;height:40px;background:var(--bg-elevated);border-radius:999px;border:1px solid var(--gold)"></div>
+    </div>
+  </div>
+</div>
+
+<h2><span class="idx">04</span>核心组件（可交互预览：直接悬停 / 点击）</h2>
+<div class="card grid g2">
+  <div>
+    <p class="desc">按钮 Buttons</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <button class="btn btn-primary">播放全部</button>
+      <button class="btn btn-primary" disabled>禁用态</button>
+      <button class="btn btn-ghost">次要按钮</button>
+      <button class="play">▶</button>
+    </div>
+    <p class="note">触屏端热区 ≥48px；大播放键 74px（移动播放页）/ 44px（迷你条）。</p>
+  </div>
+  <div>
+    <p class="desc">格式筛选芯片 FilterChips（点击体验单选过滤）</p>
+    <div id="chips" style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="chip on">全部 <span class="n">1284</span></button>
+      <button class="chip">DSD <span class="n">86</span></button>
+      <button class="chip">FLAC <span class="n">412</span></button>
+      <button class="chip">MP3 <span class="n">388</span></button>
+      <button class="chip">收藏 <span class="n">96</span></button>
+    </div>
+    <p class="note">激活芯片 = 品牌金实心；计数按全库统计不随关键词变化；状态与 URL <code>?format=</code> 双向同步。</p>
+  </div>
+</div>
+
+<h2><span class="idx">05</span>曲目行 TrackRow（含格式列）</h2>
+<div class="card">
+  <div class="trow current">
+    <span class="hide-m">✓</span><span>1</span>
+    <span class="tt">Wildflower <span class="eq"><i></i><i></i><i></i></span></span>
+    <span class="ta hide-m">林俊杰</span>
+    <span class="ta hide-m">幸存者 · Said</span>
+    <span><span class="badge badge-dsd">DSD</span></span>
+    <span style="font-size:12px;color:var(--text-tertiary)">4:36</span>
+    <span style="color:var(--text-tertiary)">⋯</span>
+  </div>
+  <div class="trow">
+    <span class="hide-m">✓</span><span>2</span>
+    <span class="tt">只对你说</span>
+    <span class="ta hide-m">林俊杰</span>
+    <span class="ta hide-m">曹操</span>
+    <span><span class="badge badge-flac">FLAC</span></span>
+    <span style="font-size:12px;color:var(--text-tertiary)">3:58</span>
+    <span style="color:var(--text-tertiary)">⋯</span>
+  </div>
+  <div class="trow">
+    <span class="hide-m">✓</span><span>3</span>
+    <span class="tt">一千年以后</span>
+    <span class="ta hide-m">林俊杰</span>
+    <span class="ta hide-m">曹操</span>
+    <span><span class="badge badge-flac">MP3</span></span>
+    <span style="font-size:12px;color:var(--text-tertiary)">4:44</span>
+    <span style="color:var(--text-tertiary)">⋯</span>
+  </div>
+  <p class="note">网格 <code>40/40/3fr/2fr/2fr/76/64/40</code>；当前播放行 = <code>brand-subtle</code> 底 + 左缘 3px 金条 + 金色标题 + 均衡器；≤720px 隐藏格式列与艺术家/专辑列。</p>
+</div>
+
+<h2><span class="idx">06</span>播放条 PlaybackBar</h2>
+<div class="card">
+  <div class="pbar">
+    <div class="cover"></div>
+    <div class="meta">
+      <div class="t1">Wildflower — SACD 快门瞬间</div>
+      <div class="t2">林俊杰 · 幸存者 · <span class="badge badge-dsd" style="height:16px;font-size:9px">DSD 2.8MHz</span></div>
+    </div>
+    <button class="play" onclick="this.textContent=this.textContent==='▶'?'⏸':'▶'">⏸</button>
+    <div style="width:280px">
+      <div class="progress"><div class="fill"></div><div class="dot"></div></div>
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-tertiary)"><span>1:24</span><span>4:36</span></div>
+    </div>
+    <span style="font-size:12px;color:var(--text-secondary)">桌面歌词</span>
+    <div style="width:40px;height:22px;border-radius:999px;background:var(--gold-solid);position:relative"><span style="position:absolute;left:22px;top:3px;width:16px;height:16px;border-radius:50%;background:var(--on-brand)"></span></div>
+    <span style="font-size:12px;color:var(--text-secondary)">队列</span>
+  </div>
+  <p class="note">进度条刷新只触发合成层重绘（车机弱 GPU 约束）；桌面歌词开关为播放条一级入口，开启即浮窗置顶。</p>
+</div>
+
+<h2><span class="idx">07</span>正在播放卡片 NowPlaying（移动端）</h2>
+<div class="card" style="display:flex;gap:24px;flex-wrap:wrap;justify-content:center">
+  <div class="np">
+    <div class="cover"></div>
+    <div class="t">Wildflower</div>
+    <div class="a">林俊杰 · 幸存者</div>
+    <div style="margin-top:8px"><span class="badge badge-dsd">DSD</span> <span class="badge badge-flac" style="border-color:var(--dsd-bg);color:var(--dsd-bg)">2.8MHz</span></div>
+    <div class="progress" style="margin-top:16px"><div class="fill" style="inset:0 72% 0 0"></div><div class="dot" style="left:28%"></div></div>
+    <div style="display:flex;justify-content:center;gap:14px;align-items:center;margin-top:12px">
+      <span>🔁</span><span>⏮</span><button class="play" style="width:64px;height:64px;font-size:22px">⏸</button><span>⏭</span><span>ⓘ</span>
+    </div>
+    <div class="tools">
+      <div class="tool"><span class="ic">♪</span><span>歌词</span></div>
+      <div class="tool"><span class="ic">≡</span><span>队列</span></div>
+      <div class="tool"><span class="ic">◷</span><span>定时</span></div>
+      <div class="tool"><span class="ic">⇅</span><span>倍速</span></div>
+      <div class="tool"><span class="ic">↔</span><span>AB</span></div>
+      <div class="tool"><span class="ic">🔊</span><span>音量</span></div>
+      <div class="tool"><span class="ic">∓</span><span>均衡器</span></div>
+      <div class="tool"><span class="ic">⛓</span><span>信号链</span></div>
+    </div>
+  </div>
+  <div style="max-width:420px">
+    <p class="desc">结构规范</p>
+    <table>
+      <tr><th>区块</th><th>规格</th></tr>
+      <tr><td>背景</td><td>深灰底 + 双 radial 淡金辉光（--amber-glow），独立合成层</td></tr>
+      <tr><td>封面卡</td><td>min(64vw, 38vh, 340px) · 圆角 20 · 阴影 · 双击放大</td></tr>
+      <tr><td>徽标行</td><td>格式 chip（DSD 金）+ AudioQualityBadge 采样率</td></tr>
+      <tr><td>播放键</td><td>74px 金色圆钮，按下 scale(.95)</td></tr>
+      <tr><td>工具行</td><td>4 列网格 × 2 行，图标 + 文字标签，激活态金描边</td></tr>
+      <tr><td>手势</td><td>下滑关闭 · 左右滑切歌 · 控件起手不误判</td></tr>
+    </table>
+  </div>
+</div>
+
+<h2><span class="idx">08</span>弹窗 / Toast / 空态 / 表单</h2>
+<div class="card grid g3">
+  <div class="dialog">
+    <h3>删除歌单</h3>
+    <p>确定要删除歌单「通勤」吗？此操作不可撤销。</p>
+    <div style="display:flex;gap:10px"><button class="btn btn-danger btn-sm">删除</button><button class="btn btn-ghost btn-sm">取消</button></div>
+  </div>
+  <div style="display:flex;flex-direction:column;gap:14px;justify-content:center">
+    <div class="toast">✦ 已加入「通勤」歌单</div>
+    <div style="font-size:12px;color:var(--text-secondary)">Toast：右上 / 顶部居中，3s 自动消失，入场 slideUp 300ms；危险操作永远走确认弹窗而非 Toast 撤销。</div>
+  </div>
+  <div class="empty">
+    <div class="plus">＋</div>
+    <div class="et">曲库是空的</div>
+    <div class="ed">添加音乐文件夹后，曲目会自动出现在这里</div>
+    <button class="btn btn-primary btn-sm">添加文件夹</button>
+  </div>
+</div>
+
+<h2><span class="idx">09</span>交互说明（开发对接）</h2>
+<div class="card">
+  <table>
+    <tr><th>组件</th><th>交互逻辑</th><th>实现位置</th></tr>
+    <tr><td>格式筛选芯片</td><td>单选；点击 → <code>router.replace(?format=)</code> → 列表即时过滤；keepAlive 复用时 onActivated 重同步</td><td>SongsView.vue</td></tr>
+    <tr><td>格式列</td><td>仅展示不可排序；DSD 金 chip 由 <code>--q-dsd-bg/fg</code> 驱动；≤720px 隐藏</td><td>TrackRow / TrackListHeader</td></tr>
+    <tr><td>DSD 精选入口</td><td>侧栏「播放列表」组首项 → <code>/dsd</code> → redirect <code>/songs?format=dsd</code>；amber 关闭时路由守卫兜底回 /songs</td><td>router/index.ts</td></tr>
+    <tr><td>播放列表分组</td><td>DSD 精选 + 歌单 + 用户歌单直达；关闭开关时分组整体不渲染</td><td>useNavGroups.ts</td></tr>
+    <tr><td>桌面歌词开关</td><td>播放条一级按钮；开 → 独立置顶浮窗（自带字号/置顶/隐藏）</td><td>PlayerBar.vue + floating-lyrics</td></tr>
+    <tr><td>触屏 4 tab</td><td>库 / 发现(/albums) / 搜索 / 设置；「更多」移至页头；迷你条金色播放键承接 FAB 职能</td><td>TouchShell.vue</td></tr>
+    <tr><td>主页卡片</td><td>分类卡片网格（DSD 精选 / 歌单 / 专辑 / 搜索…）替代横向快捷条</td><td>TouchHomeAmber.vue</td></tr>
+    <tr><td>卡片播放页</td><td>下滑关闭 / 左右滑切歌；工具行打开内联面板或右面板；返回键先收起面板再关页</td><td>TouchNowPlayingAmber.vue</td></tr>
+    <tr><td>双栏右栏</td><td>≥1080px 常驻「正在播放」，窄屏 / 右面板打开时折叠让位；播放控制不丢失（播放条常驻）</td><td>App.vue</td></tr>
+    <tr><td>开关切换</td><td>实验室 amber-ui 开 → watch 即时注入/移除 <code>data-amber-ui</code> 样式与结构分支，全程无刷新</td><td>App.vue + skins/amber.ts</td></tr>
+  </table>
+</div>
+
+<h2><span class="idx">10</span>动效标准</h2>
+<div class="card mo">
+  <div class="box b1">入场 300ms<br>cubic-bezier(.2,.8,.2,1)</div>
+  <div class="box b2">悬停过渡 180ms</div>
+  <div class="box b3">播放中脉冲 1.6s</div>
+  <div class="box" style="border:1px solid var(--gold);color:var(--gold)">进度 = 合成层<br>禁止 font-size 过渡</div>
+</div>
+<p class="note">性能红线（车机）：封面 / 辉光背景 / 歌词列表 <code>translateZ(0)</code> 独立合成层；封面 <code>decoding="async"</code>；任何高频刷新元素不得触发 layout。</p>
+
+<h2><span class="idx">11</span>多端适配</h2>
+<div class="vp">
+  <div class="vp-card"><b>桌面 ≥1080px</b>五区网格 + 第四列「正在播放」右栏（minmax(280px,28%)）；右面板打开时右栏让位；侧栏含播放列表分组。</div>
+  <div class="vp-card"><b>平板 720–1079px</b>右栏折叠（v-if 移除，不占列）；播放控制由常驻播放条承载；触屏外壳 ≥720px 自带分栏侧板。</div>
+  <div class="vp-card"><b>手机 &lt;720px</b>列表隐藏格式列 / 勾选列；触屏外壳 4 tab + 主页卡片网格（&lt;360px 时 3 列）；热区 ≥48px。</div>
+</div>
+<p class="note">验证结论：桌面 1805×912 / 平板 900 / 手机 600 三档已随本交付包样式验证（媒体查询与 grid 断点均为实现代码同款）。应用本体四端行为以实验室开关实测为准。</p>
+
+<h2><span class="idx">12</span>组件代码映射（可直接复用）</h2>
+<div class="card">
+  <table>
+    <tr><th>设计组件</th><th>Vue 实现（生产可复用）</th></tr>
+    <tr><td>PlaybackBar</td><td><code>src/components/player/PlayerBar.vue</code></td></tr>
+    <tr><td>FilterChips</td><td><code>src/views/SongsView.vue</code>（songs-chip）</td></tr>
+    <tr><td>SongList + 格式列</td><td><code>src/components/library/TrackList.vue / TrackRow.vue / TrackListHeader.vue</code></td></tr>
+    <tr><td>PlaylistSidebar</td><td><code>src/composables/useNavGroups.ts</code>（amber playlists 组）</td></tr>
+    <tr><td>QualityBadge</td><td><code>src/components/common/AudioQualityBadge.vue</code> + <code>services/audio-quality.ts</code></td></tr>
+    <tr><td>LyricPanel / NowPlayingSheet</td><td><code>src/components/touch/TouchNowPlayingAmber.vue</code> + TouchSidePanel</td></tr>
+    <tr><td>AlbumGrid（触屏主页）</td><td><code>src/components/touch/TouchHomeAmber.vue</code></td></tr>
+    <tr><td>TabBar（4 tab）</td><td><code>src/components/touch/TouchShell.vue</code>（nav--amber）</td></tr>
+    <tr><td>Design Tokens</td><td><code>src/skins/amber.ts</code>（applyAmberUi）</td></tr>
+  </table>
+  <p class="note">交付基座：实验室开关 <code>amber-ui</code>（默认关闭）= 独立实验环境，开发 / 调试 / 预览与生产界面完全隔离；Penpot 源文件「TPlayer 琥珀金设计系统」+ 导入源 <code>design/TPlayer-Amber-DesignSystem.svg</code>。</p>
+</div>
+
+</div>
+<script>
+// 筛选芯片单选交互演示
+document.getElementById('chips').addEventListener('click', (e) => {
+  const chip = e.target.closest('.chip'); if (!chip) return;
+  document.querySelectorAll('#chips .chip').forEach(c => c.classList.remove('on'));
+  chip.classList.add('on');
+});
+</script>
+</body>
+</html>

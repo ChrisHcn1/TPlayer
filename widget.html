@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <link rel="stylesheet" href="/src/boot-bg.css" />
+    <title>TPlayer</title>
+    <script>
+      /*
+       * 跟随应用主题：小组件是独立 WebView，不能沿用主窗口已经写好的 data-theme，
+       * 必须自己从同一个 localStorage 键读取，否则永远停在静态的深色上。
+       * 键命名与 index.html / src/constants.ts 的 THEME_STORAGE_KEY 保持一致。
+       */
+      (function () {
+        try {
+          var isLinuxDesktop =
+            typeof window !== 'undefined' &&
+            '__TAURI_INTERNALS__' in window &&
+            /X11|Linux/i.test(navigator.userAgent)
+          var THEME_KEY = (isLinuxDesktop ? 'tplayer' : 'tplayer-next') + '.theme'
+          var theme = localStorage.getItem(THEME_KEY)
+          if (theme !== 'light' && theme !== 'dark') {
+            theme = 'dark'
+          }
+          document.documentElement.setAttribute('data-theme', theme)
+          document.documentElement.style.setProperty(
+            '--boot-bg',
+            theme === 'light' ? '#f0f1f4' : '#0f1115'
+          )
+        } catch (e) {
+          /* localStorage 不可用时保留静态默认值 dark */
+        }
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/widget/main.ts"></script>
+  </body>
+</html>

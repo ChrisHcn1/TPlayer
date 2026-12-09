@@ -1,0 +1,51 @@
+{
+  "format": "tplayer-skin-package",
+  "formatVersion": 1,
+  "package": "com.example.sunset-glow",
+  "name": "Sunset Glow",
+  "version": "1.0.0",
+  "author": "TPlayer",
+  "description": "落日暖光完整皮肤：暖橙胶囊按钮、大写页签、封面旋转与入场动画、暖色滚动条。",
+  "homepage": "https://example.com/skins/sunset-glow",
+  "license": "MIT",
+  "minAppVersion": "2.0.0",
+  "preview": "preview",
+  "tokens": {
+    "--color-bg-base": "#1a1410",
+    "--color-bg-surface": "#241b14",
+    "--color-bg-elevated": "#2e231a",
+    "--color-bg-sidebar": "#150f0b",
+    "--color-border-subtle": "rgba(255,180,120,0.12)",
+    "--color-border": "#3a2a1e",
+    "--color-border-strong": "#4d3826",
+    "--color-text-primary": "#fbeee0",
+    "--color-text-secondary": "#d8c2ad",
+    "--color-text-tertiary": "#a8886c",
+    "--color-brand": "#ff8a4c",
+    "--color-brand-solid": "#ff7a36",
+    "--color-brand-hover": "#ffa468",
+    "--color-brand-active": "#e96a26",
+    "--color-on-brand": "#241405",
+    "--color-focus-ring": "#ff8a4c",
+    "--radius-sm": "10px",
+    "--radius-md": "14px",
+    "--radius-lg": "18px",
+    "--shadow-elevation-1": "0 1px 2px rgba(0,0,0,0.5)",
+    "--shadow-elevation-2": "0 8px 24px rgba(0,0,0,0.55)"
+  },
+  "css": "/* 按钮：暖色胶囊 + 渐变描边 + 按下回弹 */\n.theme-option,\n.media-card,\n.track-row {\n  border-radius: 999px;\n  transition: transform .15s ease, box-shadow .2s ease, background-color .2s ease;\n}\n.theme-option {\n  background: linear-gradient(180deg, color-mix(in srgb, var(--color-brand) 14%, var(--color-bg-surface)), var(--color-bg-surface));\n  border: 1px solid color-mix(in srgb, var(--color-brand) 40%, var(--color-border-strong));\n  box-shadow: 0 6px 16px -8px color-mix(in srgb, var(--color-brand) 60%, transparent);\n}\n.theme-option:hover { transform: translateY(-1px); box-shadow: 0 10px 22px -8px color-mix(in srgb, var(--color-brand) 70%, transparent); }\n.theme-option:active { transform: translateY(1px) scale(.98); }\n.theme-option--active { background: linear-gradient(180deg, var(--color-brand), var(--color-brand-solid)); color: var(--color-on-brand); border-color: transparent; }\n.media-card:hover, .track-row:hover { transform: translateY(-2px); box-shadow: 0 12px 26px -12px rgba(0,0,0,.5); }\n\n/* 页签：暖色高亮条 + 大写标签 + 选中弹跳 */\n.mobile-nav__item { border-radius: 999px; transition: background-color .2s ease, transform .15s ease; }\n.mobile-nav__item--current {\n  background: linear-gradient(180deg, color-mix(in srgb, var(--color-brand) 22%, transparent), color-mix(in srgb, var(--color-brand) 8%, transparent));\n  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-brand) 50%, transparent);\n}\n.mobile-nav__label { text-transform: uppercase; letter-spacing: .08em; font-weight: 700; }\n.mobile-nav__item--current .mobile-nav__icon,\n.mobile-nav__item--current .mobile-nav__vinyl-icon { animation: sg-tab-pop .4s ease; }\n\n/* 页面：入场淡入上移 */\n.view, .panel { animation: sg-fade-up .35s ease both; }\n\n/* 播放器封面：暖色旋转 + 资源背景 */\n.now-playing__cover,\n.player-mobile__cover {\n  background-image: url(bg);\n  background-size: cover;\n  border-radius: 22px;\n  box-shadow: 0 0 0 1px var(--color-border-strong), 0 14px 30px -10px color-mix(in srgb, var(--color-brand) 55%, transparent);\n}\n.now-playing__cover-img,\n.player-mobile__cover-img { border-radius: 22px; animation: sg-spin 12s linear infinite; }\n.now-playing__cover:hover .now-playing__cover-img { animation-play-state: paused; }\n\n/* 滚动条 / 选区 / 焦点 */\n* { scrollbar-color: color-mix(in srgb, var(--color-brand) 50%, transparent) transparent; }\n*::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--color-brand) 45%, transparent); border-radius: 999px; }\n::selection { background: var(--color-brand); color: var(--color-on-brand); }\n:focus-visible { outline: 2px solid var(--color-focus-ring); outline-offset: 2px; }\n\n@keyframes sg-tab-pop { 0% { transform: scale(.8); } 60% { transform: scale(1.12); } 100% { transform: scale(1); } }\n@keyframes sg-fade-up { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }\n@keyframes sg-spin { to { transform: rotate(360deg); } }",
+  "resources": [
+    {
+      "name": "preview",
+      "path": "preview.svg",
+      "mediaType": "image/svg+xml",
+      "dataUri": "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='320'%20height='180'%3E%3Crect%20width='320'%20height='180'%20fill='rgb(26,20,16)'/%3E%3Ccircle%20cx='160'%20cy='82'%20r='54'%20fill='rgb(255,138,76)'/%3E%3Ctext%20x='160'%20y='168'%20fill='rgb(251,238,224)'%20font-family='sans-serif'%20font-size='14'%20text-anchor='middle'%3ESunset%20Glow%3C/text%3E%3C/svg%3E"
+    },
+    {
+      "name": "bg",
+      "path": "assets/bg.svg",
+      "mediaType": "image/svg+xml",
+      "dataUri": "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='80'%20height='80'%3E%3Cdefs%3E%3CradialGradient%20id='g'%3E%3Cstop%20offset='0'%20stop-color='rgb(255,138,76)'/%3E%3Cstop%20offset='1'%20stop-color='rgb(26,20,16)'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect%20width='80'%20height='80'%20fill='url(%23g)'/%3E%3C/svg%3E"
+    }
+  ]
+}

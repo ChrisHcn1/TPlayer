@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TPlayer Window (Tplayer)
+NoDisplay=true
+Comment=窗口任务栏关联（WM_CLASS 第二字符串 Tplayer 变体）；不显示在应用菜单
+Exec=@PREFIX@/bin/@BIN_NAME@
+Icon=@PREFIX@/share/icons/hicolor/256x256/apps/tplayer.png
+Terminal=false
+StartupWMClass=Tplayer
+Categories=AudioVideo;Audio;Player;Music;
+X-TPlayer-DebShortcut=1

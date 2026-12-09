@@ -1,0 +1,32 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "Android / iOS 最小权限集：窗口/事件基础能力 + 本地音频文件只读访问。桌面专属的更新器、窗口最小化/最大化/关闭/缩放等权限在移动端不可用，故单列。",
+  "windows": ["main"],
+  "platforms": ["android", "iOS"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-start-dragging",
+    "dialog:allow-open",
+    "dialog:allow-save",
+    "process:default",
+    "fs:allow-exists",
+    {
+      "identifier": "fs:allow-read-file",
+      "allow": [{ "path": "$AUDIO/**" }]
+    },
+    {
+      "identifier": "fs:allow-open",
+      "allow": [{ "path": "$AUDIO/**" }]
+    },
+    {
+      "identifier": "fs:allow-read-dir",
+      "allow": [{ "path": "$AUDIO/**" }]
+    },
+    {
+      "identifier": "fs:allow-write-file",
+      "allow": [{ "path": "$AUDIO/**" }, { "path": "$HOME/**" }]
+    }
+  ]
+}

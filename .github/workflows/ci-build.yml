@@ -1,0 +1,234 @@
+name: CI Build
+
+# =============================================================================
+# 跨平台编译 + 质量门禁：只验证「能不能编译过 / 测试过 / 风格合规」，
+# 不产出安装包、不碰 Release。
+#
+# 目的：
+#   - macOS / Linux / Windows / Android 的编译失败往往在真正发版（tag push）时
+#     才暴露，那时 Release 已经是公开状态，补救成本高；
+#   - 本工作流在 main 分支每次推送后跑一遍，提前把跨平台编译问题拦在发版之前。
+#
+# 与 Release 的关系：
+#   - Release（tag push）仍然负责出包 + 签名 + 上传；
+#   - 本工作流用 `tauri build --no-bundle` / `cargo check`，只做编译验证，
+#     不签名、不上传、不建 Release。
+# =============================================================================
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 质量门禁：格式 / clippy / Rust 测试 / 前端测试。
+  # 用 --no-default-features 跑 Rust 检查：默认 feature ffmpeg-decode 需要
+  # 预编译 libav*（不入库），而纯逻辑构建覆盖 CLI 解码路径且无需外部库。
+  # ---------------------------------------------------------------------------
+  quality:
+    name: Quality gates (format / clippy / tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true # bin/*.exe（ffmpeg/ffprobe/sacd_extract）为 LFS 对象
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Rust toolchain (fmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install system dependencies (Linux)
+        run: |
+          sudo apt-get update
+          # libasound2-dev：rodio/cpal 的 ALSA 后端需要 alsa-sys crate
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf file
+
+      - name: Check formatting
+        working-directory: ./src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (-D warnings)
+        working-directory: ./src-tauri
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
+
+      - name: Rust tests
+        working-directory: ./src-tauri
+        run: cargo test --no-default-features
+
+      - name: Frontend tests (Vitest)
+        run: npm run test
+
+  # ---------------------------------------------------------------------------
+  # Windows 编译验证：仓库不入库预编译 libav*，故与 quality 一样只验证纯逻辑路径；
+  # Windows 专属 API（WASAPI / SMTC / 注册表等）仍会完整参与类型检查与测试。
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows check + tests (no default features)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Check (no default features)
+        working-directory: ./src-tauri
+        run: cargo check --no-default-features
+
+      - name: Tests (no default features)
+        working-directory: ./src-tauri
+        run: cargo test --no-default-features
+
+  # ---------------------------------------------------------------------------
+  # Android 交叉编译检查：用 NDK 的 clang 校验 aarch64 目标能编过。
+  # ffmpeg-decode 依赖预编译 libav*（不入库），故这里只验证纯 Rust 逻辑路径，
+  # 与「无预编译库时关闭该 feature」的项目约定一致。
+  # ---------------------------------------------------------------------------
+  android:
+    name: Android (aarch64) check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Setup Android SDK + NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: sdkmanager "ndk;28.0.12674087"
+
+      - name: Check aarch64-linux-android
+        working-directory: ./src-tauri
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.0.12674087
+          CC_aarch64_linux_android: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.0.12674087/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          CXX_aarch64_linux_android: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.0.12674087/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++
+          AR_aarch64_linux_android: ${{ env.ANDROID_SDK_ROOT }}/ndk/28.0.12674087/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+        run: cargo check --target aarch64-linux-android --no-default-features
+
+  # ---------------------------------------------------------------------------
+  # 跨平台完整编译验证：只验证编译，不签名、不上传、不建 Release。
+  # ---------------------------------------------------------------------------
+  build:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS
+          - os: ubuntu-latest
+            label: Linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          lfs: true  # bin/*.exe（ffmpeg/ffprobe/sacd_extract）为 LFS 对象
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # libasound2-dev：rodio/cpal 的 ALSA 后端需要 alsa-sys crate
+          # clang/nasm/pkg-config：ffmpeg-the-third/build 源码自编译 + bindgen 所需
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev patchelf file clang libclang-dev nasm pkg-config
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install llvm pkg-config nasm
+
+      - name: Build app (no bundle, Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # 覆盖 .cargo/config.toml 里写死的 Windows FFMPEG_DIR/LIBCLANG_PATH：
+          # 源码自编译 ffmpeg，禁用本机预编译库探测。
+          export LIBCLANG_PATH="$(dirname "$(find /usr/lib -name 'libclang.so' -print -quit)")"
+          export FFMPEG_LIB_DIR=""
+          npm run tauri build -- --no-bundle --features "ffmpeg-decode,ffmpeg-the-third/build"
+
+      - name: Build app (no bundle, macOS)
+        if: runner.os == 'macOS'
+        run: |
+          # macOS 无 Windows 自编译 DLL：移除 bundle.resources，否则 tauri 找不到 PE DLL。
+          node -e "const f='src-tauri/tauri.conf.json',fs=require('fs'),c=JSON.parse(fs.readFileSync(f,'utf8'));delete c.bundle.resources;fs.writeFileSync(f,JSON.stringify(c,null,2))"
+          export LIBCLANG_PATH="$(brew --prefix llvm)/lib"
+          export CC="$(brew --prefix llvm)/bin/clang"
+          export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export FFMPEG_LIB_DIR=""
+          npm run tauri build -- --no-bundle --features "ffmpeg-decode,ffmpeg-the-third/build"
+        # --no-bundle 仅做编译任务，不生成升级签名产物，因此不需要签名私钥。
+        # 给纯编译任务注入 TAURI_SIGNING_PRIVATE_KEY 只会无谓扩大密钥暴露面。

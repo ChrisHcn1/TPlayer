@@ -1,0 +1,161 @@
+# TPlayer Next —— 后端 crate（M0 骨架）
+#
+# 命名约定（与 README.md「命名与共存方案」表格一致，不得随意改动）：
+#   - 包名/可执行文件名：tplayer-next（crate 名用连字符；最终安装包名由 tauri.conf.json 决定）
+#   - 产品名 productName：TPlayer Next
+#   - 应用标识 identifier：com.tplayer.next
+# 版本号需与 package.json / tauri.conf.json 在发布前保持一致（M1 验收项，见 ROADMAP.md）。
+
+[package]
+name = "tplayer-next"
+version = "2.0.6"
+description = "TPlayer Next —— 本地优先的桌面音乐播放器（Tauri 2 后端）"
+authors = ["TPlayer Next Contributors"]
+edition = "2021"
+rust-version = "1.77"
+license = "ISC"
+
+[lib]
+# Tauri 2 约定：业务逻辑放在 lib 中，main.rs 仅作入口。
+# 拆 lib 的好处：后续可接入集成测试与移动端目标，无需改动逻辑分层。
+name = "tplayer_next_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# protocol-asset：封面/歌词封面通过 asset:// 协议展示时必需；
+# 其访问范围由 tauri.conf.json 的 app.security.assetProtocol.scope 限定（禁止 **/*）。
+tauri = { version = "2", features = ["macos-private-api", "protocol-asset", "tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+# 升级完成后重启应用
+tauri-plugin-process = "2"
+# 曲库持久化：bundled 编译自带 SQLite amalgamation，无需目标机安装系统库
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+# 播放引擎：rodio 内置 symphonia 解码，支持 mp3/flac/wav/ogg/aac 等
+rodio = "0.19"
+# 诊断报告：查询默认输出设备的真实采样率 / 位深（版本与 rodio 传递依赖一致）
+cpal = "0.15"
+# Android 内置无损解码：纯 Rust 静态链接，替代桌面版 ffmpeg 子进程。
+# 全平台编译（便于桌面 cargo check 验证 API），仅 Android 播放链接入。
+# 关闭 default-features 以避开 opt-simd 的 nightly / 平台差异；`all` 覆盖
+# FLAC / ALAC / WAV / AIFF / CAF / ADPCM / MP3 / AAC / Vorbis 全部编解码器与容器。
+symphonia = { version = "0.6.1", default-features = false, features = ["all"] }
+# 元数据读取：标题/艺术家/专辑/时长/封面等标签
+lofty = "0.22"
+# 封面缩略图：展示用封面在落盘缓存前等比缩放至最大边长上限（见 cover.rs::COVER_THUMB_MAX），
+# 避免原图（常为 1000px+、抓轨扫描图可达 3000px+）被浏览器原样解码撑大渲染进程内存。
+# 仅启用常见封面格式的编解码器，不引入 GIF/TIFF 等无关格式以控制编译体积。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+# 稳定曲目 ID 生成（基于文件路径哈希）
+sha2 = "0.10"
+# 同步模块：Base64 编解码（配对邀请 / 交接包二维码载荷）
+base64 = "0.22"
+# 同步模块：X25519 密钥交换 / HKDF 派生 / AES-GCM 加密（ring 提供经审计的常量时间实现）
+ring = "0.17"
+# 同步模块：枚举本机局域网 IPv4 地址（UDP 发现广播的源地址）
+if-addrs = "0.13"
+# SACD ISO 解析（按大端字节序读取 ISO-9660 / DSD 头部）
+byteorder = "1"
+# 异步运行时（Tauri 已带 tokio，但显式声明便于 spawn 扫描任务）
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
+# 时间戳
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# 随机播放模式
+rand = "0.8"
+# 目录自动监控：监听曲库目录文件变更（新增/删除/重命名/修改），增量同步进曲库
+notify = "6"
+# LRC 时间标签解析
+regex = "1"
+# 曲库扫描解析并行化（受控线程池）
+rayon = "1"
+# 文本编码自动识别：CUE/LRC 等本地文本常为 GBK/GB18030（中文），需正确解码否则标题乱码、
+# FILE 路径错误导致无法播放
+encoding_rs = "0.8"
+# 在线歌词抓取（默认关闭，受设置开关控制）
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# 解码组件依赖包（zip）解压：安装独立依赖包时需要
+# 版本与 tauri-plugin-updater 传递依赖的 zip 一致，避免重复编译两份 zip
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+# 进程内 ffmpeg 解码绑定（可选，由 ffmpeg-decode feature 启用）；FFMPEG_DIR 指向的库版本需匹配
+ffmpeg-the-third = { version = "4.1", optional = true }
+
+[profile.release]
+# 旧版安装包体积偏大（FFmpeg 约 240MB 全量随包分发），发布构建开启体积优化。
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# Windows 系统媒体控制（SMTC / 任务栏 / 锁屏 / 耳机线控）—— 仅 Windows 目标编译
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.54", features = [
+    "Foundation",
+    "Media",
+    "Media_Playback",
+    # SMTC 缩略图：StorageFile + RandomAccessStreamReference 上报封面到系统媒体中心
+    # windows 0.54 用粗粒度 `Storage`（含 StorageFile），细分 Feature 是 0.6x 才引入的
+    "Storage",
+    "Storage_Streams",
+    # Package::Current() 检测是否运行在 MSIX / Microsoft Store 容器内
+    "ApplicationModel",
+    # Win32_Foundation / Win32_UI_Shell：ShellExecuteW —— 用系统默认浏览器
+    # 打开官网（首次安装后自动打开 + 设置页官网入口），不依赖外部插件
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    # ASIO 驱动枚举：HKLM\SOFTWARE\ASIO 注册表视图
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    # WASAPI 独占输出：IAudioClient / IMMDeviceEnumerator / WAVEFORMATEX
+    "Win32_Media_Audio",
+    # DwmGetWindowAttribute：实验室·窗口底纹回读 DWM 属性，确认原生材质真正生效
+    "Win32_Graphics_Dwm",
+    # GetDriveTypeW：识别映射的网络盘符（后台补解析需跳过网络 IO）
+    "Win32_Storage_FileSystem",
+    # 注：ICoreWebView2* 接口由 wry 的 webview2-com 依赖链提供（见 wry 直接依赖），
+    # 不在 windows crate 的 feature 体系中，此处不启用任何 Win32_Web_WebView2 feature。
+] }
+# 实验室·窗口底纹 Mica/Acrylic 降级链：仅 Windows 使用（macOS 走 Tauri set_effects），
+# 只在 Windows 目标编译，减少其它平台依赖面。版本与 Tauri 2 依赖链对齐（Cargo.lock 0.8.1）。
+window-vibrancy = "0.8"
+
+# 应用内自动升级（GitHub Releases 通道，minisign 签名校验）：仅桌面端可用，
+# Android / iOS 无此通道。Cargo 不识别 Tauri 自定义的 cfg(desktop)，故用标准
+# 「非移动端」条件（等价于 Tauri 的 desktop = windows/linux/macos）。
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+# 系统级全局快捷键（播放器未聚焦时仍可控制播放）
+tauri-plugin-global-shortcut = "2.4.1"
+
+# —— 进程内 ffmpeg 解码（桌面 / Android 默认启用，不依赖外部 ffmpeg CLI）——
+# `ffmpeg-decode` 已加入 `default`，因此 `cargo build` / `tauri dev` / `tauri build`
+# 任意命令都会自动编入进程内自编译 ffmpeg（FfmpegSource）：解码、探测、ReplayGain
+# 分析、SACD 解包后的 DSF→PCM 全部进程内完成，**不会派生外部 ffmpeg/ffprobe 子进程**。
+# 启用前必须先提供 ffmpeg 库（含头文件与 lib），并设置 FFMPEG_DIR（已在
+# src-tauri/.cargo/config.toml [env] 固化）：
+#   - 桌面：自编译 ffmpeg-8.0.3 共享库（thirdparty/ffmpeg-8.0.3-build，含 bin/lib/include），LGPL
+#   - Android：scripts/build-ffmpeg-android.ps1 生成的 4 个 ABI 目录
+# 版本需与 ffmpeg-the-third 绑定匹配（4.1.0+ffmpeg-8.0 ⇒ ffmpeg 8.0.x）；
+# 当前使用 8.0.3（avcodec-62.dll，属 8.0 系列），bindgen 链接均通过。
+# Android 发布构建必须保留此 feature（FFMPEG_DIR 指向对应 ABI 的预编译库，
+# 用 scripts/build-android.ps1 自动注入）：关闭后 Android 只剩 symphonia，
+# DSD/DTS/APE 无解码器，CUE 分轨区间与 SACD ISO 也不可用。
+# 仅在完全没有预编译库、只做纯逻辑编译时才用 --no-default-features 关闭。
+[features]
+default = ["ffmpeg-decode"]
+ffmpeg-decode = ["dep:ffmpeg-the-third"]
+
+# 本地补丁：ffmpeg-sys-the-third 的 build.rs 在 Android 交叉编译时不会自动把 NDK 的 C 标准头
+# 路径传给 bindgen（stddef.h 既不在 NDK sysroot 也不在 host，而在 LLVM 自带的 clang
+# resource 目录）。上游未处理，这里用项目内 vendor 副本修复（见 vendor/ffmpeg-sys-the-third）。
+# 删除本段即可 revert 到 crates.io 上游版本。
+[patch.crates-io]
+ffmpeg-sys-the-third = { path = "vendor/ffmpeg-sys-the-third" }

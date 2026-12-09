@@ -1,0 +1,36 @@
+[Desktop Entry]
+# 主桌面入口：**文件名即 Wayland app_id**（tplayer.desktop → app_id "tplayer"）。
+#
+# 为什么需要这个与 com.tplayer.desktop 同内容的文件：GNOME Shell 关联 Wayland 窗口
+# 与启动器时，只把窗口上报的 app_id 与 desktop 文件的 **ID（文件名去掉 .desktop）**
+# 比对；StartupWMClass 仅对 X11 窗口生效。实测（WAYLAND_DEBUG=1 抓 xdg_toplevel
+# set_app_id）本应用上报的是可执行文件名 "tplayer"（GTK3 的 app_id 取 GDK program
+# class，`tauri.conf.json` 的 enableGTKAppId 只决定 D-Bus 名，不决定 app_id），
+# 因此只有 tplayer.desktop 能让 Dock / 活动概览把窗口认成同一个应用并显示 Logo，
+# 否则窗口落到通用齿轮图标上。
+#
+# com.tplayer.desktop 保留但改为 NoDisplay：继续承担 MIME 关联与 AppStream
+# （metainfo id = com.tplayer）的对应关系，且不会在应用网格出现第二个入口。
+#
+# @BIN_NAME@ / @WM_CLASS@ / @PREFIX@ 由 scripts/build-deb.sh 在打包时替换（render）。
+Type=Application
+Version=1.0
+Name=TPlayer
+Name[zh_CN]=TPlayer 音乐播放器
+GenericName=Music Player
+GenericName[zh_CN]=音乐播放器
+Comment=本地优先的桌面音乐播放器
+Comment[zh_CN]=本地优先的桌面音乐播放器，曲库与在线能力解耦
+Exec=@BIN_NAME@ %U
+TryExec=@BIN_NAME@
+# 绝对路径指向已安装的 hicolor 图标：不依赖当前图标主题的回退/缓存，
+# 任何桌面环境（GNOME/KDE/XFCE）都能稳定显示。
+Icon=@PREFIX@/share/icons/hicolor/256x256/apps/tplayer.png
+Terminal=false
+StartupNotify=true
+# X11 场景（XWayland / Xorg）下的 WM_CLASS instance 兜底；Wayland 靠文件名匹配。
+StartupWMClass=@WM_CLASS@
+SingleMainWindow=true
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;audio;player;本地音乐;播放器;
+MimeType=audio/mpeg;audio/mp3;audio/flac;audio/x-flac;audio/wav;audio/x-wav;audio/vnd.wave;audio/aac;audio/mp4;audio/ogg;audio/opus;audio/x-m4a;audio/x-ape;audio/x-monkeys-audio;audio/x-dsf;audio/x-dff;audio/x-dts;audio/x-wma;audio/x-wvpack;audio/x-tta;audio/x-tak;audio/x-aiff;audio/aiff;

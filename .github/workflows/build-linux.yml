@@ -1,0 +1,48 @@
+name: Build Linux
+
+# Linux DEB 需要在 Ubuntu runner 上用 dpkg-deb 原生打包。
+# 与 release.yml 的 release-linux job 独立：只出包并上传 artifact，
+# 不创建 Release、不写 latest.json，便于发版前单独验证 DEB 产物。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Build DEB
+        run: bash scripts/build-linux.sh
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TPlayer-${{ github.ref_name }}-linux-amd64
+          path: |
+            dist/linux/*.deb
+            dist/linux/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

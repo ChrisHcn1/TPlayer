@@ -1,0 +1,5 @@
+# 固化构建期环境变量：ffmpeg 自编译库位置与 libclang（bindgen 需要）。
+# 这样 `cargo build` / `tauri build` 无需手动 set 环境变量即可链接 ffmpeg-the-third。
+[env]
+FFMPEG_DIR = "E:/TPlayerNext/thirdparty/ffmpeg-8.0.3-build"
+LIBCLANG_PATH = "C:/Program Files/LLVM/bin"

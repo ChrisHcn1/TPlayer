@@ -1,0 +1,54 @@
+#!/bin/sh
+# postrm — TPlayer（Debian 原生打包）
+#
+# 卸载后处理逻辑：
+#   remove / purge —— 删除安装期创建的「桌面快捷方式」（仅带
+#     X-TPlayer-DebShortcut=1 标记的文件，用户自己的同名启动器不动），
+#     并清理本包创建的系统级目录；应用数据 ~/.local/share/<id> 不受影响，
+#     需连用户数据一并清除请用 scripts/uninstall-deb.sh --purge-data；
+#   upgrade 等状态 —— 不删快捷方式，由新包 postinst configure 幂等重建。
+set -e
+
+PREFIX=@PREFIX@
+LIB_DIR=@LIB_DIR@
+PKG=@PACKAGE@
+
+SHORTCUT_NAME=TPlayer.desktop
+SHORTCUT_MARK='X-TPlayer-DebShortcut=1'
+
+remove_desktop_shortcuts() {
+  # find 覆盖任意语言/自定义的 XDG 桌面目录名（如 ~/桌面、~/Desktop），
+  # 逐文件校验标记后才删，避免误删用户文件。
+  find /home /root /etc/skel -maxdepth 3 -type f -name "$SHORTCUT_NAME" 2>/dev/null \
+    | while read -r f; do
+        if grep -q "^$SHORTCUT_MARK" "$f" 2>/dev/null; then
+          rm -f "$f" 2>/dev/null || true
+        fi
+      done || true
+}
+
+case "$1" in
+  purge)
+    rm -rf "$LIB_DIR" 2>/dev/null || true
+    rm -rf "/var/cache/$PKG" 2>/dev/null || true
+    remove_desktop_shortcuts
+    ;;
+  remove)
+    remove_desktop_shortcuts
+    ;;
+  upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+    : # 升级时保留快捷方式，交给新包 postinst 重建
+    ;;
+esac
+
+# 刷新桌面 / MIME / 图标 / man 索引，让入口与文件关联立即失效
+command -v update-desktop-database >/dev/null 2>&1 && \
+  update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true
+command -v update-mime-database >/dev/null 2>&1 && \
+  update-mime-database "$PREFIX/share/mime" >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+  gtk-update-icon-cache -q -t -f "$PREFIX/share/icons/hicolor" 2>/dev/null || true
+# man 索引刷新命令是 mandb（update-man-db 不存在，旧写法恒为 no-op）
+command -v mandb >/dev/null 2>&1 && mandb -q >/dev/null 2>&1 || true
+
+exit 0

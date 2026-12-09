@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" width="1920" height="720" viewBox="0 0 1920 720" version="1.1">
+  <title>State_B_空曲库</title>
+  <sodipodi:namedview id="namedview" pagecolor="#161A1F"/>
+  <rect id="BG" inkscape:label="BG / State_B_空曲库" x="0" y="0" width="1920" height="720" fill="#161A1F"/>
+  <g id="State_B_空曲库_Ring_001" inkscape:label="Icon/State_B_空曲库_Ring"><circle cx="960" cy="240" r="96" fill="#8B8F9A" opacity="0.16"/></g>
+  <g id="State_B_空曲库_Glyph_002" inkscape:label="Icon/State_B_空曲库_Glyph"><circle cx="946.6" cy="255.4" r="11.5" fill="#8B8F9A"/><line x1="958.1" y1="215.0" x2="958.1" y2="255.4" stroke="#8B8F9A" stroke-width="6.7" stroke-linecap="round"/></g>
+  <g id="State_B_空曲库_Title_003" inkscape:label="Text/State_B_空曲库_Title"><text x="960" y="424" fill="#8B8F9A" font-family="Noto Sans CJK SC, WenQuanYi Micro Hei, DejaVu Sans, sans-serif" font-size="48" font-weight="700" text-anchor="middle" xml:space="preserve">尚未发现音乐</text></g>
+  <g id="State_B_空曲库_Desc_004" inkscape:label="Text/State_B_空曲库_Desc"><text x="960" y="500" fill="#8B8F9A" font-family="Noto Sans CJK SC, WenQuanYi Micro Hei, DejaVu Sans, sans-serif" font-size="32" font-weight="400" text-anchor="middle" xml:space="preserve">插入 U 盘或在手机端推送，
+曲库会自动出现在驾驶模式。</text></g>
+  <g id="State_B_空曲库_CTA_005" inkscape:label="Button/State_B_空曲库_CTA"><rect x="760" y="576" width="400" height="88" rx="999" fill="#8B8F9A" opacity="1.0"/></g>
+  <g id="State_B_空曲库_CTA_Text_006" inkscape:label="Button/State_B_空曲库_CTA_Text"><text x="960" y="632" fill="#161A1F" font-family="Noto Sans CJK SC, WenQuanYi Micro Hei, DejaVu Sans, sans-serif" font-size="32" font-weight="700" text-anchor="middle" xml:space="preserve">添加音乐</text></g>
+</svg>

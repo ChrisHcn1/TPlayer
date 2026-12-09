@@ -1,0 +1,24 @@
+/**
+ * 桌面卡片小组件基础样式
+ * 无边框窗口：body 铺满、禁止滚动条，尺寸完全由卡片窗口自身决定。
+ */
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--color-bg-base, #1a1d24);
+  color: var(--color-text-primary, #fff);
+  font-family: var(--font-family-base, system-ui, sans-serif);
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font-family: inherit;
+}

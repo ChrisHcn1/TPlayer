@@ -1,0 +1,132 @@
+# 依赖 / 构建产物
+node_modules
+dist
+dist-ssr
+*.local
+
+# Linux DEB 打包中间目录与产物
+build/
+dist/linux/
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/gen
+# 一次性构建辅助脚本生成的临时目录（含 fingerprint / CACHEDIR.TAG 等，12000+ 文件）
+src-tauri/target-check-tmp/
+
+# 升级签名密钥目录（勿入库）
+src-tauri/.tauri-signing/
+# 签名私钥 / 证书：任何位置都不得入库（含临时导出的 pfx 与备份）
+*.pfx
+*.p12
+*.key
+*.key.bak-old
+*.pem
+# 自动升级安装包与签名产物
+*.nsis.zip
+*.nsis.zip.sig
+*-setup.exe.sig
+latest.json
+
+# 运行时资源（按需注入，不入库）
+src-tauri/resources/ffmpeg/*
+!src-tauri/resources/ffmpeg/.gitkeep
+# Linux 版 ffmpeg（按需获取，见 scripts/fetch-linux-ffmpeg.sh；
+# 需要随仓库分发时移除本行，注意体积约 130MB）
+bin/linux/
+
+# 日志
+logs
+*.log
+
+# 本地临时/实测脚本
+temp/
+
+# 本地实验产物（SACD-DST 解码研究、调试脚本与大文件，均不入库；
+# 需要入库时用 git add -f 强制添加）
+.codebuddy/
+__pycache__/
+dstdist/
+dstframes/
+ref/
+ffmpeg-*-full_build-shared/
+ffmpeg-*.tar.xz
+ffmpeg-*.7z
+*.dsf.raw
+ref_t2.dst
+ref_t2.err
+dst*.py
+mc*.py
+diag*.py
+build_dst*.py
+explore_toc.py
+sacd_dst.py
+ref_extract.py
+ref_dbg.py
+t2test.py
+ripper_*.c
+ripper_*.h
+ripper_*.cpp
+golomb.c
+golomb.h
+dff.c
+dffdec.c
+dsfdec.c
+dsddec.c
+dstdec.c
+sdsdec.c
+dst_test.c
+*.patch
+tauri-dev.err
+
+# 官网静态站（独立部署到 tplayer.gleckes.cn，不随应用仓库提交）
+website/
+website.zip
+
+# 本地打包产物（安装包 / MSIX / 签名证书私钥，均不入库）
+build/
+tplayer.zip
+# 官网下载包（由 release pipeline 自动同步，不经 git）
+site/downloads/
+
+# Android FFmpeg 依赖（体积大且按需生成，见 scripts/setup-ffmpeg-prebuilt.ps1
+# 与 scripts/build-ffmpeg-android.ps1；不要随仓库提交）
+src-tauri/ffmpeg-prebuilt/
+src-tauri/ffmpeg-android/
+thirdparty/
+
+# 编辑器
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+
+src-tauri/build*.log
+src-tauri/build*.err
+src-tauri/build*.txt
+
+# Microsoft Store 打包：机器相关覆盖配置（含证书指纹，不入库）
+src-tauri/tauri.store.override.json
+# MSIX/Store 打包产物（与 target 同级，按需保留）
+src-tauri/target/release/bundle/msix/
+src-tauri/target/release/bundle/msi/
+
+# Gitee 快照推送的临时克隆（含旧工作副本，体积数 GB，绝不入库）
+_gitee_push/
+_gitee_push2/
+# 根目录的一次性 cargo 检查临时 target（与 src-tauri/target-check-tmp 同类）
+target-check-tmp/
+# Windows 保留名误创建的空文件
+nul
+# 打包过程的杂项文本日志
+build-log.txt
+nsis-build*.txt
+nsis-final*.txt
+release-log.txt
+release-network*.txt
+windows-lab-build.txt
+# 运行期由构建脚本拷贝到 src-tauri 根的 FFmpeg DLL 副本（源头在 thirdparty/）
+src-tauri/*.dll
+# Trae IDE 分享包产物
+.trae-html-share-packages/

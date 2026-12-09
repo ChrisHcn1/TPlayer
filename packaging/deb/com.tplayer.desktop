@@ -1,0 +1,32 @@
+[Desktop Entry]
+# 桌面入口（freedesktop.org Desktop Entry Specification 1.5）
+# @BIN_NAME@ / @WM_CLASS@ 由 scripts/build-deb.sh 在打包时替换（render）。
+#
+# 本文件改为 NoDisplay：GNOME Shell 匹配 **Wayland** 窗口时只比「窗口 app_id ↔ desktop
+# 文件名（去 .desktop）」，StartupWMClass 仅对 X11 生效；实测本应用 app_id 是
+# "tplayer"（见 tplayer.desktop 顶部说明），所以承担 Dock 图标关联的是那个文件。
+# 这里保留完整入口是为了：1) MIME 文件关联与 gio 默认应用仍按 identifier 注册；
+# 2) AppStream（com.tplayer.metainfo.xml 的 id=com.tplayer）有同名 desktop 可对齐；
+# 3) 万一某桌面把 app_id 报成 com.tplayer，本文件仍可作为兜底。
+# NoDisplay=true 保证应用网格只出现一个 TPlayer 入口。
+Type=Application
+Version=1.0
+NoDisplay=true
+Name=TPlayer
+Name[zh_CN]=TPlayer 音乐播放器
+GenericName=Music Player
+GenericName[zh_CN]=音乐播放器
+Comment=本地优先的桌面音乐播放器
+Comment[zh_CN]=本地优先的桌面音乐播放器，曲库与在线能力解耦
+Exec=@BIN_NAME@ %U
+TryExec=@BIN_NAME@
+# 使用绝对路径指向已安装的 hicolor 图标：不依赖当前图标主题的回退/缓存，
+# 任何桌面环境（GNOME/KDE/XFCE）都能稳定显示图标。
+Icon=@PREFIX@/share/icons/hicolor/256x256/apps/tplayer.png
+Terminal=false
+StartupNotify=true
+StartupWMClass=@WM_CLASS@
+SingleMainWindow=true
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;audio;player;本地音乐;播放器;
+MimeType=audio/mpeg;audio/mp3;audio/flac;audio/x-flac;audio/wav;audio/x-wav;audio/vnd.wave;audio/aac;audio/mp4;audio/ogg;audio/opus;audio/x-m4a;audio/x-ape;audio/x-monkeys-audio;audio/x-dsf;audio/x-dff;audio/x-dts;audio/x-wma;audio/x-wvpack;audio/x-tta;audio/x-tak;audio/x-aiff;audio/aiff;

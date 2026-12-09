@@ -1,0 +1,85 @@
+name: Dependency Compliance Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 9 * * 1" # 每周一 09:00 定期扫描
+  workflow_dispatch:
+
+# 只读检查，不需要写权限（最小化 GITHUB_TOKEN 暴露面）
+permissions:
+  contents: read
+
+jobs:
+  dependency-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      # cargo-deny 的安装改用预编译二进制（taiki-e/install-action）：
+      # 旧版 EmbarkStudios/cargo-deny-action@v1 会在容器里 cargo install，
+      # 依赖 crates.io 实时下载，常因网络/限流直接失败（该步骤此前从未成功过）。
+      # 该检查定位为「报告型」：deny.toml 或网络异常时不阻断流水线，
+      # 许可证合规的硬门禁由下方 DEPENDENCIES.yml 检查步骤负责。
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Run cargo-deny check
+        continue-on-error: true
+        run: cargo deny --all-features check
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "package-lock.json"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run license-checker (Node.js)
+        run: |
+          # third_party/ 不在仓库里，重定向前先建目录（否则本步骤会因
+          # "No such file or directory" 直接失败，|| true 也救不了重定向本身）
+          mkdir -p third_party
+          # 禁止被临时下载的包在安装阶段执行脚本；固定版本避免 PR 上
+          # 拉到「当前最新」的未固定第三方代码。
+          npm_config_ignore_scripts=true npx --yes license-checker@25.0.1 --production --csv > third_party/node_licenses.csv || true
+          cat third_party/node_licenses.csv
+
+      - name: Verify DEPENDENCIES.yml consistency
+        # 脚本有明确 sys.exit(1) 失败路径，吞掉退出码会让一致性检查形同虚设
+        run: |
+          python3 scripts/verify_dependencies.py
+
+      - name: Fail on unknown or rejected licenses
+        run: |
+          echo "Checking for unknown/rejected licenses..."
+          if grep -r "LicenseRef-unknown" DEPENDENCIES.yml; then
+            echo "::error::Found unknown license in DEPENDENCIES.yml"
+            exit 1
+          fi
+          if grep -r "review_status: rejected" DEPENDENCIES.yml; then
+            echo "::error::Found rejected dependency in DEPENDENCIES.yml"
+            exit 1
+          fi
+          echo "License check passed."
+
+      - name: Upload license reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-license-reports
+          path: |
+            third_party/node_licenses.csv
+            DEPENDENCIES.yml

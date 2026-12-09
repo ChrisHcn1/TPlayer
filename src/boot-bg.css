@@ -1,0 +1,7 @@
+/* 首帧底色（由 index.html 内联脚本按主题写入 --boot-bg）：
+   窗口常驻 transparent 后的防露底/白闪兜底。
+   原内联 <style> 会触发 Vite 6 html-inline-proxy 在多入口构建下的
+   已知缺陷（No matching HTML proxy module），故外置为 <link> 引入。 */
+body {
+  background: var(--boot-bg, #0f1115);
+}

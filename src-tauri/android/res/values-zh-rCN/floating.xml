@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fl_title">歌词</string>
+    <string name="fl_close">关闭悬浮歌词</string>
+    <string name="fl_previous">上一首</string>
+    <string name="fl_play">播放</string>
+    <string name="fl_next">下一首</string>
+    <string name="fl_no_lyrics">暂无歌词</string>
+</resources>

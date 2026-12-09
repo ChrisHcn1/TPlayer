@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  车机能力声明（Android Automotive OS / Android Auto 共用同一份描述文件）。
+
+  为什么需要：
+   仅实现 MediaBrowserService + MediaSession 并不足以让车机把本应用识别为
+   「媒体来源」。车机系统（以及 Android Auto 的手机端代理）只会读取清单里的
+   meta-data 指向的本文件，看到 <uses name="media" /> 后才会在车内媒体列表
+   / 语音控制中列出 TPlayer。
+
+  适用范围：
+   - Android Automotive OS：meta-data 名为 com.android.automotive；
+   - Android Auto（手机投屏）：meta-data 名为 com.google.android.gms.car.application。
+  本工程是「手机 + 车机共用同一个 APK」的通用包，因此两条声明都保留：
+  各自平台只读取自己认识的那一条，互不影响。若将来拆出独立的 automotive
+   模块，应只在手机模块保留 gms 那一条（AAOS 官方文档要求汽车模块不要引用它）。
+
+  本文件位于版本化目录 src-tauri/android/res/xml，由
+  scripts/sync-android-sources.ps1 在构建前同步进 gen/android（该目录被忽略）。
+-->
+<automotiveApp>
+    <uses name="media" />
+</automotiveApp>
