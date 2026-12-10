@@ -130,3 +130,11 @@ windows-lab-build.txt
 src-tauri/*.dll
 # Trae IDE 分享包产物
 .trae-html-share-packages/
+
+# 开发过程参考文档/设计稿/竞品分析（非代码，本地保留但不随仓库分发；
+# 需要入库时用 git add -f 强制添加）
+tplayer-competitive-analysis/
+TPlayer_Sync_技术方案_V4.md
+design/
+.trae/
+docs/
