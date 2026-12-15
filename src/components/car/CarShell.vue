@@ -7,6 +7,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 
+import { useTrackCover } from '../../composables/useTrackCover'
 import { usePlayerStore } from '../../stores/player'
 import { useLibraryStore } from '../../stores/library'
 import { useLabStore } from '../../stores/lab'
@@ -15,6 +16,8 @@ import { t } from '../../i18n'
 import { BACK_PRIORITY, registerBackHandler } from '../../services/androidBack'
 import { acquireAndroidKeepScreenOn, releaseAndroidKeepScreenOn } from '../../services/androidMedia'
 import QueuePickOverlay from '../player/QueuePickOverlay.vue'
+import Icon from '../common/Icon.vue'
+import defaultCover from '../../assets/default-cover.svg'
 
 interface Props {
   backdrop?: boolean
@@ -63,6 +66,7 @@ const playerStore = usePlayerStore()
 const { snapshot, queueTrackIds, currentIndex, currentContext } = storeToRefs(playerStore)
 const libraryStore = useLibraryStore()
 const track = computed(() => libraryStore.getTrack(snapshot.value.trackId ?? ''))
+const { coverUrl } = useTrackCover(() => snapshot.value.trackId)
 const isPlaying = computed(() => snapshot.value.status === 'playing')
 
 function setTheme(id: CarThemeId): void {
@@ -148,6 +152,14 @@ const disposeCarBackHandler = registerBackHandler(() => {
 }, BACK_PRIORITY.carShell)
 onBeforeUnmount(disposeCarBackHandler)
 
+/**
+ * 滚动歌词滚动容器（阶段一仅占位）：本轮不做 LRC 解析 / 时间戳对齐 / 滚动，
+ * 只把 DOM 锚点先落下来，阶段二接入逐行滚动高亮时可原地复用，避免再改结构。
+ */
+const lyricScrollRef = ref<HTMLElement | null>(null)
+// 模板以字符串 ref 绑定，编译后不产生变量引用；此处显式持有句柄，避免 TS6133 未使用告警
+void lyricScrollRef
+
 /** 只读播放进度：驾驶中不做精细拖动，仅供一眼确认播放位置。 */
 const progress = computed(() => {
   const duration = snapshot.value.durationMs
@@ -209,6 +221,7 @@ function next(): void {
 
     <section v-if="driving" class="car-shell__driving">
       <div class="car-shell__now">
+        <img class="car-shell__cover" :src="coverUrl || defaultCover" alt="" />
         <span class="car-shell__title">{{ track?.title ?? t('lab.carUi.noTrack') }}</span>
         <span class="car-shell__artist">{{ (track?.artists ?? []).join(' / ') }}</span>
       </div>
@@ -229,12 +242,42 @@ function next(): void {
           <span>{{ formatTime(snapshot.durationMs) }}</span>
         </div>
       </div>
-      <div class="car-shell__hotzones">
-        <button type="button" class="car-shell__hot" :aria-label="t('player.previous')" @click="prev">‹</button>
-        <button type="button" class="car-shell__hot car-shell__hot--play" :aria-label="isPlaying ? t('player.pause') : t('player.play')" @click="togglePlay">
-          {{ isPlaying ? '❚❚' : '▶' }}
-        </button>
-        <button type="button" class="car-shell__hot" :aria-label="t('player.next')" @click="next">›</button>
+      <!-- 驾驶态主区：纵向上下两个分区（上部滚动歌词占位 / 下部播放控制），区域间距 20px -->
+      <div class="car-shell__stage">
+        <!-- 待接入：LRC 解析 / 时间戳对齐 / 逐行滚动高亮 -->
+        <div ref="lyricScrollRef" class="car-shell__lyric-scroll">
+          <div class="car-shell__lyric-line">—</div>
+          <div class="car-shell__lyric-line car-shell__lyric-line--near">—</div>
+          <div class="car-shell__lyric-line car-shell__lyric-line--current">—</div>
+          <div class="car-shell__lyric-line car-shell__lyric-line--near">—</div>
+          <div class="car-shell__lyric-line">—</div>
+        </div>
+        <div class="car-shell__transport">
+          <button
+            type="button"
+            class="car-shell__transport-btn car-shell__transport-btn--side"
+            :aria-label="t('player.previous')"
+            @click="prev"
+          >
+            <Icon name="previous" :size="32" />
+          </button>
+          <button
+            type="button"
+            class="car-shell__transport-btn car-shell__transport-btn--main"
+            :aria-label="isPlaying ? t('player.pause') : t('player.play')"
+            @click="togglePlay"
+          >
+            <Icon :name="isPlaying ? 'pause' : 'play'" :size="44" />
+          </button>
+          <button
+            type="button"
+            class="car-shell__transport-btn car-shell__transport-btn--side"
+            :aria-label="t('player.next')"
+            @click="next"
+          >
+            <Icon name="next" :size="32" />
+          </button>
+        </div>
       </div>
       <!-- 副操作行：±30s 粗调 + 队列入口大按钮（任务 3：驾驶页也能看 / 换曲目） -->
       <div class="car-shell__sub">
@@ -265,6 +308,7 @@ function next(): void {
         />
       </div>
       <div class="car-shell__info">
+        <img class="car-shell__cover" :src="coverUrl || defaultCover" alt="" />
         <span class="car-shell__title">{{ track?.title ?? t('lab.carUi.noTrack') }}</span>
         <span class="car-shell__artist">{{ (track?.artists ?? []).join(' / ') }}</span>
       </div>
@@ -368,6 +412,19 @@ function next(): void {
   gap: 32px;
   min-height: 0;
 }
+/* 驾驶态：纵向上下分区（上部歌词 / 下部控制），区域间距 20px（规格 16–24px）；停车态保持原 gap 32px */
+.car-shell__driving { gap: 20px; }
+/* 上下分区容器：歌词在上、控制按钮沉底；min-height:0 保证链路可压缩、控制区不被挤出可视区 */
+.car-shell__stage {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+  min-height: 0;
+}
+/* 短屏兜底：曲目信息区可被压缩，避免把下部控制区顶出可视区 */
+.car-shell__driving .car-shell__now { flex: 0 1 auto; min-height: 0; overflow: hidden; }
 /* 停车页进入驾驶模式主入口：整行大热区（≥76dp），accent 实心，行车前一眼可点 */
 .car-shell__enter {
   display: inline-flex;
@@ -408,6 +465,72 @@ function next(): void {
   opacity: 0.75;
   font-variant-numeric: tabular-nums;
 }
+/* 上部：滚动歌词占位（阶段一只占位，固定 200px 高、5 行可视；无内容不塌缩、不做滚动/动画） */
+.car-shell__lyric-scroll {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 200px;
+  min-height: 200px;
+  overflow: hidden;
+}
+.car-shell__lyric-line {
+  height: 32px;
+  line-height: 32px;
+  font-size: 20px;
+  text-align: center;
+  opacity: 0.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 相邻行：次级可读性 */
+.car-shell__lyric-line--near { opacity: 0.7; }
+/* 当前行占位：最强层级（不透明度 1 + 加粗 + 22px） */
+.car-shell__lyric-line--current { opacity: 1; font-weight: 600; font-size: 22px; }
+/* 下部：三按钮播放控制（上一首 / 播放暂停 / 下一首），主按钮 96px ≥ 88px、副按钮 72px ≥ 64px、间距 24px ≥ 20px */
+.car-shell__transport {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+  min-height: 0;
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+.car-shell__transport-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 50%;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+/* 副按钮：描边 + surface 底，层级低于主按钮 */
+.car-shell__transport-btn--side {
+  width: 72px;
+  height: 72px;
+  border: 2px solid color-mix(in srgb, var(--car-text) 30%, transparent);
+  color: var(--car-text);
+  background: var(--car-surface);
+}
+/* 主按钮：accent 实心（深色主题变量，非纯白），尺寸与实心填充同时拉开层级 */
+.car-shell__transport-btn--main {
+  width: 96px;
+  height: 96px;
+  border: 0;
+  color: var(--car-bg);
+  background: var(--car-accent);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.car-shell__transport-btn:active { transform: scale(0.97); }
+/* 竖屏（如 720×1280）：歌词占位降到 160px，仍不塌缩 */
+@media (orientation: portrait) and (max-width: 900px) {
+  .car-shell__lyric-scroll { height: 160px; min-height: 160px; }
+}
 /* 副操作行：±30s 粗调与队列入口同排，热区 ≥60px（≥76dp 口径的触屏下限） */
 .car-shell__sub { display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap; }
 .car-shell__pill {
@@ -437,6 +560,15 @@ function next(): void {
   line-height: 1;
 }
 .car-shell__hot--play { background: var(--car-accent); color: var(--car-bg); font-size: 32px; }
+.car-shell__cover {
+  --car-cover: clamp(160px, 28vh, 280px);
+  width: var(--car-cover);
+  height: var(--car-cover);
+  border-radius: 16px;
+  object-fit: cover;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  background: var(--car-surface);
+}
 .car-shell__themes { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; }
 .car-shell__theme {
   width: 48px;
@@ -448,6 +580,11 @@ function next(): void {
 @media (max-height: 480px) {
   .car-shell { padding: 12px; }
   .car-shell__hot { width: 76px; height: 76px; }
+  .car-shell__cover {
+    --car-cover: clamp(100px, 22vh, 180px);
+    width: var(--car-cover);
+    height: var(--car-cover);
+  }
   .car-shell__title { font-size: 24px; }
   .car-shell__artist { font-size: 18px; }
 }
