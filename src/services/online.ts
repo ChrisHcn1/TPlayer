@@ -1,13 +1,20 @@
 /**
- * 在线能力服务（M0 骨架）
+ * 在线能力服务（M0 骨架，未接线）
+ *
+ * 架构定位（2026-12-10 R-06 校准，详见 docs/ARCHITECTURE.md §8）：
+ *  实际的在线出口在 **Rust 层**（`lyrics/online.rs`、`library/cover.rs` 在线分支，
+ *  经 `lyrics_match_online` / `library_cover` 等命令），受 `settings.online.enabled`
+ *  控制。本文件的 `search` / `fetchLyrics` / `fetchCover` 仍是 `NotImplementedError`
+ *  骨架，**不产生任何网络访问、未被任何 UI 或 store 消费**；保留它是为了：
+ *   1) 提供准入检查（assertOnlineAllowed）与隐私配置默认值（DEFAULT_ONLINE_CONFIG）；
+ *   2) 未来若需前端直连的在线能力，必须先在此实现，不得绕过本文件直接 fetch。
  *
  * 安全边界（硬约束，M1 实现时不得放宽）：
  *  1) 默认关闭：`OnlineModuleConfig.enabled` 默认 false，关闭时任何方法都必须先拒绝，
  *     不得出现"先发请求再判断开关"的代码路径；
  *  2) 默认不外发本地库信息：`allowLibraryUpload` 默认 false；为 false 时，请求体禁止包含
  *     本地文件路径、文件名、曲库统计、音频指纹等任何可关联本地数据的信息；
- *  3) 在线能力与本地曲库逻辑彻底解耦（旧版把网易云 API 代理与本地逻辑交织在一起），
- *     本模块是整个前端唯一的联网出口，便于审计与一键关闭。
+ *  3) 在线能力与本地曲库逻辑彻底解耦（旧版把网易云 API 代理与本地逻辑交织在一起）。
  */
 import type { Lyrics, OnlineModuleConfig } from '../types'
 

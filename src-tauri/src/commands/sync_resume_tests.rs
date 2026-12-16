@@ -105,7 +105,7 @@ fn full_chain_defers_recently_played_track() {
         },
     );
 
-    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY);
+    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY).expect("events");
     assert_eq!(events.len(), 2, "应读到两条事件");
 
     let saved = policy("context");
@@ -179,7 +179,7 @@ fn expired_play_is_not_cooled() {
         },
     );
 
-    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY);
+    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY).expect("events");
     // 注意：查询窗口是 30 天，40 天前的事件根本不会被读出
     assert!(events.is_empty(), "超出统计窗口的事件不应被读出");
 
@@ -205,7 +205,7 @@ fn bypass_play_does_not_cool() {
         },
     );
 
-    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY);
+    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY).expect("events");
     assert_eq!(events.len(), 1);
     let saved = policy("context");
     let computed = compute_cooldown(&saved, &events, "playlist:a", 3, NOW);
@@ -232,7 +232,7 @@ fn incomplete_play_does_not_cool() {
         },
     );
 
-    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY);
+    let events = store.play_events_in_context("playlist:a", NOW - 30 * DAY).expect("events");
     let saved = policy("context");
     let computed = compute_cooldown(&saved, &events, "playlist:a", 3, NOW);
     assert!(computed.marks.is_empty(), "未播完不应产生冷却标记");
@@ -260,8 +260,8 @@ fn context_scope_isolates_across_playlists() {
     );
 
     // 上下文作用域：切到歌单 B → 不冷却
-    let events_a = store.play_events_in_context("playlist:a", NOW - 30 * DAY);
-    let events_b = store.play_events_in_context("playlist:b", NOW - 30 * DAY);
+    let events_a = store.play_events_in_context("playlist:a", NOW - 30 * DAY).expect("events");
+    let events_b = store.play_events_in_context("playlist:b", NOW - 30 * DAY).expect("events");
     assert_eq!(events_a.len(), 1);
     assert!(events_b.is_empty(), "歌单 B 下不应读到歌单 A 的事件");
 
@@ -291,7 +291,7 @@ fn global_scope_cools_across_contexts() {
     );
 
     // 全局作用域：必须跨上下文取事件
-    let all = store.play_events_all_contexts(NOW - 30 * DAY);
+    let all = store.play_events_all_contexts(NOW - 30 * DAY).expect("events");
     assert_eq!(all.len(), 1, "全局作用域应读到全部上下文的事件");
 
     let saved = policy("global");
@@ -330,10 +330,10 @@ fn global_scope_reads_all_contexts_from_store() {
         },
     );
 
-    let all = store.play_events_all_contexts(NOW - 30 * DAY);
+    let all = store.play_events_all_contexts(NOW - 30 * DAY).expect("events");
     assert_eq!(all.len(), 2, "应读到两个上下文的事件");
 
-    let only_a = store.play_events_in_context("playlist:a", NOW - 30 * DAY);
+    let only_a = store.play_events_in_context("playlist:a", NOW - 30 * DAY).expect("events");
     assert_eq!(only_a.len(), 1, "按上下文查询只应读到本上下文的事件");
 }
 
@@ -359,7 +359,7 @@ fn adaptive_days_scale_with_context_size_and_rate() {
             },
         );
     }
-    let events = store.play_events_in_context("library:__all__", NOW - 30 * DAY);
+    let events = store.play_events_in_context("library:__all__", NOW - 30 * DAY).expect("events");
     assert_eq!(events.len(), 60);
 
     let saved = SyncResumePolicySaved {
@@ -429,7 +429,7 @@ fn event_ids_are_unique_across_same_millisecond() {
         );
     }
     // 5 条都应保留（若 id 冲突，后写的会覆盖先写的）
-    let events = store.play_events_for_track("t1", 100);
+    let events = store.play_events_for_track("t1", 100).expect("events");
     assert_eq!(events.len(), 5, "同毫秒多次写入不应互相覆盖");
 }
 
@@ -470,9 +470,9 @@ fn prune_removes_events_beyond_retention() {
 
     let removed = store.prune_play_events(RETENTION_DAYS).expect("裁剪");
     assert_eq!(removed, 1, "应只裁掉超期的那条");
-    let remaining = store.play_events_for_track("t2", 100);
+    let remaining = store.play_events_for_track("t2", 100).expect("events");
     assert_eq!(remaining.len(), 1, "保留期内的事件应留下");
-    assert!(store.play_events_for_track("t1", 100).is_empty());
+    assert!(store.play_events_for_track("t1", 100).expect("events").is_empty());
 }
 
 #[test]
@@ -500,6 +500,7 @@ fn context_stack_restores_previous_position() {
         track_ids: vec!["t1".to_string(), "t2".to_string(), "t3".to_string()],
         remote_only: Vec::new(),
         played: Vec::new(),
+        start_index: None,
     };
     stack.remember(ContextStackEntry {
         context_key: "playlist:a".to_string(),
@@ -523,6 +524,7 @@ fn context_key_is_stable_per_entity() {
         track_ids: vec![],
         remote_only: Vec::new(),
         played: Vec::new(),
+        start_index: None,
     };
     // 同一歌单恒定 ⇒ 冷却与上下文栈可跨会话命中
     assert_eq!(

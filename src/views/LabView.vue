@@ -61,6 +61,7 @@ import {
 import { canOpenWorkspaceWindow, useWorkspaceWindow } from '../services/workspaceWindow'
 import { ensureVisibleDesktopWidgets } from '../lab/workspace/restoreWidgets'
 import Icon from '../components/common/Icon.vue'
+import AdvancedAudioSettings from '../components/settings/AdvancedAudioSettings.vue'
 import WorkspaceView from '../lab/workspace/WorkspaceView.vue'
 import { isAndroid, isWindows, PLATFORM_CAPS } from '../utils/platform'
 import { formatMs } from '../utils/format'
@@ -715,6 +716,57 @@ const topFeatures = computed(() =>
   ),
 )
 
+/* ── 「高级功能」二级分类：页内子导航，把长页收敛为按功能逻辑组织的短页 ──────── */
+
+const SECTIONS = [
+  { id: 'output', labelKey: 'lab.section.output' },
+  { id: 'sync', labelKey: 'lab.section.sync' },
+  { id: 'network', labelKey: 'lab.section.network' },
+  { id: 'library', labelKey: 'lab.section.library' },
+  { id: 'ui', labelKey: 'lab.section.ui' },
+  { id: 'system', labelKey: 'lab.section.system' },
+] as const
+type SectionId = (typeof SECTIONS)[number]['id']
+
+const activeSection = ref<SectionId>('output')
+
+/** 实验功能 → 所属分类；未列出的新增功能归「系统与性能」，避免静默消失 */
+const FEATURE_SECTION: Record<string, SectionId> = {
+  'enhanced-metadata': 'library',
+  'audio-visualizer': 'ui',
+  'network-nas': 'network',
+  'tray-release-memory': 'system',
+  'touch-ui': 'ui',
+  'car-ui': 'ui',
+  'sync-resume': 'sync',
+  'amber-ui': 'ui',
+  'penpot-ui': 'ui',
+  'cd-coverflow': 'ui',
+}
+
+function featureSection(id: string): SectionId {
+  return FEATURE_SECTION[id] ?? 'system'
+}
+
+/** 当前分类下的实验功能卡片 */
+const sectionFeatures = computed(() =>
+  topFeatures.value.filter((f) => featureSection(f.id) === activeSection.value),
+)
+
+/** 分类内已开启数量（徽标）：资深用户一眼定位已启用的功能 */
+function sectionEnabledCount(section: SectionId): number {
+  return topFeatures.value.filter((f) => featureSection(f.id) === section && f.enabled).length
+}
+
+/** 当前分类是否有内容（部分平台部分分类为空，如非 Windows 的「系统与性能」） */
+const sectionHasContent = computed(() => {
+  const section = activeSection.value
+  if (section === 'output') return canSelectOutputMode
+  // 曲库维护恒有「重复曲目检测」；界面与模式恒有「模块化工作台」
+  if (section === 'library' || section === 'ui') return true
+  return sectionFeatures.value.length > 0
+})
+
 /**
  * 两个新界面（amber-ui / penpot-ui）互斥：开启其一后，另一方开关禁用，
  * 由 lab store 在 setEnabled 中自动关闭 rival。
@@ -1075,8 +1127,27 @@ onUnmounted(() => {
       {{ t('lab.intro') }}
     </div>
 
+    <!-- 二级分类子导航：按功能逻辑把长页收敛为短页；徽标 = 该分类已开启数量 -->
+    <div class="lab__sections" role="tablist" :aria-label="t('lab.section.aria')">
+      <button
+        v-for="s in SECTIONS"
+        :key="s.id"
+        type="button"
+        class="lab__section"
+        :class="{ 'lab__section--active': activeSection === s.id }"
+        role="tab"
+        :aria-selected="activeSection === s.id"
+        @click="activeSection = s.id"
+      >
+        {{ t(s.labelKey) }}
+        <span v-if="sectionEnabledCount(s.id) > 0" class="lab__section-badge">
+          {{ sectionEnabledCount(s.id) }}
+        </span>
+      </button>
+    </div>
+
     <!-- 输出模式 / Bit-Perfect / DSD：设备相关、行为仍在打磨，先留在实验室 -->
-    <div v-if="canSelectOutputMode" class="lab__card">
+    <div v-if="canSelectOutputMode && activeSection === 'output'" class="lab__card">
       <div class="lab__head">
         <div class="lab__meta">
           <div class="lab__name">{{ t('settings.outputModeTitle') }}</div>
@@ -1164,8 +1235,13 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 从普通播放设置下沉的专业音频项：输出设备 / DSP / 淡化 / 归一化 / 信号链 -->
+    <div v-if="activeSection === 'output'" class="lab__card">
+      <AdvancedAudioSettings />
+    </div>
+
     <!-- 模块化工作台（桌面小组件）：独立窗口开关，浏览器 / Android 退化为内嵌预览 -->
-    <div class="lab__card">
+    <div v-if="activeSection === 'ui'" class="lab__card">
       <div class="lab__head">
         <div class="lab__meta">
           <div class="lab__name">{{ t('lab.workspace.title') }}</div>
@@ -1183,7 +1259,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 重复曲目检测：元数据 + 音频指纹，仅提示不自动删除 -->
-    <div class="lab__card">
+    <div v-if="activeSection === 'library'" class="lab__card">
       <div class="lab__head">
         <div class="lab__meta">
           <div class="lab__name">{{ t('duplicates.title') }}</div>
@@ -1239,7 +1315,7 @@ onUnmounted(() => {
       </template>
     </div>
 
-    <div v-for="f in topFeatures" :key="f.id" class="lab__card">
+    <div v-for="f in sectionFeatures" :key="f.id" class="lab__card">
       <div class="lab__head">
         <div class="lab__meta">
           <div class="lab__name">{{ t(f.nameKey) }}</div>
@@ -1868,6 +1944,9 @@ onUnmounted(() => {
         {{ t('lab.wip') }}
       </div>
     </div>
+
+    <!-- 分类空态：如非 Windows 平台的「系统与性能」 -->
+    <p v-if="!sectionHasContent" class="lab__hint">{{ t('lab.section.empty') }}</p>
   </div>
 </template>
 
@@ -1881,6 +1960,57 @@ onUnmounted(() => {
   color: var(--color-text-secondary, #9aa4b2);
   font-size: 13px;
   line-height: 1.5;
+}
+
+/* 二级分类子导航：chip 行，激活态用品牌色描边 + 选中背景 */
+.lab__sections {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lab__section {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--color-text-secondary, #9aa4b2);
+  background-color: transparent;
+  border: 1px solid var(--color-border, rgba(255, 255, 255, 0.08));
+  border-radius: 999px;
+  cursor: pointer;
+  transition: var(--transition-colors, color 0.15s ease, border-color 0.15s ease);
+}
+
+.lab__section:hover {
+  color: var(--color-text-primary, inherit);
+  border-color: var(--color-brand, currentColor);
+}
+
+.lab__section:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-focus, 0 0 0 2px var(--color-brand, currentColor));
+}
+
+.lab__section--active {
+  font-weight: 600;
+  color: var(--color-brand, inherit);
+  background-color: var(--color-bg-selected, transparent);
+  border-color: var(--color-brand, currentColor);
+}
+
+/* 已开启数量徽标：提示该分类下有正在生效的功能 */
+.lab__section-badge {
+  min-width: 16px;
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  color: var(--color-text-primary, inherit);
+  background-color: var(--color-bg-hover, rgba(255, 255, 255, 0.1));
+  border-radius: 999px;
 }
 .dup-toggle {
   display: inline-flex;
@@ -2514,5 +2644,73 @@ onUnmounted(() => {
   cursor: pointer;
 }
 
+/* --------------------------------------------------------------------------
+   窄屏适配：LabView 是内嵌在「设置 → 高级」里的长配置页，触屏外壳与窄档桌面
+   下内容区可能只有 300~480px。原本各 flex 行虽会 wrap，但子导航 chip 会堆成
+   多行、网络表单 minmax(150px) 会挤压、长按钮文字会撑破行宽。此处统一收紧。
+   -------------------------------------------------------------------------- */
+@media (max-width: 640px) {
+  .lab {
+    gap: 10px;
+  }
 
+  /* 六个子导航改为横向滚动的单行 chip，避免堆三行吃掉首屏 */
+  .lab__sections {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+  }
+  .lab__sections::-webkit-scrollbar {
+    display: none;
+  }
+  .lab__section {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* 网络表单单列：150px 的 auto-fit 在窄内容区会挤成两列小输入框 */
+  .lab-network__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .lab-network__toolbar .lab-network__input {
+    flex-basis: 100%;
+  }
+
+  /* 行布局元素允许收缩，长按钮文字省略而不是撑破容器 */
+  .lab__wallpaper-row {
+    gap: 6px;
+  }
+  .lab__wallpaper-row > * {
+    min-width: 0;
+  }
+  .lab__btn,
+  .lab__mode,
+  .lab__section {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 触屏热区下限：配置按钮保持 ≥40px 高，避免小屏误触 */
+  .lab__btn,
+  .lab__mode {
+    min-height: 40px;
+  }
+}
+
+/* 极窄内容区（如右面板内嵌 + 折叠侧栏叠加）：进一步降密度 */
+@media (max-width: 420px) {
+  .lab__intro {
+    font-size: 12px;
+  }
+  .lab__modes {
+    gap: 6px;
+  }
+  .lab-network__grid {
+    gap: 6px;
+  }
+}
 </style>

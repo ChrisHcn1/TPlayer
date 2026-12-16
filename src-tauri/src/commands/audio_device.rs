@@ -75,9 +75,10 @@ pub async fn audio_set_output_device(
     // 切设备是重活（halt sink + 重建流 + 重新解码当前曲目）：放到阻塞线程池，
     // 避免占用 Tauri async runtime；引擎句柄内部同步等回执，在阻塞线程上安全。
     let app_for_task = app.clone();
-    let effective = tauri::async_runtime::spawn_blocking(move || {
-        let state = app_for_task.state::<AppState>();
-        let mut player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+    let effective = tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<String>> {
+        let state = app_for_task.state::<AppState>().inner();
+        // 有界等待：切设备走引擎重建流（可能等回执），无界 lock 会让 UI 卡死。
+        let mut player = crate::commands::player::lock_player(&state.player)?;
         player.set_output_device(device)
     })
     .await

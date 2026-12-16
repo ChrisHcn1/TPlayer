@@ -1024,14 +1024,16 @@ onBeforeUnmount(() => {
   bottom: 0;
   width: 16px;
   height: 16px;
-  z-index: 20;
+  z-index: var(--z-panel, 20);
   cursor: nwse-resize;
   touch-action: none;
 }
 
 .add-menu {
   position: fixed;
-  z-index: 100;
+  /* 组件窗口自带的右键「添加组件」菜单：与主窗口同一层语义（全局浮层）。
+     组件是独立窗口，这个 z-index 只在本窗口内生效，不会盖住主窗口界面。 */
+  z-index: var(--z-dropdown, 100);
   min-width: 180px;
   max-height: 70vh;
   overflow-y: auto;

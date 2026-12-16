@@ -97,6 +97,14 @@ pub fn to_data_url(mime: &str, data: &[u8]) -> String {
 /// 低性能设备（车机/入门手机）优先限制尺寸以降内存与解码开销；用户主动放大查看时
 /// 通过 `resolve_cover_full` / 全尺寸接口单独获取原图。
 pub const COVER_THUMB_MAX: u32 = 384;
+/// 用户可配置范围：过小会糊，过大失去缩略图意义（像素内存随边长平方增长）。
+pub const COVER_THUMB_MIN: u32 = 128;
+pub const COVER_THUMB_MAX_ALLOWED: u32 = 1024;
+
+/// 把配置值收敛到安全区间；脏值（-/0/极大）绝不进入解码与缓存文件名。
+pub fn clamp_thumb_max(value: u32) -> u32 {
+    value.clamp(COVER_THUMB_MIN, COVER_THUMB_MAX_ALLOWED)
+}
 
 /// 封面缩略化：边长超过 `max` 则等比缩放到 `max×max` 内并重编码；否则原样返回。
 /// 重编码策略：PNG（可能含透明通道）保留 PNG，其余统一转 JPEG（体积更小）；

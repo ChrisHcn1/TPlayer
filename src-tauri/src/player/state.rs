@@ -54,6 +54,10 @@ pub struct PlayContext {
     /// 同步续播：双方设备均已播放过的曲目 id 集合（播放时跳过但保留）
     #[serde(rename = "played", default)]
     pub played: Vec<String>,
+    /// 起播下标（仅前端列表双击/菜单播放时传入）：重复曲目时后端据此定位队列位置，
+    /// 缺省时按 track id 首个匹配定位。不持久化进队列语义，仅用于本次起播定位。
+    #[serde(rename = "startIndex", default, skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +73,20 @@ pub enum PlayContextSource {
 }
 
 impl PlayContext {
+    /// 起播定位：`startIndex` 合法且指向同一曲目时优先采用（歌单含重复曲目时
+    /// 首个匹配会错位，导致“下一首”跳出用户所见位置）；否则回落首个匹配；均无则 0。
+    pub fn resolve_start_index(&self, track_id: &str) -> usize {
+        if let Some(idx) = self.start_index {
+            if self.track_ids.get(idx).map(|id| id.as_str()) == Some(track_id) {
+                return idx;
+            }
+        }
+        self.track_ids
+            .iter()
+            .position(|id| id == track_id)
+            .unwrap_or(0)
+    }
+
     /// 播放上下文的稳定标识，用于冷却作用域隔离与上下文栈。
     pub fn context_key(&self) -> String {
         match self.source {
@@ -205,4 +223,45 @@ pub enum PlaybackEvent {
         #[serde(rename = "trackId")]
         track_id: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(track_ids: Vec<&str>, start_index: Option<usize>) -> PlayContext {
+        PlayContext {
+            source: PlayContextSource::Playlist,
+            source_id: Some("pl-1".to_string()),
+            track_ids: track_ids.into_iter().map(|s| s.to_string()).collect(),
+            remote_only: Vec::new(),
+            played: Vec::new(),
+            start_index,
+        }
+    }
+
+    #[test]
+    fn resolve_start_index_prefers_explicit_index_for_duplicates() {
+        // 歌单内同一曲目出现两次：双击第二次时须定位到第二处，
+        // 否则“下一首”会从第一处之后继续，表现为跳出所见队列位置。
+        let c = ctx(vec!["a", "b", "a", "c"], Some(2));
+        assert_eq!(c.resolve_start_index("a"), 2);
+    }
+
+    #[test]
+    fn resolve_start_index_falls_back_to_first_match() {
+        let c = ctx(vec!["a", "b", "a"], None);
+        assert_eq!(c.resolve_start_index("a"), 0);
+        assert_eq!(c.resolve_start_index("b"), 1);
+    }
+
+    #[test]
+    fn resolve_start_index_ignores_mismatched_or_oob() {
+        // startIndex 指向不同曲目或越界时回落首个匹配，不错位。
+        let c = ctx(vec!["a", "b"], Some(1));
+        assert_eq!(c.resolve_start_index("a"), 0);
+        let c = ctx(vec!["a", "b"], Some(9));
+        assert_eq!(c.resolve_start_index("b"), 1);
+        assert_eq!(c.resolve_start_index("missing"), 0);
+    }
 }

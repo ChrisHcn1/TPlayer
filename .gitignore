@@ -13,6 +13,10 @@ src-tauri/target
 src-tauri/gen
 # 一次性构建辅助脚本生成的临时目录（含 fingerprint / CACHEDIR.TAG 等，12000+ 文件）
 src-tauri/target-check-tmp/
+src-tauri/target-verify/
+
+# 带日期的 Rust 源文件备份
+src-tauri/src/**/mod_*_*_*.rs
 
 # 升级签名密钥目录（勿入库）
 src-tauri/.tauri-signing/
@@ -138,3 +142,6 @@ TPlayer_Sync_技术方案_V4.md
 design/
 .trae/
 docs/
+
+# 本地截图/临时验证目录（不入库）
+.screenshots/

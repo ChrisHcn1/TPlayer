@@ -105,6 +105,13 @@ export const FEATURE_MOUNTS: readonly FeatureMount[] = [
     host: 'shell',
   },
   {
+    // 现代新界面（ui-pro）：外壳层令牌注入（skins/pro.ts）+ ModernShell 渲染，
+    // 与 amber/penpot 同属「界面主题」互斥组；关闭时移除样式与标记，零残留。
+    id: 'pro-ui',
+    gate: { kind: 'lab-switch', id: 'pro-ui' },
+    host: 'shell',
+  },
+  {
     // CD 封面流主题：呈现层组件自门控（NowPlayingOverlay / TouchDrivingMode 内
     // isFeatureEnabled('cd-coverflow')），无启动钩子、无后端开关，关闭时零影响。
     id: 'cd-coverflow',

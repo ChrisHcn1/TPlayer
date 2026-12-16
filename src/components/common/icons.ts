@@ -33,6 +33,10 @@ export const ICONS: Record<string, string> = {
   'list-music': g(
     '<path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/>',
   ),
+  // 列显示开关（曲目表头右端）：两竖分栏 + 外框，24 网格描边规范
+  columns: g(
+    '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="M15 3v18"/>',
+  ),
   swap: g(
     '<path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/>',
   ),
@@ -137,6 +141,9 @@ export const ICONS: Record<string, string> = {
     '<circle cx="12" cy="13" r="8"/><path d="M12 9.5V13l2.5 1.8"/><path d="M9 2h6"/><path d="M12 2v3"/>',
   ),
   'corner-down-left': g('<path d="m9 10-5 5 5 5"/><path d="M4 15h11a5 5 0 0 0 5-5V5"/>'),
+
+  // 倍速：仪表盘造型（播放条「⋯ 更多」菜单的播放速率入口）
+  speed: g('<path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 14 3.5-5.5"/><circle cx="12" cy="14" r="1"/>'),
 
   /* ---- M1 列表 / 排序 / 空态 / 歌单动作 ---- */
   inbox: g(

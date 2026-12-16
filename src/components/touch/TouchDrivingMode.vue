@@ -40,8 +40,8 @@ const progress = computed(() => {
 
 const lyricLine = computed(() => {
   const data = lyrics.value
-  if (!data?.synced || !data.lines?.length) return ''
-  const index = lyricsStore.activeLineIndexAt(snapshot.value.positionMs)
+  if (!data?.lines?.length) return ''
+  const index = lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs)
   return index >= 0 ? (data.lines[index]?.text ?? '') : ''
 })
 
@@ -210,7 +210,9 @@ function nudge(deltaMs: number): void {
 .drive {
   position: fixed;
   inset: 0;
-  z-index: 420;
+  /* 全屏接管层：盖住壳内整屏层（播放页 / 抽屉），但必须低于全局浮层
+     （--z-dropdown=500 起），否则驾驶模式里的菜单 / 对话框 / Toast 全被吞掉。 */
+  z-index: var(--z-fullscreen, 420);
   display: flex;
   flex-direction: column;
   gap: clamp(10px, 2vh, 22px);

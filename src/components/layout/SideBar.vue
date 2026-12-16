@@ -20,7 +20,7 @@
  *     本组件只"读取状态 + 触发切换"，不自行维护折叠标志；折叠把手位于侧栏右缘垂直居中；
  *     窗口高度 < 560px 时底部组转图标行属 M1。
  */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
 import { useLayout } from '../../composables/useLayout'
@@ -39,8 +39,30 @@ import MobileNavTabs from './MobileNavTabs.vue'
 const { scrollSections: scrollGroups, bottomItems } = useNavGroups()
 
 const route = useRoute()
+
+/**
+ * 低频浏览项（流派 / 分轨专辑）：收进「更多浏览」二级展开，降低一级导航密度。
+ * 仅桌面侧栏折叠；Android 顶部页签（MobileNavTabs）不受影响。
+ * 展开后点击 = 2 步，满足「路径不超过 2 步」；当前路由命中折叠项时自动展开并高亮。
+ */
+const FOLDED_NAV_NAMES: ReadonlySet<string> = new Set(['genres', 'cue'])
+const moreOpen = ref(false)
+
+/** 每组拆出主项与折叠项（只有含折叠项的组渲染「更多浏览」开关） */
+const sections = computed(() =>
+  scrollGroups.value.map((section) => ({
+    ...section,
+    items: section.items.filter((item) => !FOLDED_NAV_NAMES.has(item.name)),
+    folded: section.items.filter((item) => FOLDED_NAV_NAMES.has(item.name)),
+  })),
+)
+const foldActive = computed(() => FOLDED_NAV_NAMES.has(String(route.name)))
+const showFolded = computed(() => moreOpen.value || foldActive.value)
 // 折叠状态与切换方法均来自布局外壳（§2.3 折叠三原则 1）：本组件不持有折叠标志
-const { isSidebarCollapsed, toggleSidebar } = useLayout()
+const { isSidebarCollapsed, toggleSidebar, layoutTier } = useLayout()
+// 窄档（<760px）外壳列宽已是 64px 图标条，但折叠业务状态未必为 true；
+// 若仍渲染文字标签会竖排溢出到内容区。视觉折叠 = 显式折叠 或 窄档。
+const visuallyCollapsed = computed(() => isSidebarCollapsed.value || layoutTier.value === 'narrow')
 // 导航皮肤：默认经典（侧栏原列表）；黑胶封套皮肤下曲库分组改用竖向封套卡
 const settingsStore = useSettingsStore()
 
@@ -65,7 +87,7 @@ const collapseHint = computed(() =>
 <template>
   <nav
     class="sidebar"
-    :class="{ 'sidebar--collapsed': isSidebarCollapsed }"
+    :class="{ 'sidebar--collapsed': visuallyCollapsed }"
     :aria-label="t('sidebar.mainNav')"
   >
     <!--
@@ -88,26 +110,57 @@ const collapseHint = computed(() =>
 
     <!-- 曲库组 / 工具组：内容超出时仅本区域滚动，底部固定组不随滚动位移（§2.3） -->
     <div class="sidebar__scroll u-scroll">
-      <section v-for="section in scrollGroups" :key="section.group" class="sidebar__group">
+      <section v-for="section in sections" :key="section.group" class="sidebar__group">
         <h2 class="sidebar__group-title">{{ section.label }}</h2>
         <!-- 桌面端「曲库」分组用黑胶封套卡呈现（仅黑胶皮肤；默认经典走下方原列表） -->
         <MobileNavTabs
           v-if="section.group === 'library' && caps.desktopLayout && settingsStore.skin === 'vinyl'"
           orientation="column"
         />
-        <ul v-else class="sidebar__list">
-          <li v-for="item in section.items" :key="item.name">
-            <RouterLink
-              class="sidebar__item"
-              :class="{ 'sidebar__item--current': isCurrent(item.name) }"
-              :aria-current="isCurrent(item.name) ? 'page' : undefined"
-              :to="item.path"
+        <template v-else>
+          <ul class="sidebar__list">
+            <li v-for="item in section.items" :key="item.name">
+              <RouterLink
+                class="sidebar__item"
+                :class="{ 'sidebar__item--current': isCurrent(item.name) }"
+                :aria-current="isCurrent(item.name) ? 'page' : undefined"
+                :to="item.path"
+              >
+                <Icon class="sidebar__icon" :name="item.icon" :size="20" />
+                <span class="sidebar__label">{{ item.label }}</span>
+              </RouterLink>
+            </li>
+          </ul>
+          <!-- 低频浏览项折叠：「更多浏览」开关（当前路由命中折叠项时自动展开） -->
+          <template v-if="section.folded.length">
+            <button
+              type="button"
+              class="sidebar__more"
+              :aria-expanded="showFolded"
+              @click="moreOpen = !moreOpen"
             >
-              <Icon class="sidebar__icon" :name="item.icon" :size="20" />
-              <span class="sidebar__label">{{ item.label }}</span>
-            </RouterLink>
-          </li>
-        </ul>
+              <Icon
+                class="sidebar__more-chevron"
+                :name="showFolded ? 'chevron-down' : 'chevron-right'"
+                :size="14"
+              />
+              <span>{{ resolveNavLabel('nav.moreBrowse') }}</span>
+            </button>
+            <ul v-if="showFolded" class="sidebar__list">
+              <li v-for="item in section.folded" :key="item.name">
+                <RouterLink
+                  class="sidebar__item"
+                  :class="{ 'sidebar__item--current': isCurrent(item.name) }"
+                  :aria-current="isCurrent(item.name) ? 'page' : undefined"
+                  :to="item.path"
+                >
+                  <Icon class="sidebar__icon" :name="item.icon" :size="20" />
+                  <span class="sidebar__label">{{ item.label }}</span>
+                </RouterLink>
+              </li>
+            </ul>
+          </template>
+        </template>
       </section>
     </div>
 
@@ -210,6 +263,38 @@ const collapseHint = computed(() =>
   margin-top: var(--space-1);
 }
 
+/* 「更多浏览」折叠开关：比导航项更轻量（无图标位、次级文字色），不与一级项混淆 */
+.sidebar__more {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  width: 100%;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-sm);
+  color: var(--color-text-tertiary);
+  text-align: left;
+  background-color: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: var(--transition-colors);
+}
+
+.sidebar__more:hover {
+  color: var(--color-text-primary);
+  background-color: var(--color-bg-hover);
+}
+
+.sidebar__more:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-focus);
+}
+
+.sidebar__more-chevron {
+  flex: 0 0 auto;
+}
+
 .sidebar__footer {
   flex: 0 0 auto;
   display: flex;
@@ -300,7 +385,8 @@ const collapseHint = computed(() =>
 }
 
 .sidebar--collapsed .sidebar__label,
-.sidebar--collapsed .sidebar__group-title {
+.sidebar--collapsed .sidebar__group-title,
+.sidebar--collapsed .sidebar__more span {
   /* 视觉隐藏而非 display:none —— 屏幕阅读器仍能读出项名与分组名（§6.4） */
   position: absolute;
   width: 1px;
@@ -311,5 +397,11 @@ const collapseHint = computed(() =>
   clip-path: inset(50%);
   white-space: nowrap;
   border: 0;
+}
+
+/* 折叠态：「更多浏览」只留箭头居中，与导航项图标位对齐 */
+.sidebar--collapsed .sidebar__more {
+  justify-content: center;
+  padding-inline: var(--space-2);
 }
 </style>

@@ -1,47 +1,86 @@
 {
-  "updated_at": "2026-12-10T02:39:29.131Z",
+  "updated_at": "2026-12-14T09:32:22.817Z",
   "source": "local",
   "repo": "ChrisHcn1/TPlayer",
   "latest": {
-    "version": "2.0.6",
-    "tag": "v2.0.6",
-    "name": "TPlayer v2.0.6",
+    "version": "2.0.7",
+    "tag": "v2.0.7",
+    "name": "TPlayer v2.0.7",
     "published_at": "2026-12-09T00:00:00.000Z",
     "url": "#download",
     "prerelease": false,
     "body": "# TPlayer v2.0.6 发布说明\r\n\r\n- **发布日期**：2026-12-09\r\n- **更新范围**：2026-11-27 至 2026-12-09（相对 v2.0.5 的累计变更）\r\n- **平台**：Windows x64（`TPlayer_2.0.6_x64-setup.exe`）、Android（`TPlayer_2.0.6_android.apk`）、MSIX（`TPlayer_2.0.6.0_x64.msix`）\r\n- **应用标识**：`com.tplayer`\r\n- **应用数据目录**：`%APPDATA%\\com.tplayer`（与 v2.0.0 起一致，无需迁移）\r\n\r\n## 本版重点\r\n\r\n### 1. N-03 无网同步：播放次数统计静默同步\r\n- Snapshot/Offer/Package DTO 携带 played_count / skip_count / updated_at 四元组\r\n- 接收端用 merge_playback_stats 合并，实现两设备播放次数统计静默同步，避免续播后队列回到初始曲目\r\n\r\n### 2. 全平台修复清单（Marvis 报告）P0/P1/P2 批次\r\n- A-01 DSD 筛选粘住修复（一次性消费 query 参数）\r\n- A-02 返回键卡死修复（MainActivity backWatchdog）\r\n- A-03 SAF 目录保留/不误删/并集处理\r\n- A-07 浏览器服务白名单收敛\r\n- A-09 Media3 残留删除\r\n- W-03 垃圾目录过滤下沉 + upsert 入库守卫 + 启动巡检\r\n- W-04 codec NULL 兜底\r\n- W-05 封面 singleflight 并发去重\r\n- W-06 播放进度 5s 定时落盘 + pagehide 收口\r\n- X-03 bundle.resources 按平台条件化\r\n- X-04 分平台更新清单管道落地\r\n- L-04/L-05 Linux 垃圾过滤与 Wayland 全局快捷键\r\n\r\n### 3. 驾驶模式与曲库扫描\r\n- CarShell 驾驶模式：常驻退出按钮、BACK_PRIORITY 分层返回、队列入口\r\n- QueuePickOverlay 共享组件（两壳通用）\r\n- 曲库扫描格式分布日志，formats.rs 唯一权威常量\r\n\r\n### 4. 桌面端性能优化\r\n- 封面缓存 LRU 上限 + 磁盘增量失效\r\n- search LIKE memoize\r\n\r\n### 5. Windows DoP 修复\r\n- wasapi_exclusive.rs::dop_supported() 改为 asio::is_available() 真实判定\r\n\r\n### 6. Android 构建与发布\r\n- Release 签名 APK 打包（arm64-v8a，54.7 MB）\r\n- sync-android-sources.ps1 全平台同步\r\n\r\n### 7. X-04 分平台更新清单\r\n- updater endpoint 改 latest-{{target}}.json 优先 + latest.json 回退\r\n- sync-site-downloads.ps1 产出 latest-windows.json（UTF-8 BOM）\r\n\r\n## 安装与升级\r\n\r\n- **全新安装 / 手动升级**：运行 `TPlayer_2.0.6_x64-setup.exe`，按向导完成；安装器会清理旧版程序，但保留 `%APPDATA%\\com.tplayer` 下的曲库与设置。\r\n- **应用内自动更新**：升级地址已切换到官网自托管 `https://tplayer.gleckes.cn/downloads/latest.json`。正式发版需在带签名的 Release 流程中生成 `latest.json` 与 `.sig`，再运行 `scripts/sync-site-downloads.ps1` 把 URL 改写为官网直链并同步到 `/downloads/`。\r\n- **Android**：下载 `TPlayer_2.0.6_android.apk`（arm64-v8a，已签名），覆盖安装。\r\n\r\n## 构建产物\r\n\r\nWindows NSIS：`src-tauri/target/release/bundle/nsis/`\r\n- `TPlayer_2.0.6_x64-setup.exe`\r\n\r\nWindows MSIX：`src-tauri/target/release/bundle/msix/`\r\n- `TPlayer_2.0.6.0_x64.msix`\r\n\r\nAndroid APK：`src-tauri/gen/android/app/build/outputs/apk/universal/release/`\r\n- `TPlayer.apk`\r\n\r\n网站发布清单：运行 `npm run sync:site` 后，会把上述新包复制到 `website/downloads/`，并从 `RELEASE_NOTES.md` 生成 `releases.json` 与 `SHA256SUMS.txt`。",
     "assets": [
       {
-        "name": "TPlayer_2.0.6_x64-setup.exe",
-        "size": 6984978,
+        "name": "TPlayer_2.0.7_x64-setup.exe",
+        "size": 7053332,
         "platform": "Windows",
-        "url": "downloads/TPlayer_2.0.6_x64-setup.exe",
-        "sha256": "711972323edb3afe11159cccbd2bec454ae189940f8ea3282f9e6b9045f0b5d1"
+        "url": "downloads/TPlayer_2.0.7_x64-setup.exe",
+        "sha256": "50eb1d82d3ebf7d0bdc52a18c5617850a488f1ebc13d42c3c3312d04422c4f1b"
       },
       {
-        "name": "TPlayer_2.0.6.0_x64.msix",
-        "size": 11010972,
+        "name": "TPlayer_2.0.7.0_x64.msix",
+        "size": 10293895,
         "platform": "Windows",
-        "url": "downloads/TPlayer_2.0.6.0_x64.msix",
-        "sha256": "8ca145627fcfa2f0fd07046b6e7fcac91fbe754204544e7aeca7f8b42ec51537"
+        "url": "downloads/TPlayer_2.0.7.0_x64.msix",
+        "sha256": "c0e8c97911c2204977a407ab43c4ebe46ffa95c3cc1998624738cd0e03387b54"
       },
       {
-        "name": "TPlayer_2.0.6_android.apk",
-        "size": 54779921,
+        "name": "TPlayer_2.0.7_android.apk",
+        "size": 54898705,
         "platform": "Android",
-        "url": "downloads/TPlayer_2.0.6_android.apk",
-        "sha256": "dcafc17d9b5f45d2f7c9a03f08efde36471529042c283616bf9c3417d29bfbb1"
+        "url": "downloads/TPlayer_2.0.7_android.apk",
+        "sha256": "dee766c69ca7200747972d0f825c158fdcb094a7b15706e93d82d57e01ccef4a"
       }
     ],
     "installer": {
-      "name": "TPlayer_2.0.6_x64-setup.exe",
-      "size": 6984978,
+      "name": "TPlayer_2.0.7_x64-setup.exe",
+      "size": 7053332,
       "platform": "Windows",
-      "url": "downloads/TPlayer_2.0.6_x64-setup.exe",
-      "sha256": "711972323edb3afe11159cccbd2bec454ae189940f8ea3282f9e6b9045f0b5d1"
+      "url": "downloads/TPlayer_2.0.7_x64-setup.exe",
+      "sha256": "50eb1d82d3ebf7d0bdc52a18c5617850a488f1ebc13d42c3c3312d04422c4f1b"
     }
   },
   "releases": [
+    {
+      "version": "2.0.7",
+      "tag": "v2.0.7",
+      "name": "TPlayer v2.0.7",
+      "published_at": "2026-12-09T00:00:00.000Z",
+      "url": "#download",
+      "prerelease": false,
+      "body": "# TPlayer v2.0.6 发布说明\r\n\r\n- **发布日期**：2026-12-09\r\n- **更新范围**：2026-11-27 至 2026-12-09（相对 v2.0.5 的累计变更）\r\n- **平台**：Windows x64（`TPlayer_2.0.6_x64-setup.exe`）、Android（`TPlayer_2.0.6_android.apk`）、MSIX（`TPlayer_2.0.6.0_x64.msix`）\r\n- **应用标识**：`com.tplayer`\r\n- **应用数据目录**：`%APPDATA%\\com.tplayer`（与 v2.0.0 起一致，无需迁移）\r\n\r\n## 本版重点\r\n\r\n### 1. N-03 无网同步：播放次数统计静默同步\r\n- Snapshot/Offer/Package DTO 携带 played_count / skip_count / updated_at 四元组\r\n- 接收端用 merge_playback_stats 合并，实现两设备播放次数统计静默同步，避免续播后队列回到初始曲目\r\n\r\n### 2. 全平台修复清单（Marvis 报告）P0/P1/P2 批次\r\n- A-01 DSD 筛选粘住修复（一次性消费 query 参数）\r\n- A-02 返回键卡死修复（MainActivity backWatchdog）\r\n- A-03 SAF 目录保留/不误删/并集处理\r\n- A-07 浏览器服务白名单收敛\r\n- A-09 Media3 残留删除\r\n- W-03 垃圾目录过滤下沉 + upsert 入库守卫 + 启动巡检\r\n- W-04 codec NULL 兜底\r\n- W-05 封面 singleflight 并发去重\r\n- W-06 播放进度 5s 定时落盘 + pagehide 收口\r\n- X-03 bundle.resources 按平台条件化\r\n- X-04 分平台更新清单管道落地\r\n- L-04/L-05 Linux 垃圾过滤与 Wayland 全局快捷键\r\n\r\n### 3. 驾驶模式与曲库扫描\r\n- CarShell 驾驶模式：常驻退出按钮、BACK_PRIORITY 分层返回、队列入口\r\n- QueuePickOverlay 共享组件（两壳通用）\r\n- 曲库扫描格式分布日志，formats.rs 唯一权威常量\r\n\r\n### 4. 桌面端性能优化\r\n- 封面缓存 LRU 上限 + 磁盘增量失效\r\n- search LIKE memoize\r\n\r\n### 5. Windows DoP 修复\r\n- wasapi_exclusive.rs::dop_supported() 改为 asio::is_available() 真实判定\r\n\r\n### 6. Android 构建与发布\r\n- Release 签名 APK 打包（arm64-v8a，54.7 MB）\r\n- sync-android-sources.ps1 全平台同步\r\n\r\n### 7. X-04 分平台更新清单\r\n- updater endpoint 改 latest-{{target}}.json 优先 + latest.json 回退\r\n- sync-site-downloads.ps1 产出 latest-windows.json（UTF-8 BOM）\r\n\r\n## 安装与升级\r\n\r\n- **全新安装 / 手动升级**：运行 `TPlayer_2.0.6_x64-setup.exe`，按向导完成；安装器会清理旧版程序，但保留 `%APPDATA%\\com.tplayer` 下的曲库与设置。\r\n- **应用内自动更新**：升级地址已切换到官网自托管 `https://tplayer.gleckes.cn/downloads/latest.json`。正式发版需在带签名的 Release 流程中生成 `latest.json` 与 `.sig`，再运行 `scripts/sync-site-downloads.ps1` 把 URL 改写为官网直链并同步到 `/downloads/`。\r\n- **Android**：下载 `TPlayer_2.0.6_android.apk`（arm64-v8a，已签名），覆盖安装。\r\n\r\n## 构建产物\r\n\r\nWindows NSIS：`src-tauri/target/release/bundle/nsis/`\r\n- `TPlayer_2.0.6_x64-setup.exe`\r\n\r\nWindows MSIX：`src-tauri/target/release/bundle/msix/`\r\n- `TPlayer_2.0.6.0_x64.msix`\r\n\r\nAndroid APK：`src-tauri/gen/android/app/build/outputs/apk/universal/release/`\r\n- `TPlayer.apk`\r\n\r\n网站发布清单：运行 `npm run sync:site` 后，会把上述新包复制到 `website/downloads/`，并从 `RELEASE_NOTES.md` 生成 `releases.json` 与 `SHA256SUMS.txt`。",
+      "assets": [
+        {
+          "name": "TPlayer_2.0.7_x64-setup.exe",
+          "size": 7053332,
+          "platform": "Windows",
+          "url": "downloads/TPlayer_2.0.7_x64-setup.exe",
+          "sha256": "50eb1d82d3ebf7d0bdc52a18c5617850a488f1ebc13d42c3c3312d04422c4f1b"
+        },
+        {
+          "name": "TPlayer_2.0.7.0_x64.msix",
+          "size": 10293895,
+          "platform": "Windows",
+          "url": "downloads/TPlayer_2.0.7.0_x64.msix",
+          "sha256": "c0e8c97911c2204977a407ab43c4ebe46ffa95c3cc1998624738cd0e03387b54"
+        },
+        {
+          "name": "TPlayer_2.0.7_android.apk",
+          "size": 54898705,
+          "platform": "Android",
+          "url": "downloads/TPlayer_2.0.7_android.apk",
+          "sha256": "dee766c69ca7200747972d0f825c158fdcb094a7b15706e93d82d57e01ccef4a"
+        }
+      ],
+      "installer": {
+        "name": "TPlayer_2.0.7_x64-setup.exe",
+        "size": 7053332,
+        "platform": "Windows",
+        "url": "downloads/TPlayer_2.0.7_x64-setup.exe",
+        "sha256": "50eb1d82d3ebf7d0bdc52a18c5617850a488f1ebc13d42c3c3312d04422c4f1b"
+      }
+    },
     {
       "version": "2.0.6",
       "tag": "v2.0.6",

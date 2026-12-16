@@ -83,6 +83,7 @@
     "theme-to-light": "라이트",
     "theme-to-dark": "다크",
     "collapse": "접기",
+    "moreBrowse": "더 보기",
     "expand": "펼치기",
     "collapse-hint": "사이드바 접기(Ctrl+B)",
     "expand-hint": "사이드바 펼치기(Ctrl+B)",
@@ -155,6 +156,8 @@
     "favoriteHint": "즐겨찾기(F)",
     "unfavoriteHint": "즐겨찾기 해제(F)",
     "sleepTimer": "취침 타이머",
+    "moreMenu": "추가 재생 옵션",
+    "moreMenuHint": "취침 타이머, 배속, 이퀄라이저, 신호 체인",
     "sleepAfterTrack": "현재 곡 재생 후 정지",
     "sleepRemaining": "{minutes}분 {seconds}초 후 일시정지",
     "sleepRemainingSec": "{seconds}초 후 일시정지",
@@ -210,6 +213,18 @@
       "car": "차량"
     },
     "eqBypass": "A/B 바이패스",
+    "eqAutoTitle": "자동 EQ(LMS 적응)",
+    "eqAutoEnable": "자동 추적 사용",
+    "eqAutoTarget": "목표 곡선",
+    "eqAutoTargetFlat": "플랫",
+    "eqAutoTargetWarmth": "따뜻함",
+    "eqAutoTargetClarity": "선명함",
+    "eqAutoTargetCustom": "사용자 지정",
+    "eqAutoStrength": "목표 강도",
+    "eqAutoStep": "수렴 스텝",
+    "eqAutoOrder": "필터 차수",
+    "eqAutoInterval": "업데이트 주기(ms)",
+    "eqAutoHint": "실시간 대역 에너지를 기반으로 LMS가 목표 곡선을 추적합니다. 재생을 중단하지 않고 매개변수를 핫 업데이트합니다.",
     "eqFilter": {
       "peaking": "피킹",
       "lowShelf": "저역 셸프",
@@ -249,6 +264,23 @@
     "lyricsLater": "가사 0.5초 늦추기"
   },
   "settings": {
+    "modeLabel": "설정 모드",
+    "modeSimple": "일반",
+    "modeAdvanced": "고급",
+    "modeSimpleHint": "일상 재생과 라이브러리 관리에 필요한 항목만 표시하고 전문 항목은 고급으로 모읍니다.",
+    "modeAdvancedHint": "진단, 랩, 전문 오디오 옵션을 포함한 모든 설정을 표시합니다.",
+    "loudnessCoverageLabel": "라우드니스 분석 범위",
+    "loudnessCoverage": "{analyzed}/{total}곡 분석 완료. 미분석 곡은 태그 게인 또는 라이브러리 중앙값으로 재생됩니다",
+    "loudnessAnalyze": "누락 곡 분석",
+    "loudnessAnalyzeRunning": "분석 중…",
+    "loudnessAnalyzeDone": "{count}곡 분석 완료. 다음 재생부터 적용됩니다",
+    "loudnessAnalyzeEmpty": "분석할 곡이 없습니다",
+    "loudnessAnalyzeFailed": "라우드니스 분석 실패. 잠시 후 다시 시도하세요",
+    "loudnessReanalyzeHint": "\"전체 재분석\"은 자체 EBU R128 결과로 내장 ReplayGain 태그를 덮어써 라이브러리 게인 출처를 하나로 통일합니다. 전체 곡을 다시 디코딩하므로 유휴 시간에 실행하세요",
+    "loudnessReanalyze": "전체 재분석(태그 덮어쓰기)",
+    "loudnessReanalyzeRunning": "재분석 중…",
+    "loudnessReanalyzeDone": "{count}곡 재분석 완료. 내장 태그가 덮어써졌습니다",
+    "loudnessReanalyzeEmpty": "재분석할 곡이 없습니다",
     "navLabel": "설정 탭",
     "group": {
       "preferences": "환경 설정",
@@ -310,6 +342,7 @@
     "lyrics": "가사",
     "tools": "도구",
     "lab": "실험실",
+    "advanced": "고급 기능",
     "diagnostics": "진단 및 벤치마크",
     "update": "업데이트",
     "about": "정보",
@@ -548,7 +581,7 @@
     "outputModeAsioExperimental": "ASIO는 실험적 출력입니다. 공개 인터페이스로 ASIO를 직접 제어하므로 일반 곡으로 먼저 재생을 확인하세요.",
     "dsdModeTitle": "DSD 네이티브 출력(DoP)",
     "dsdModeDesc": ".dsf / .dff를 DoP로 직접 출력해 PCM 변환을 우회합니다(WASAPI 독점 또는 ASIO 필요, EQ / 크로스피드 꺼짐).",
-    "dsdModeHint": "조건이 맞지 않으면 자동으로 PCM 디코딩으로 대체되고 상태에 이유가 표시됩니다. DoP는 1-bit 비트스트림이므로 음량이 100%여야 하고 음소거가 아니어야 합니다.",
+    "dsdModeHint": "장치가 DoP를 전달할 수 없으면 자동으로 PCM 디코딩으로 대체되고 상태에 이유가 표시됩니다. DoP는 1-bit 비트스트림이므로 앱 볼륨과 DSP를 우회합니다. DAC 또는 하드웨어 볼륨으로 조절하세요.",
     "dsdModeOn": "DSD DoP 출력을 켰습니다",
     "dsdModeOff": "DSD 네이티브 출력을 껐습니다",
     "dsdModeFailed": "DSD 출력 전환 실패",
@@ -561,7 +594,11 @@
     "outputStatusNotBitPerfect": "Bit-Perfect 아님",
     "outputStatusIdle": "아직 재생이 시작되지 않았습니다",
     "outputStatusFrames": "{frames} 프레임 출력됨",
-    "workspace": "워크스페이스"
+    "workspace": "워크스페이스",
+    "trackCoverTitle": "트랙 커버",
+    "trackCoverDesc": "트랙 목록의 각 행 제목 앞에 커버 썸네일(모서리가 둥근 직사각형)을 표시합니다. 끄면 목록이 더 간결해지고 긴 목록 스크롤도 가벼워집니다.",
+    "trackCoverEnable": "트랙 커버 표시",
+    "trackCoverEnableHint": "끄면 트랙 행의 커버 썸네일이 숨겨집니다. 플레이어 바와 차량용 큰 커버는 영향을 받지 않습니다"
   },
   "empty": {
     "playlists": "아직 재생 목록이 없습니다. 하나 만들어 음악 정리를 시작해 보세요.",
@@ -685,7 +722,10 @@
     "filterPlaceholder": "제목 / 아티스트 / 앨범 검색",
     "emptyTitle": "라이브러리 검색",
     "emptyDescription": "위에서 트랙, 아티스트 또는 앨범 이름을 입력하세요. 언제든 Ctrl+K로 전체 검색도 가능합니다",
-    "noMatchDescription": "다른 키워드를 시도하거나 명령 팔레트(Ctrl+K)에서 앨범과 아티스트를 확인하세요"
+    "noMatchDescription": "다른 키워드를 시도하거나 명령 팔레트(Ctrl+K)에서 앨범과 아티스트를 확인하세요",
+    "matchModeLabel": "매치 모드",
+    "modeFuzzy": "퍼지",
+    "modeExact": "정확"
   },
   "converter": {
     "title": "오디오 변환",
@@ -868,7 +908,7 @@
     }
   },
   "lab": {
-    "intro": "실험실 모드: 더 많은 기능을 준비 중입니다. 실험실 기능은 기본적으로 꺼져 있고 기존 기능과 분리되어 있으며, 켜면 바로 사용할 수 있고 완성되면 정식 버전에 포함됩니다.",
+    "intro": "고급 기능: 저빈도·전문 기능을 분류별로 모아 두었습니다. 실험 기능은 기본적으로 꺼져 있고 기존 기능과 분리되어 있으며, 켜면 바로 사용할 수 있고 완성되면 정식 버전에 포함됩니다.",
     "custom": "사용자 지정",
     "devSuffix": "(개발 중)",
     "feature": {
@@ -927,6 +967,10 @@
       "penpotUi": {
         "name": "프레시 UI",
         "description": "4가지 브랜드 팔레트(민트 / 스카이 / 코랄 / 라벤더) × 라이트·다크 = 8가지 테마의 디자인 시스템: 통일된 색상, 라운딩, 그림자 계층으로 전체 화면을 스킨 변경합니다. 스위치를 끄면 기존 화면으로 복원됩니다"
+      },
+      "proUi": {
+        "name": "모던 UI",
+        "description": "큰 커버의 몰입형 레이아웃, 브랜드 색상 재생 컨트롤, 둥근 카드 계층. 앰버 / 프레시와 나란한 독립 테마이며, 다른 테마로 전환하면 기존 화면으로 복원됩니다"
       },
       "cdCoverflow": {
         "name": "CD 커버 플로우",
@@ -1122,6 +1166,16 @@
     "metaVerifyIdle": "대기 중",
     "metaVerifyDesc": "누락된 정보만 보완하며 이미 표시한 내용은 덮어쓰지 않습니다. 인식이 잘못되면 우클릭 「메타데이터 인식」으로 곡별로 바로잡을 수 있습니다.",
     "wip": "기능을 개발 중입니다. 기대해 주세요.",
+    "section": {
+      "aria": "고급 기능 분류",
+      "output": "오디오 출력",
+      "sync": "다중 기기 동기화",
+      "network": "네트워크 및 온라인",
+      "library": "라이브러리 관리",
+      "ui": "인터페이스 및 모드",
+      "system": "시스템 및 성능",
+      "empty": "이 플랫폼에서는 이 분류에 사용 가능한 기능이 없습니다"
+    },
     "workspace": {
       "title": "모듈형 워크스페이스",
       "experimental": "실험 기능",
@@ -1574,7 +1628,9 @@
     "trackNumber": "트랙",
     "lyrics": "가사",
     "noLyricsFound": "가사를 찾지 못했습니다",
-    "columnIndex": "번호"
+    "columnIndex": "번호",
+    "columnsMenu": "열 표시",
+    "cover": "커버"
   },
   "quality": {
     "label": {
@@ -1609,7 +1665,10 @@
     "play": "{title} 재생"
   },
   "emptyState": {
-    "defaultTitle": "내용 없음"
+    "defaultTitle": "내용 없음",
+    "loading": "불러오는 중…",
+    "error": "불러오지 못했습니다",
+    "retry": "다시 시도"
   },
   "searchBox": {
     "placeholder": "트랙 / 앨범 / 아티스트 검색"
@@ -1678,7 +1737,7 @@
     "dLibrary": "미디어 라이브러리 설정 탭 열기",
     "cLyrics": "가사 설정",
     "dLyrics": "가사 설정 탭 열기",
-    "cLab": "실험실",
+    "cLab": "고급 기능",
     "dLab": "실험실 탭 열기",
     "cUpdate": "업데이트 설정",
     "dUpdate": "업데이트 설정 탭 열기",

@@ -27,7 +27,7 @@ const snapshot = computed(() => playerStore.snapshot)
 const currentLine = computed(() => {
   const l = lyricsStore.lyrics
   if (!l) return { text: '', translation: '' }
-  const idx = l.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1
+  const idx = lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs)
   const line = idx >= 0 ? l.lines[idx] : undefined
   return {
     text: toSingleLineLyric(line?.text),

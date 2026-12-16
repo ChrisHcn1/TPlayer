@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cover::{clamp_thumb_max, COVER_THUMB_MAX};
 use crate::error::{AppError, AppResult};
 use crate::player::engine::EqConfig;
 use crate::player::limiter::LimiterConfig;
@@ -60,6 +61,21 @@ pub struct AppConfig {
     /// 自动更新相关持久化状态（每日节流 / 跳过版本 / 安装记录）。
     #[serde(default)]
     pub updater: UpdaterConfig,
+    /// 展示用封面缩略图最大边长（px）。车机/弱 GPU 设备调小可显著降低位图内存与解码开销。
+    #[serde(rename = "coverMaxSize", default)]
+    pub cover_max_size: u32,
+    /// 设置页视图模式：`simple`（默认，常规模式）/ `advanced`（高级模式）。
+    ///
+    /// 只控制设置项与页签的可见性，不影响任何设置项本体与播放行为。
+    /// 必须随配置持久化：`settings_save` 为整体替换语义，若不在此结构声明该字段，
+    /// 前端写入的视图模式会被反序列化丢弃，重启后回落常规模式。
+    #[serde(rename = "settingsMode", default = "default_settings_mode")]
+    pub settings_mode: String,
+}
+
+/// 设置页视图模式默认值：常规模式（隐藏低频高级项）。
+fn default_settings_mode() -> String {
+    "simple".to_string()
 }
 
 /// 实验室配置：各实验功能开关。
@@ -275,6 +291,11 @@ pub struct AudioConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        // 车机 / Android WebView 默认更保守，避免大位图把渲染进程拖垮；桌面维持原值。
+        #[cfg(target_os = "android")]
+        let cover_max_size = 256;
+        #[cfg(not(target_os = "android"))]
+        let cover_max_size = COVER_THUMB_MAX;
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             library_dirs: Vec::new(),
@@ -290,11 +311,29 @@ impl Default for AppConfig {
             quit_on_close: false,
             lab: LabConfig::default(),
             updater: UpdaterConfig::default(),
+            cover_max_size,
+            settings_mode: default_settings_mode(),
         }
     }
 }
 
 impl AppConfig {
+    /// 收敛脏值与旧版字段；所有读写入口都会调用，避免非法尺寸进入解码/缓存路径。
+    pub fn normalize(&mut self) {
+        if self.schema_version == 0 {
+            self.schema_version = CONFIG_SCHEMA_VERSION;
+        }
+        if self.cover_max_size == 0 {
+            self.cover_max_size = Self::default().cover_max_size;
+        }
+        self.cover_max_size = clamp_thumb_max(self.cover_max_size);
+        // 视图模式只有 simple / advanced 两种：脏数据一律回落常规模式，
+        // 避免前端拿到未知值后页签过滤逻辑失效。
+        if self.settings_mode != "advanced" {
+            self.settings_mode = default_settings_mode();
+        }
+    }
+
     /// 读取配置。文件缺失正常回落默认；内容损坏时先把原文件备份为 `config.json.bak`
     /// 再回落默认，避免半写入 / 截断的配置被静默当作空配置（曾导致曲库白名单丢失）。
     pub fn load(path: &PathBuf) -> Self {
@@ -305,9 +344,7 @@ impl AppConfig {
         match serde_json::from_str::<AppConfig>(&content) {
             Ok(mut cfg) => {
                 // 旧版配置（缺 schemaVersion = 0）先归一到当前版本；字段迁移由 serde default 承担。
-                if cfg.schema_version == 0 {
-                    cfg.schema_version = CONFIG_SCHEMA_VERSION;
-                }
+                cfg.normalize();
                 cfg
             }
             Err(_) => {

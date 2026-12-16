@@ -67,8 +67,12 @@ function runAction(id: number): void {
 </script>
 
 <template>
-  <div class="toast-container">
-    <TransitionGroup name="toast" tag="div" class="toast-stack">
+  <!-- Teleport 到 body：#app 设有 isolation:isolate（main.css），若留在 #app 内，
+       z-index:700 会被钳制在该层叠上下文里，仍低于 body 级 teleport 的 modal(600)/
+       dropdown(500)，Toast 会被对话框 / 右键菜单盖住。悬浮歌词属独立浮层不在此列。 -->
+  <Teleport to="body">
+    <div class="toast-container">
+      <TransitionGroup name="toast" tag="div" class="toast-stack">
       <div
         v-for="item in toasts"
         :key="item.id"
@@ -102,8 +106,9 @@ function runAction(id: number): void {
           <Icon name="close" :size="14" />
         </button>
       </div>
-    </TransitionGroup>
-  </div>
+      </TransitionGroup>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>

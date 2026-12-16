@@ -198,8 +198,8 @@ pub fn refresh_policy(state: &AppState) -> AppResult<SyncResumePolicyDto> {
     let events = {
         let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
         match scope {
-            CooldownScope::Context => library.play_events_in_context(&context_key, since),
-            CooldownScope::Global => library.play_events_all_contexts(since),
+            CooldownScope::Context => library.play_events_in_context(&context_key, since)?,
+            CooldownScope::Global => library.play_events_all_contexts(since)?,
         }
     };
 
@@ -369,7 +369,7 @@ pub fn sync_resume_track_status(
     // ③ library 锁：读事件（立即释放）
     let events = {
         let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-        library.play_events_for_track(&track_id, MAX_EVENTS_PER_TRACK)
+        library.play_events_for_track(&track_id, MAX_EVENTS_PER_TRACK)?
     };
 
     let now = chrono::Utc::now().timestamp_millis();

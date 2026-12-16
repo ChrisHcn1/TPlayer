@@ -24,18 +24,65 @@ pub fn set_output_rate_override(rate: Option<u32>) {
     OUTPUT_RATE_OVERRIDE.store(rate.unwrap_or(0), Ordering::Relaxed);
 }
 
+/// 设备采样率缓存：Android/Oboe 上每次 `default_output_config()` 会触发约 52 次
+/// JNI 枚举（13 档采样率 × 2 声道掩码 × 2 格式），每首歌 play/preload 都查一次
+/// 会在弱车机上明显拖慢起播并放大预加载超时。设备采样率只在重建输出流时变化，
+/// 由 `invalidate_device_rate_cache()` 清除后重新查询。
+static DEVICE_RATE_CACHE: AtomicU32 = AtomicU32::new(0);
+
+/// 设备默认输出格式缓存（采样率, 位深, 声道数）：同 `DEVICE_RATE_CACHE`，
+/// 避免 publish_output_status 每次起播/预加载都再触发一轮 52 次 JNI 枚举。
+static DEVICE_FORMAT_CACHE: Mutex<Option<(u32, u16, u16)>> = Mutex::new(None);
+
+/// 输出流重建 / 切换设备后调用：下次查询重新读取设备默认配置。
+pub fn invalidate_device_rate_cache() {
+    DEVICE_RATE_CACHE.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = DEVICE_FORMAT_CACHE.lock() {
+        *g = None;
+    }
+}
+
+/// 读取当前输出设备的默认格式 `(采样率, 位深, 声道数)`（带缓存）。
+pub fn device_output_format() -> Option<(u32, u16, u16)> {
+    if let Ok(g) = DEVICE_FORMAT_CACHE.lock() {
+        if let Some(v) = *g {
+            return Some(v);
+        }
+    }
+    let cfg = default_host()
+        .default_output_device()
+        .and_then(|d| d.default_output_config().ok())?;
+    let v = (
+        cfg.sample_rate().0,
+        (cfg.sample_format().sample_size() * 8) as u16,
+        cfg.channels(),
+    );
+    if let Ok(mut g) = DEVICE_FORMAT_CACHE.lock() {
+        *g = Some(v);
+    }
+    Some(v)
+}
+
 /// 读取当前音频输出设备的采样率。独占生效时优先返回独占协商值；
-/// 否则查 cpal 默认设备，失败回落 48_000。
+/// 否则查 cpal 默认设备（带缓存），失败回落 48_000。
 pub fn device_sample_rate() -> u32 {
     let override_rate = OUTPUT_RATE_OVERRIDE.load(Ordering::Relaxed);
     if override_rate > 0 {
         return override_rate;
     }
-    default_host()
+    let cached = DEVICE_RATE_CACHE.load(Ordering::Relaxed);
+    if cached > 0 {
+        return cached;
+    }
+    let rate = default_host()
         .default_output_device()
         .and_then(|d| d.default_output_config().ok())
         .map(|c| c.sample_rate().0)
-        .unwrap_or(48_000)
+        .unwrap_or(48_000);
+    if rate > 0 {
+        DEVICE_RATE_CACHE.store(rate, Ordering::Relaxed);
+    }
+    rate
 }
 
 /// 有状态立体声重采样器：在生产者线程内跨批保持插值相位，

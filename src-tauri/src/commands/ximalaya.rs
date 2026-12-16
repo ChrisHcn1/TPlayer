@@ -122,8 +122,7 @@ fn play_blocking(app: &AppHandle, raw_path: &str) -> AppResult<XimalayaPlayResul
         track_ids: vec![track.id.clone()],
             remote_only: Vec::new(),
             played: Vec::new(),
-            remote_only: Vec::new(),
-            played: Vec::new(),
+            start_index: None,
     };
 
     let state = app.state::<AppState>().inner();

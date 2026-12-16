@@ -86,7 +86,7 @@ async fn start_stack(state: &AppState) -> AppResult<()> {
     // 已配对设备先灌入握手白名单，对方重启后直连不会被当作首次配对要求 SAS。
     let pairings = {
         let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-        library.sync_pairings()
+        library.sync_pairings()?
     };
     state.sync.restore_pairings(&pairings);
     state.sync.start_discovery().await?;
@@ -96,7 +96,7 @@ async fn start_stack(state: &AppState) -> AppResult<()> {
     // 随后 reconnect 循环自动建立会话（类蓝牙自动回连）。探测失败不阻塞启动。
     let peers = {
         let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-        library.sync_peers()
+        library.sync_peers()?
     };
     let manager = state.sync.clone();
     tokio::spawn(async move {
@@ -188,7 +188,7 @@ pub fn sync_peers(state: State<'_, AppState>) -> AppResult<Vec<DiscoveredPeer>> 
 pub fn sync_known_peers(state: State<'_, AppState>) -> AppResult<Vec<SyncPeerRecord>> {
     ensure_enabled(&state)?;
     let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(library.sync_peers())
+    library.sync_peers()
 }
 
 #[tauri::command]
@@ -252,7 +252,7 @@ pub fn sync_pair_confirm(
 pub fn sync_pairings(state: State<'_, AppState>) -> AppResult<Vec<SyncPairingRecord>> {
     ensure_enabled(&state)?;
     let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(library.sync_pairings())
+    library.sync_pairings()
 }
 
 #[tauri::command]
@@ -527,7 +527,7 @@ fn apply_handoff_with_pending_retry(
         }
         let pending = {
             let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-            library.pending_tracks().len()
+            library.pending_tracks()?.len()
         };
         if pending == 0 {
             break;
@@ -558,16 +558,18 @@ fn apply_handoff(
         // 全量曲目只取一次：身份索引与模糊匹配共用，避免逐项全表扫描。
         // 用 `tracks_for_matching` 而非 `tracks`：后者会过滤 CUE 整碟镜像并去重
         // 「同一首歌」，可能把可播放的 CUE / SACD 分轨或本地副本藏起来。
-        let mut tracks = library.tracks_for_matching();
+        let mut tracks = library.tracks_for_matching()?;
         // 本机已播放曲目 canonical_id 集合（保留期内已收口事件）。
         let local_played: std::collections::HashSet<String> =
             library.played_track_canonical_ids(PLAYED_RETENTION_DAYS).into_iter().collect();
-        // 对端已播放 ∩ 本机已播放 = 双方均已播放过的 canonical_id，仅用于窗口候选交集过滤。
-        let mutually_played: std::collections::HashSet<String> = input
+        // 已播放并集：本机已播放 ∪ 对端已播放。窗口候选中任一端已播放过的曲目
+        // 都不进入接管队列，确保「每首仅播放一次」，避免两设备间来回重播同一批。
+        // （原实现取交集，导致一端播过、另一端没播过的曲目仍会被重新加入队列。）
+        let played_union: std::collections::HashSet<String> = input
             .played
             .iter()
-            .filter(|c| local_played.contains(*c))
             .cloned()
+            .chain(local_played.iter().cloned())
             .collect();
         // 同一身份的多个副本：优先本地磁盘（网络共享可能不可用），保持原有入库顺序。
         tracks.sort_by_key(|t| {
@@ -693,11 +695,12 @@ fn apply_handoff(
                 }
                 continue;
             };
-            // 窗口候选（非当前曲目）若在双方均已播放交集里，则排除本次接管队列，
-            // 但保留在 played 里，回到原设备时仍可继续播放。对端当前曲目（index==0）不受此过滤。
+            // 窗口候选（非当前曲目）若在「任一端已播放」集合里，则排除本次接管队列，
+            // 但保留在 played 里，回到原设备时仍可继续播放。对端当前曲目（index==0）
+            // 是用户明确要接管的目标，不受此过滤。
             if index > 0
                 && !candidate.canonical_id.is_empty()
-                && mutually_played.contains(candidate.canonical_id)
+                && played_union.contains(candidate.canonical_id)
             {
                 played_excluded.push(candidate.canonical_id.to_string());
                 continue;
@@ -724,8 +727,23 @@ fn apply_handoff(
     };
 
     if !remote_stats.is_empty() {
-        let mut library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = library.merge_playback_stats(&remote_stats);
+        let merged = {
+            let mut library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+            library.merge_playback_stats(&remote_stats)
+        };
+        // 合并后刷新播放器内存统计：shuffle 排序键依赖它，不刷新则本次会话
+        // 仍用旧键，可能把刚同步为「已播放」的曲目排到前面形成回绕小循环。
+        // 遵守锁顺序：library 锁已释放，再取 player 锁。
+        if let Ok(count) = merged {
+            if count > 0 {
+                let all_stats = {
+                    let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+                    library.all_playback_stats()
+                };
+                let mut player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+                player.set_playback_stats(all_stats);
+            }
+        }
     }
 
     let Some(track) = track else {
@@ -738,6 +756,7 @@ fn apply_handoff(
         track_ids: context_ids,
         remote_only,
         played: played_excluded,
+        start_index: None,
     };
     // 兜底接管窗口内后续曲目时从 0 开始；只有命中当前曲目才沿用对端进度。
     let position_ms = if resumed_current { input.position_ms } else { 0 };

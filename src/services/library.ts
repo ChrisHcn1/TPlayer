@@ -123,8 +123,8 @@ export interface LibraryService {
   importPlaylist(path: string): Promise<string[]>
   /** 把歌单导出为 M3U/PLS 文本到指定路径，返回写出的曲目数 */
   exportPlaylist(playlistId: string, path: string): Promise<number>
-  /** 后端 FTS5 全文搜索（中文子串 / 英文片段），返回相关度排序的曲目 */
-  search(query: string, limit?: number): Promise<Track[]>
+  /** 后端全文搜索；matchMode: "fuzzy"（默认，FTS5 trigram）| "exact"（子串 LIKE） */
+  search(query: string, limit?: number, matchMode?: 'fuzzy' | 'exact'): Promise<Track[]>
 }
 
 /** Tauri 实现：M2 命令接通前，新增命令在 Rust 侧未注册时会按错误路径进入 store 的 error 态 */
@@ -135,7 +135,12 @@ const tauriLibrary: LibraryService = {
     callCommand('library_scan_paths', { paths }, { timeoutMs: LIBRARY_SCAN_TIMEOUT_MS }),
   cancelScan: () => callCommand('library_cancel_scan'),
   tracks: () => callCommand<Track[]>('library_tracks'),
-  search: (query, limit) => callCommand<Track[]>('library_search', { query, limit: limit ?? 200 }),
+  search: (query, limit, matchMode) =>
+    callCommand<Track[]>('library_search', {
+      query,
+      limit: limit ?? 200,
+      matchMode: matchMode ?? 'fuzzy',
+    }),
   // 单曲封面：后端返回 cover-cache 下的磁盘缓存路径（asset 协议），
   // 经 convertFileSrc 编码为可加载的 asset URL；同专辑曲目共享同一路径，不各自持有 base64。
   cover: (trackId) =>
@@ -229,4 +234,48 @@ export function getTrackLoudness(trackId: string): Promise<TrackLoudness | null>
 export function analyzeTrackLoudness(trackId: string): Promise<TrackLoudness | null> {
   if (!isTauriRuntime()) return Promise.resolve(null)
   return callCommand<TrackLoudness | null>('library_analyze_loudness', { trackId })
+}
+
+/** 曲库响度分析覆盖率：已分析曲目数 / 可分析曲目总数（不含 CUE/SACD 虚拟轨） */
+export interface LoudnessCoverage {
+  analyzed: number
+  total: number
+}
+
+/** 读取曲库响度分析覆盖率（只读，不触发测量） */
+export function getLoudnessCoverage(): Promise<LoudnessCoverage> {
+  if (!isTauriRuntime()) return Promise.resolve({ analyzed: 0, total: 0 })
+  return callCommand<LoudnessCoverage>('library_loudness_coverage')
+}
+
+/**
+ * 一键分析曲库中「缺失响度数据」的曲目（后台串行，与播放期分析共享并发上限）。
+ *
+ * 返回本次成功分析并写回的数量；单批上限由 `limit` 控制（后端默认 500）。
+ * 分析结果写回 tracks.replaygain_db/peak，因此**下次播放**即用真实增益。
+ */
+export function analyzeMissingLoudness(limit?: number): Promise<number> {
+  if (!isTauriRuntime()) return Promise.resolve(0)
+  return callCommand<number>(
+    'library_analyze_loudness_missing',
+    { limit },
+    { timeoutMs: LIBRARY_SCAN_TIMEOUT_MS },
+  )
+}
+
+/**
+ * 强制重新分析曲目响度（**覆盖**内嵌 ReplayGain 标签值）。
+ *
+ * 与 `analyzeMissingLoudness` 的区别：那个只消化「完全没有响度数据」的曲目，
+ * 因此扫描时从文件标签写入的 ReplayGain 值永远不会被自算 EBU R128 值覆盖。
+ * 本入口按「未分析优先 → 分析时间由旧到新」逐批覆盖，库内增益最终统一来自自算。
+ * 同样后台串行、与播放期分析共享并发上限，返回本批成功分析数量。
+ */
+export function reanalyzeAllLoudness(limit?: number): Promise<number> {
+  if (!isTauriRuntime()) return Promise.resolve(0)
+  return callCommand<number>(
+    'library_analyze_loudness_reanalyze',
+    { limit },
+    { timeoutMs: LIBRARY_SCAN_TIMEOUT_MS },
+  )
 }

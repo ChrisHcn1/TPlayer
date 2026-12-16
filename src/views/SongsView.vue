@@ -236,6 +236,18 @@ function playAll(): void {
     </div>
 
     <LibrarySetupGuide v-if="!hasLibraryDirs" />
+    <!-- 加载失败优先于空态：否则 refresh 抛错后曲库为空会被误报成「曲库里还没有歌」 -->
+    <EmptyState
+      v-else-if="libraryStore.error"
+      variant="error"
+      :title="t('emptyState.error')"
+      :description="libraryStore.error"
+    >
+      <BaseButton size="sm" variant="primary" @click="libraryStore.refresh()">
+        <Icon name="refresh" :size="14" />
+        {{ t('emptyState.retry') }}
+      </BaseButton>
+    </EmptyState>
     <EmptyState
       v-else-if="libraryStore.isEmpty"
       icon="music-off"

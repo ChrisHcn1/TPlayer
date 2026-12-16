@@ -187,10 +187,14 @@ fn recover_from_backup_if_needed(db_path: &Path) {
 /// 只读打开做一次 `quick_check`，判断库文件是否完好
 fn db_is_healthy(db_path: &Path) -> bool {
     match Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(conn) => conn
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-            .map(|s| s.eq_ignore_ascii_case("ok"))
-            .unwrap_or(false),
+        Ok(conn) => {
+            // 健康检查发生在正式打开前：给只读连接短忙等待，避免 WAL/SHM
+            // 竞争时无超时卡住启动（正式连接随后另有 5s busy_timeout）。
+            let _ = conn.busy_timeout(Duration::from_millis(500));
+            conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+                .map(|s| s.eq_ignore_ascii_case("ok"))
+                .unwrap_or(false)
+        }
         Err(_) => false,
     }
 }

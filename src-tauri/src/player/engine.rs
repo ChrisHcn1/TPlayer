@@ -23,12 +23,13 @@ use crate::library::sacd::{
     cached_dff_path, cached_dsf_path, ensure_sacd_cache_fresh, SacdDisc,
 };
 use crate::player::analyser::{AnalyserProcessor, AnalyserSource};
+use crate::player::auto_eq::{AdaptiveEq, AutoEqConfig};
 use crate::player::exclusive_sink::{ExclusiveSink, OutputSink};
 use crate::player::fade_gain::{
     FadeGain, GainSource, LoudnessGain, LoudnessGainSource,
 };
 use crate::player::limiter::{LimiterConfig, LimiterProcessor};
-use crate::player::output_mode::OutputMode;
+use crate::player::output_mode::{DsdMode, OutputMode};
 use crate::player::output_status::{self as output_status_mod, OutputStatus};
 
 /// symphonia 原生可解码的扩展名；其余格式走 ffmpeg 子进程解码为 PCM。
@@ -68,6 +69,12 @@ pub static VIZ_SUSPENDED: AtomicBool = AtomicBool::new(false);
 /// 等了好几秒才出声。曲间交叉淡化仍按用户配置执行，互不影响。
 const FIRST_PLAY_FADE_IN_MS: u64 = 250;
 
+/// 响度归一化增益区间（dB）：-18dB（极响曲目压到与安静曲目接近）~ +12dB
+/// （极安静曲目提升到可听）。区间之外既不安全也无实际收益；削波由
+/// `LoudnessGainSource` 的逐样本峰值限幅兜底，故不再按峰值压缩增益。
+const MIN_LOUDNESS_GAIN_DB: f32 = -18.0;
+const MAX_LOUDNESS_GAIN_DB: f32 = 12.0;
+
 /// 限制器统计（f32 位模式 / 削波标志），由 EQ 节点写入、引擎线程读取后推前端。
 /// Relaxed 序足够：每个值独立，无跨值顺序依赖。
 pub static LIMITER_REDUCTION_BITS: AtomicU32 = AtomicU32::new(0);
@@ -78,6 +85,27 @@ pub static LIMITER_CLIPPING: AtomicBool = AtomicBool::new(false);
 pub static LAST_DECODED_RATE: AtomicU32 = AtomicU32::new(0);
 pub static LAST_DECODED_CHANNELS: AtomicU16 = AtomicU16::new(0);
 pub static LAST_DECODED_RESAMPLED: AtomicBool = AtomicBool::new(false);
+
+/// 当前曲目是否已在引擎侧排空（sink.empty）的原子快照。
+///
+/// 关键：进度时钟 tick 持 player 锁调用 `is_current_ended()`。旧实现走
+/// `EngineCommand::IsEnded` 消息往返，引擎单线程一旦被某条重型命令（解码源
+/// 初始化 / seek 重建）占住，这条回执就排队，200ms 超时返回 false；更糟的是
+/// 所有引擎命令都在同一队列，UI 命令也会跟着超时。改为由引擎线程在每轮循环
+/// 末尾把 `current_ended()` 结果写入本原子量，tick 侧只读原子量、零回执等待，
+/// 从根上切断「引擎忙 → tick 持锁等回执 → UI 全卡」的因果链。
+///
+/// Relaxed 足够：这是单值快照，读方只做曲末判定的一个输入，另有墙钟硬上限兜底。
+pub static ENGINE_CURRENT_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Android：引擎线程检测到的「音频回调停摆」原子快照。
+///
+/// Oboe/AAudio 输出流遇 error/disconnect 后会被关闭，cpal/rodio 不会重建（错误只
+/// 进了 release 不可见的 stderr）；此时所有 Sink 都挂在无人拉取的混音器上，表现为
+/// 「进度照走但彻底无声，手动点歌也没声音」。引擎线程用音频回调刷新过的
+/// `performance::audio_call_age_ms()` 判断回调是否停摆并写这个原子量，进度时钟
+/// 读到后重建输出流（reopen_stream）恢复出声。
+pub static ENGINE_STREAM_STALLED: AtomicBool = AtomicBool::new(false);
 
 /// 记录本次播放链的解码参数；在任何 Source 被移入 Sink 前调用。
 pub fn note_decoded_source<S: rodio::Source<Item = i16>>(source: &S, resampled: bool) {
@@ -636,6 +664,32 @@ enum EngineCommand {
     SetOutputDevice(Option<String>, u64, mpsc::Sender<AppResult<Option<String>>>),
     /// 切换输出模式（共享 / 独占）并按给定位置重建当前链路
     SetOutputMode(OutputMode, u64, mpsc::Sender<AppResult<()>>),
+    /// 切换 DSD 输出模式（PCM / DoP）；DSD 源下次起播时生效
+    SetDsdMode(DsdMode),
+}
+
+/// 引擎命令回执等待上限。
+///
+/// 引擎是**单线程命令循环**：任一命令内部卡住（网络 SMB 打开、ffmpeg 探测、
+/// SACD 导出等），后续所有命令的回执都会排队。旧代码在 `recv()` 上无界等待，
+/// 而调用方（进度时钟 tick / UI 命令）往往正持有 player 锁——于是引擎卡一条，
+/// 整个播放器连同界面一起卡死。有界等待把"永久无响应"降级为"本次操作超时返回"，
+/// 让上层能跳过坏曲 / 给前端报错，而不是停摆。
+const ENGINE_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 预加载专用短超时：预加载在持 player 锁的进度时钟 tick 内调用，纯属优化
+/// （拿不到就下一首走普通播放），绝不能像通用命令那样等 20s。车机弱存储上
+/// 解码源初始化偶发慢，20s × 一个 tick 内最多 5 个候选 = 7 分钟持锁的元凶。
+/// 1.5s 足够覆盖健康引擎的毫秒级回执，又不会把 UI 命令拖到超时。
+const ENGINE_PRELOAD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn recv_engine_ack<T>(rx: mpsc::Receiver<T>) -> AppResult<T> {
+    recv_engine_ack_timeout(rx, ENGINE_ACK_TIMEOUT)
+}
+
+fn recv_engine_ack_timeout<T>(rx: mpsc::Receiver<T>, timeout: Duration) -> AppResult<T> {
+    rx.recv_timeout(timeout)
+        .map_err(|_| AppError::Player("引擎响应超时（卡死保护）".into()))
 }
 
 /// 引擎句柄（Send）：PlayerHandle 通过它控制播放
@@ -645,6 +699,23 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    /// 引擎命令入口的网络门禁：引擎是单线程命令循环，一条对 `\\NAS\...` 的
+    /// 同步 `File::open` 就能把整个引擎卡死数分钟，之后所有命令的回执都在
+    /// `recv_engine_ack` 上排队 20s（UI 仍持 player 锁 → 界面无响应）。
+    /// 因此这里在 send 之前拒绝"最近探测不可达 / 已拉黑"的网络路径，让坏曲
+    /// 根本不进引擎队列；本地路径与其它共享零成本直通。
+    /// 返回 `NetworkUnreachable` 让上层走既有的静默跳过逻辑，不弹错误提示。
+    fn guard_network_path(path: &Path) -> AppResult<()> {
+        let text = path.to_string_lossy();
+        if !crate::player::net_guard::is_network_path(&text) {
+            return Ok(());
+        }
+        match crate::player::net_guard::preflight(&text) {
+            Ok(()) => Ok(()),
+            Err(reason) => Err(AppError::NetworkUnreachable(reason)),
+        }
+    }
+
     pub fn play(
         &self,
         path: PathBuf,
@@ -652,13 +723,25 @@ impl EngineHandle {
         range: Option<(f64, f64)>,
         sacd_track_index: Option<u32>,
     ) -> AppResult<()> {
+        self.play_timeout(path, gain, range, sacd_track_index, ENGINE_ACK_TIMEOUT)
+    }
+    /// 可自定义回执超时的起播：自动连播重试链在持 player 锁的进度时钟 tick 内
+    /// 调用，引擎卡死时必须用短超时快速失败，否则「20s × 20 首 = 400s 持锁」
+    /// 会让整个界面无响应（实测 playback.log 曾持锁 300s+）。
+    pub fn play_timeout(
+        &self,
+        path: PathBuf,
+        gain: Option<(f32, f32)>,
+        range: Option<(f64, f64)>,
+        sacd_track_index: Option<u32>,
+        timeout: Duration,
+    ) -> AppResult<()> {
+        Self::guard_network_path(&path)?;
         let (ack_tx, ack_rx) = mpsc::channel();
         self.tx
             .send(EngineCommand::Play(path, gain, range, sacd_track_index, ack_tx))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+        recv_engine_ack_timeout(ack_rx, timeout)?
     }
     pub fn play_at(
         &self,
@@ -667,13 +750,23 @@ impl EngineHandle {
         gain: Option<(f32, f32)>,
         range: Option<(f64, f64)>,
     ) -> AppResult<()> {
+        self.play_at_timeout(path, position_ms, gain, range, ENGINE_ACK_TIMEOUT)
+    }
+    /// 同 play_timeout，供带断点位置的起播使用。
+    pub fn play_at_timeout(
+        &self,
+        path: PathBuf,
+        position_ms: u64,
+        gain: Option<(f32, f32)>,
+        range: Option<(f64, f64)>,
+        timeout: Duration,
+    ) -> AppResult<()> {
+        Self::guard_network_path(&path)?;
         let (ack_tx, ack_rx) = mpsc::channel();
         self.tx
             .send(EngineCommand::PlayAt(path, position_ms, gain, range, ack_tx))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+        recv_engine_ack_timeout(ack_rx, timeout)?
     }
     pub fn pause(&self) -> AppResult<()> {
         self.tx
@@ -712,9 +805,7 @@ impl EngineHandle {
         self.tx
             .send(EngineCommand::ReopenStream(position_ms, ack_tx))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+        recv_engine_ack(ack_rx)?
     }
 
     /// 切换输出设备（带同步回执，返回实际生效的设备名）
@@ -723,9 +814,7 @@ impl EngineHandle {
         self.tx
             .send(EngineCommand::SetOutputDevice(device, position_ms, ack_tx))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+        recv_engine_ack(ack_rx)?
     }
 
     /// 切换输出模式（共享 / 独占），并从给定位置重建当前曲目（带同步回执）
@@ -734,18 +823,29 @@ impl EngineHandle {
         self.tx
             .send(EngineCommand::SetOutputMode(mode, position_ms, ack_tx))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+        recv_engine_ack(ack_rx)?
+    }
+
+    /// 下发 DSD 输出模式。DoP 从下一条 DSD 起播生效，不打断当前播放。
+    pub fn set_dsd_mode(&self, mode: DsdMode) {
+        let _ = self.tx.send(EngineCommand::SetDsdMode(mode));
     }
 
     /// 当前曲目是否已在引擎侧播完（sink 无音源）
+    ///
+    /// 进度时钟每 tick 都调用本方法且在持 player 锁时——绝不能同步等引擎回执：
+    /// 引擎是单线程命令循环，一条重型命令（解码源初始化 / seek 重建）就能让
+    /// IsEnded 回执排队，持锁等回执会把 UI 命令一起拖到超时（界面"未响应"）。
+    /// 改为读引擎线程每轮循环更新的原子快照：零回执等待、零阻塞。
+    /// `ENGINE_CURRENT_ENDED` 在播放切换时由引擎线程立即刷新，最坏滞后一个循环
+    /// 周期（空闲 250ms / 播放 20ms），且曲末另有墙钟硬上限兜底，不会误切。
     pub fn is_current_ended(&self) -> bool {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        self.tx
-            .send(EngineCommand::IsEnded(ack_tx))
-            .map(|_| ack_rx.recv().unwrap_or(false))
-            .unwrap_or(false)
+        ENGINE_CURRENT_ENDED.load(Ordering::Relaxed)
+    }
+
+    /// 输出流是否已被判定为停摆（音频回调不再运行），见 `ENGINE_STREAM_STALLED`。
+    pub fn is_stream_stalled(&self) -> bool {
+        ENGINE_STREAM_STALLED.load(Ordering::Relaxed)
     }
 
     /// 更新交叉淡化参数（启用 + 时长 ms + 曲线编号）
@@ -766,13 +866,14 @@ impl EngineHandle {
         range: Option<(f64, f64)>,
         sacd_track_index: Option<u32>,
     ) -> AppResult<()> {
+        Self::guard_network_path(&path)?;
         let (ack_tx, ack_rx) = mpsc::channel();
         self.tx
             .send(EngineCommand::Preload(path, gain, range, sacd_track_index, ack_tx))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+        // 短超时：持 player 锁调用，超时即放弃本次预加载（下一首仍可普通播放），
+        // 避免把界面拖进"引擎忙→持锁等待→UI 全卡"的恶性循环。
+        recv_engine_ack_timeout(ack_rx, ENGINE_PRELOAD_ACK_TIMEOUT)?
     }
 
     /// 更新音量归一化开关与目标 LUFS（开启时当前曲目立即重算响度 DSP 增益）
@@ -797,32 +898,27 @@ impl EngineHandle {
 
     /// 把预加载链路提升为当前曲目（旧曲目转入淡出）
     pub fn swap_to_next(&self) -> AppResult<()> {
+        self.swap_to_next_timeout(ENGINE_ACK_TIMEOUT)
+    }
+
+    /// 同上，但可自定义回执超时。用于持 player 锁的进度时钟 tick 内调用，
+    /// 避免引擎卡住时把 player 锁长期占用导致 UI 全卡。
+    pub fn swap_to_next_timeout(&self, timeout: Duration) -> AppResult<()> {
         let (ack_tx, ack_rx) = mpsc::channel();
         self.tx
             .send(EngineCommand::SwapToNext(ack_tx))
             .map_err(|_| AppError::Player("引擎线程已退出".into()))?;
-        ack_rx
-            .recv()
-            .map_err(|_| AppError::Player("引擎线程已退出".into()))?
+        recv_engine_ack_timeout(ack_rx, timeout)?
     }
 }
 
-/// 把引擎线程的 panic 追加写入 `%TEMP%\TPlayer\panic.log`。
+/// 记录引擎线程的诊断 / panic 信息。
+///
+/// 走 `paths::append_log`（应用可写目录的 decode.log + Android logcat / stderr）：
+/// 过去写 `std::env::temp_dir()`，而 Android 上 temp_dir 固定为无权写入的
+/// `/data/local/tmp`，panic 记录（含各命令 catch_unwind 补记）全部静默丢失。
 fn append_engine_log(line: &str) {
-    use std::io::Write;
-    let dir = std::env::temp_dir().join("TPlayer");
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("panic.log"))
-    {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(f, "[{}] {}", ts, line);
-    }
+    crate::paths::append_log(&format!("[engine] {line}"));
 }
 
 /// 提取 panic payload 的可读文本。
@@ -898,6 +994,7 @@ pub fn spawn_engine() -> EngineHandle {
                         // 任一条命令 panic 都不会让引擎线程退出。
                         match cmd {
                             EngineCommand::Play(path, gain, range, sacd, ack) => {
+                                let started = Instant::now();
                                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     engine.play(&path, gain, range, sacd)
                                 }));
@@ -908,9 +1005,22 @@ pub fn spawn_engine() -> EngineHandle {
                                     ));
                                     Err(AppError::not_implemented("engine command panicked"))
                                 });
+                                match &r {
+                                    Ok(()) => crate::player::trace::log(format!(
+                                        "[engine] Play ok {}ms {}",
+                                        started.elapsed().as_millis(),
+                                        path.display()
+                                    )),
+                                    Err(e) => crate::player::trace::log(format!(
+                                        "[engine] Play 失败 {}ms {}: {e}",
+                                        started.elapsed().as_millis(),
+                                        path.display()
+                                    )),
+                                }
                                 let _ = ack.send(r);
                             }
                             EngineCommand::PlayAt(path, pos_ms, gain, range, ack) => {
+                                let started = Instant::now();
                                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     engine.play_at(&path, pos_ms, gain, range)
                                 }));
@@ -921,6 +1031,20 @@ pub fn spawn_engine() -> EngineHandle {
                                     ));
                                     Err(AppError::not_implemented("engine command panicked"))
                                 });
+                                match &r {
+                                    Ok(()) => crate::player::trace::log(format!(
+                                        "[engine] PlayAt ok {}ms pos={}ms {}",
+                                        started.elapsed().as_millis(),
+                                        pos_ms,
+                                        path.display()
+                                    )),
+                                    Err(e) => crate::player::trace::log(format!(
+                                        "[engine] PlayAt 失败 {}ms pos={}ms {}: {e}",
+                                        started.elapsed().as_millis(),
+                                        pos_ms,
+                                        path.display()
+                                    )),
+                                }
                                 let _ = ack.send(r);
                             }
                             EngineCommand::Pause => {
@@ -966,6 +1090,7 @@ pub fn spawn_engine() -> EngineHandle {
                                 engine.gapless_active = enabled;
                             }
                             EngineCommand::Preload(path, gain, range, sacd, ack) => {
+                                let started = Instant::now();
                                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     engine.preload(&path, gain, range, sacd)
                                 }));
@@ -976,9 +1101,22 @@ pub fn spawn_engine() -> EngineHandle {
                                     ));
                                     Err(AppError::not_implemented("engine command panicked"))
                                 });
+                                match &r {
+                                    Ok(()) => crate::player::trace::log(format!(
+                                        "[engine] Preload ok {}ms {}",
+                                        started.elapsed().as_millis(),
+                                        path.display()
+                                    )),
+                                    Err(e) => crate::player::trace::log(format!(
+                                        "[engine] Preload 失败 {}ms {}: {e}",
+                                        started.elapsed().as_millis(),
+                                        path.display()
+                                    )),
+                                }
                                 let _ = ack.send(r);
                             }
                             EngineCommand::SwapToNext(ack) => {
+                                let started = Instant::now();
                                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     engine.swap_to_next()
                                 }));
@@ -989,6 +1127,17 @@ pub fn spawn_engine() -> EngineHandle {
                                     ));
                                     Err(AppError::not_implemented("engine command panicked"))
                                 });
+                                match &r {
+                                    Ok(()) => crate::player::trace::log(format!(
+                                        "[engine] SwapToNext ok {}ms path={:?}",
+                                        started.elapsed().as_millis(),
+                                        engine.current_path.as_ref().map(|p| p.display().to_string())
+                                    )),
+                                    Err(e) => crate::player::trace::log(format!(
+                                        "[engine] SwapToNext 失败 {}ms: {e}",
+                                        started.elapsed().as_millis()
+                                    )),
+                                }
                                 let _ = ack.send(r);
                             }
                             EngineCommand::SetReplayGain(enabled, target_lufs) => {
@@ -1010,6 +1159,7 @@ pub fn spawn_engine() -> EngineHandle {
                                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.set_limiter(cfg)));
                             }
                             EngineCommand::ReopenStream(position_ms, ack) => {
+                                let started = Instant::now();
                                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     engine.reopen_stream(position_ms)
                                 }));
@@ -1020,6 +1170,16 @@ pub fn spawn_engine() -> EngineHandle {
                                     ));
                                     Err(AppError::not_implemented("engine command panicked"))
                                 });
+                                match &r {
+                                    Ok(()) => crate::player::trace::log(format!(
+                                        "[engine] ReopenStream ok {}ms pos={position_ms}ms",
+                                        started.elapsed().as_millis()
+                                    )),
+                                    Err(e) => crate::player::trace::log(format!(
+                                        "[engine] ReopenStream 失败 {}ms pos={position_ms}ms: {e}",
+                                        started.elapsed().as_millis()
+                                    )),
+                                }
                                 let _ = ack.send(r);
                             }
                             EngineCommand::SetOutputDevice(device, position_ms, ack) => {
@@ -1048,15 +1208,52 @@ pub fn spawn_engine() -> EngineHandle {
                                 });
                                 let _ = ack.send(r);
                             }
+                            EngineCommand::SetDsdMode(mode) => {
+                                engine.set_dsd_mode(mode);
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                if fade_enabled {
-                    engine.tick_fades(fade_duration_ms);
-                } else {
-                    engine.tick_fades(0);
+                // tick_fades 内 panic 若逃出本线程，"audio-engine" 会永久退出，
+                // 之后所有 play/next/seek 的 ack 全部超时（表现为"引擎下班"）。
+                // 兜住并记录后继续循环，保持引擎线程存活。
+                let fade_tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if fade_enabled {
+                        engine.tick_fades(fade_duration_ms);
+                    } else {
+                        engine.tick_fades(0);
+                    }
+                }));
+                if let Err(p) = fade_tick {
+                    append_engine_log(&format!(
+                        "engine tick_fades panicked: {}",
+                        panic_payload_message(&*p)
+                    ));
+                }
+                // 每轮循环把"当前曲目是否已排空"写到原子量，供持 player 锁的
+                // 进度时钟零阻塞读取（见 ENGINE_CURRENT_ENDED 说明）。必须在引擎
+                // 线程内读 current，避免跨线程访问非 Send 的 Sink 句柄。
+                ENGINE_CURRENT_ENDED.store(engine.current_ended(), Ordering::Relaxed);
+                // Android：输出流健康检测（见 ENGINE_STREAM_STALLED 说明）。
+                // 播放态但音频回调已停摆 >1.5s，判定输出流死亡并交给进度时钟重建。
+                #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
+                {
+                    let age = crate::player::performance::audio_call_age_ms();
+                    let stalled = !engine.paused
+                        && engine.current.is_some()
+                        && !engine.current_ended()
+                        && age.map_or(false, |ms| ms > 2000);
+                    let prev = ENGINE_STREAM_STALLED.swap(stalled, Ordering::Relaxed);
+                    if stalled && !prev {
+                        crate::player::trace::log(format!(
+                            "[stream] 音频回调停摆 {}ms（判定播放中却无回调），输出流可能已断开",
+                            age.unwrap_or(0)
+                        ));
+                    } else if !stalled && prev {
+                        crate::player::trace::log("[stream] 音频回调恢复");
+                    }
                 }
                 if last_limiter_emit.elapsed() >= Duration::from_millis(500) {
                     last_limiter_emit = Instant::now();
@@ -1139,6 +1336,8 @@ struct Playback {
     track_rate: Option<u32>,
     /// 源 DSD 1-bit 采样率（0 表示 PCM 源；输出状态展示用）。
     dsd_rate: u32,
+    /// DoP 直通源（路径 + 容器信息）；Some 表示当前链路输出 DoP 而不是 PCM。
+    dop_source: Option<(PathBuf, super::dsd::DsdInfo)>,
 }
 
 impl Playback {
@@ -1219,6 +1418,8 @@ struct RodioEngine {
     output_device: Option<String>,
     /// 输出模式（共享 / 独占）；启动时由 lib.rs 用 player_config.json 覆盖
     output_mode: OutputMode,
+    /// DSD 输出模式（PCM / DoP）；启动时由 lib.rs 用 player_config.json 覆盖
+    dsd_mode: DsdMode,
     /// DSP 状态镜像（Bit-Perfect 判定用）：EQ / 限制器 / 交叉馈送是否实际参与
     dsp_eq_active: bool,
     dsp_limiter_active: bool,
@@ -1291,6 +1492,7 @@ impl RodioEngine {
             handle,
             output_device: None,
             output_mode: OutputMode::Shared,
+            dsd_mode: DsdMode::Pcm,
             dsp_eq_active: false,
             // 限制器默认开启（与 LimiterConfig::default().enabled 一致）
             dsp_limiter_active: true,
@@ -1335,21 +1537,23 @@ impl RodioEngine {
     /// 由 ReplayGain 标签/LUFS 分析结果计算本曲目响度 DSP 倍率（用户音量之外）。
     ///
     /// 曲库持久化的 gain_db 以 `TARGET_LUFS` 为参考；用户改目标响度时无需重扫，
-    /// 直接按 `target_lufs - TARGET_LUFS` 平移即可。放大仍受峰值防削波约束。
+    /// 直接按 `target_lufs - TARGET_LUFS` 平移即可。
+    ///
+    /// **峰值保护不在这里做**：音乐采样峰值普遍在 -0.1 ~ -1 dBFS，若按
+    /// `1/peak` 硬压，+6dB 级别的归一化增益会被压回 +0.1 ~ +1dB，归一化形同失效
+    /// （车机上表现为"某些曲目几乎听不到"）。削波改由 `LoudnessGainSource`
+    /// 的逐样本峰值限幅承担：先给足响度增益，只在真正越界的那几个采样上瞬时压低。
     fn gain_scale_for(&self, gain: Option<(f32, f32)>) -> f32 {
         if !self.replaygain_enabled {
             return 1.0;
         }
-        let Some((base_gain_db, peak)) = gain else {
+        // 峰值（第二项）不再参与增益计算，仅保留在数据结构中供展示/调试
+        let Some((base_gain_db, _peak)) = gain else {
             return 1.0;
         };
         let db = (base_gain_db + (self.target_lufs - crate::replaygain::TARGET_LUFS))
-            .clamp(-24.0, 24.0);
-        let mut scale = 10.0_f32.powf(db / 20.0);
-        if peak.is_finite() && peak > 0.0 {
-            scale = scale.min(1.0 / peak);
-        }
-        scale.clamp(0.05, 4.0)
+            .clamp(MIN_LOUDNESS_GAIN_DB, MAX_LOUDNESS_GAIN_DB);
+        10.0_f32.powf(db / 20.0)
     }
 
     /// 用户音量 / 静音常量层；响度 DSP 已在 Source 层逐样本应用，二者正交。
@@ -1367,9 +1571,11 @@ impl RodioEngine {
     /// 目标 LUFS 或归一化开关变化后，实时更新当前曲目的样本级响度增益。
     fn apply_loudness_gain(&self) {
         let Some(playback) = &self.current else { return };
+        // 目标 LUFS / 归一化开关变化不要瞬间跳音量（车机上尤其明显），
+        // 用 Source 层 200ms 斜坡平滑到新增益；峰值限幅仍在 LoudnessGainSource 内。
         playback
             .loudness_gain
-            .set(self.gain_scale_for(self.current_gain));
+            .ramp_to(self.gain_scale_for(self.current_gain));
     }
 
     /// 是否有淡入 / 淡出正在进行（引擎线程据此在 5ms / 20ms 步进间切换）
@@ -1471,12 +1677,23 @@ impl RodioEngine {
     /// 按用户指定设备名打开输出流；找不到 / 打开失败时回退系统默认设备。
     /// 返回 (流, 句柄, 实际打开的设备名)——名字供切设备命令回传真实生效设备。
     /// cpal 0.15 没有跨会话稳定的设备 id，因此以设备名匹配（重名取第一个）。
+    ///
+    /// Android 友好重试（AAudio 启动延迟）：
+    /// 车机冷启动后 AAudio 输出路由可能需要几百 ms 甚至数秒才就绪。
+    /// 硬编码 10 次 × 300ms 重试窗口覆盖绝大多数车载系统；桌面平台走单次快检。
+    /// 不在 Android 上无限轮询——怕无限重试让启动卡住，但 3s 足够。
+    const STREAM_OPEN_MAX_RETRIES: u32 = 10;
+    const STREAM_OPEN_RETRY_MS: u64 = 300;
+
     fn open_stream_for_device(device_name: Option<&str>) -> AppResult<(rodio::OutputStream, rodio::OutputStreamHandle, Option<String>)> {
         if let Some(name) = device_name {
             if let Ok(devices) = rodio::cpal::default_host().output_devices() {
                 for device in devices {
                     if device.name().map(|n| n == name).unwrap_or(false) {
-                        if let Ok(pair) = rodio::OutputStream::try_from_device(&device) {
+                        // 指定设备也加重试（Android 蓝牙/USB 路由切换时也需要）
+                        if let Ok(pair) = Self::open_stream_with_retry(
+                            || rodio::OutputStream::try_from_device(&device).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
+                        ) {
                             return Ok((pair.0, pair.1, Some(name.to_string())));
                         }
                     }
@@ -1484,18 +1701,68 @@ impl RodioEngine {
             }
             // 指定设备不可用（被拔掉 / 改名 / 驱动重置）→ 回退默认设备，并回报真实名字
         }
-        let pair = rodio::OutputStream::try_default()
-            .map_err(|e| AppError::Player(format!("无法创建音频输出设备: {}", e)))?;
+        let pair = Self::open_stream_with_retry(
+            || rodio::OutputStream::try_default().map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
+        )
+        .map_err(|e| AppError::Player(format!("无法创建音频输出设备（已重试 {} 次）: {}", Self::STREAM_OPEN_MAX_RETRIES, e)))?;
         let actual = rodio::cpal::default_host()
             .default_output_device()
             .and_then(|d| d.name().ok());
         Ok((pair.0, pair.1, actual))
     }
 
+    /// Android 友好的 OutputStream 打开重试包装。
+    /// 桌面平台只试一次（快失败）；Android 平台做有界重试（车机 AAudio 启动延迟）。
+    fn open_stream_with_retry<F>(open: F) -> Result<(rodio::OutputStream, rodio::OutputStreamHandle), Box<dyn std::error::Error + Send + Sync>>
+    where
+        F: Fn() -> Result<(rodio::OutputStream, rodio::OutputStreamHandle), Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+        let is_android = cfg!(target_os = "android");
+        let max_attempts = if is_android { Self::STREAM_OPEN_MAX_RETRIES } else { 1 };
+        for attempt in 1..=max_attempts {
+            match open() {
+                Ok(pair) => {
+                    if is_android && attempt > 1 {
+                        crate::player::trace::log(format!(
+                            "[stream] OutputStream opened on attempt {} of {}",
+                            attempt, max_attempts,
+                        ));
+                    }
+                    return Ok(pair);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if is_android && attempt < max_attempts {
+                        crate::player::trace::log(format!(
+                            "[stream] OutputStream open failed (attempt {}/{}), retrying in {}ms",
+                            attempt, max_attempts, Self::STREAM_OPEN_RETRY_MS,
+                        ));
+                        std::thread::sleep(std::time::Duration::from_millis(Self::STREAM_OPEN_RETRY_MS));
+                    }
+                }
+            }
+        }
+        Err(last_err.expect("max_attempts >= 1"))
+    }
+
     /// 确保输出设备可用（首次播放或启动时无设备的延迟重试）
     fn ensure_stream(&mut self) -> AppResult<&rodio::OutputStreamHandle> {
         if self.handle.is_none() {
-            let (stream, handle, actual) = Self::open_stream_for_device(self.output_device.as_deref())?;
+            // 重建输出流后设备默认配置可能变化：清缓存让下一次查询重新读取
+            crate::player::decode_ring::invalidate_device_rate_cache();
+            let (stream, handle, actual) =
+                match Self::open_stream_for_device(self.output_device.as_deref()) {
+                    Ok(opened) => opened,
+                    Err(e) => {
+                        crate::player::trace::log(format!("[stream] 打开输出流失败: {e}"));
+                        return Err(e);
+                    }
+                };
+            crate::player::trace::log(format!(
+                "[stream] 输出流已打开（device={}）",
+                actual.as_deref().unwrap_or("default")
+            ));
             self.stream = Some(stream);
             self.handle = Some(handle);
             // 指定设备打不开而回退默认时，同步修正记忆的设备名，
@@ -1552,6 +1819,21 @@ impl RodioEngine {
         file.properties().sample_rate().filter(|r| *r > 0)
     }
 
+    /// DoP 需要可直接读取字节的 DSD 容器。SACD 虚拟轨先导出单轨 DSF/DFF，
+    /// DSF/DFF 文件本身则直接使用原路径。非双声道 / 无法探测时返回 None（回退 PCM）。
+    fn dop_source(path: &Path, sacd_idx: Option<u32>) -> Option<(PathBuf, super::dsd::DsdInfo)> {
+        let source = if let Some(idx) = sacd_idx {
+            export_sacd_dsf_native(path, idx).ok()?
+        } else {
+            path.to_path_buf()
+        };
+        let info = super::dsd::probe(&source)?;
+        if info.channels != 2 || info.pcm_rate() == 0 {
+            return None;
+        }
+        Some((source, info))
+    }
+
     /// 创建一个播放端：独占模式优先 WASAPI 独占，失败回退共享。
     ///
     /// 独占只在「无变速」时使用（变速需要动态重采样，会破坏 bit-perfect）。
@@ -1598,6 +1880,19 @@ impl RodioEngine {
         Ok(OutputSink::shared(sink))
     }
 
+    /// 为 DoP 打开 WASAPI 独占端：不复用预热端点（那是一条 16-bit PCM 链），
+    /// 且必须按 DSD 对应的 DoP 采样率协商，避免静默重采样破坏标记字节。
+    fn make_dop_sink(&mut self, dop_rate: u32) -> Result<OutputSink, String> {
+        if self.stream.is_some() || self.handle.is_some() {
+            self.handle = None;
+            self.stream = None;
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        super::exclusive_sink::discard_prewarmed();
+        let sink = ExclusiveSink::open_dop(dop_rate)?;
+        Ok(OutputSink::exclusive(Arc::new(sink)))
+    }
+
     /// 重建输出链路（切换输出模式用）：先停当前链路，再按新模式重载当前位置。
     fn set_output_mode(&mut self, mode: OutputMode, position_ms: u64) -> AppResult<()> {
         if self.output_mode == mode {
@@ -1614,6 +1909,10 @@ impl RodioEngine {
         Ok(())
     }
 
+    fn set_dsd_mode(&mut self, mode: DsdMode) {
+        self.dsd_mode = mode;
+    }
+
     /// 把本次播放链路的实际输出参数写入全局快照（供前端展示 / Bit-Perfect 判定）。
     fn publish_output_status(
         &self,
@@ -1621,29 +1920,29 @@ impl RodioEngine {
         gain_scale: f32,
         track_rate: Option<u32>,
         dsd_rate: u32,
+        dop: bool,
     ) {
-        let requested = self.output_mode;
+        let requested = if dop {
+            OutputMode::Exclusive
+        } else {
+            self.output_mode
+        };
+
         let (rate, bits, channels) = match sink.exclusive_format() {
             Some(f) => (f.sample_rate, f.bits_per_sample, f.channels),
-            None => {
-                let cfg = rodio::cpal::default_host()
-                    .default_output_device()
-                    .and_then(|d| d.default_output_config().ok());
-                match cfg {
-                    Some(c) => (
-                        c.sample_rate().0,
-                        (c.sample_format().sample_size() * 8) as u16,
-                        c.channels(),
-                    ),
-                    None => (0, 0, 0),
-                }
-            }
+            None => match crate::player::decode_ring::device_output_format() {
+                Some((rate, bits, channels)) => (rate, bits, channels),
+                None => (0, 0, 0),
+            },
         };
 
         // Bit-Perfect：独占生效 + 全链路无 DSP + 音量 100% + 无重采样。
+        // DoP 不经过样本级 DSP / 音量 / 重采样，按「DSD 数据原样送达」判定。
         let mut reason = String::new();
         let mut bit_perfect = true;
-        if !sink.is_exclusive() {
+        if dop {
+            bit_perfect = (self.rate - 1.0).abs() <= f32::EPSILON;
+        } else if !sink.is_exclusive() {
             bit_perfect = false;
             reason = "共享混音输出（系统混音器会重采样/混合）".to_string();
         } else if self.dsp_eq_active {
@@ -1687,7 +1986,7 @@ impl RodioEngine {
             dsd_supported: crate::player::platform_backend::dop_supported(),
             device: String::new(),
             dsd_rate,
-            dop: false,
+            dop,
         });
     }
 
@@ -1722,12 +2021,20 @@ impl RodioEngine {
             .map(|info| info.dsd_rate)
             .or_else(|| track_rate.filter(|rate| *rate >= 2_822_400))
             .unwrap_or(0);
+        let mut dop_source = if self.dsd_mode.is_dop() && (self.rate - 1.0).abs() < f32::EPSILON {
+            Self::dop_source(path, sacd_track_index)
+        } else {
+            None
+        };
+        let want_dop = dop_source.is_some();
         let gain_scale = self.gain_scale_for(gain);
         let loudness_gain = LoudnessGain::new(gain_scale);
 
         // 预加载链路与本曲目一致时直接无缝接管（复用已解码的下一曲）
-        // 独占模式下没有预加载链路，此分支自然不成立。
-        if self.next_path.as_deref() == Some(path) {
+        // DoP 不做预加载（同一时刻只有一条独占设备），独占模式下也没有预加载链路。
+        // 必须同时判 next.is_some()：此前只比 next_path，一旦预加载链路已被
+        // swap/stop 取走而 next_path 残留，这里会误判为"可接管"而 swap 失败。
+        if !want_dop && self.next.is_some() && self.next_path.as_deref() == Some(path) {
             return self.swap_to_next();
         }
         // 路径不一致：预加载链路已无用，立即回收
@@ -1743,7 +2050,15 @@ impl RodioEngine {
         // 旧 Playback 在此 drop（只回收 ffmpeg 子进程），sink 由 Arc 持有继续存活。
         let reuse_sink = std::mem::take(&mut self.reuse_sink_for_seek);
         let mut reused_sink: Option<Arc<OutputSink>> = None;
-        if self.output_mode.is_exclusive() {
+        if want_dop {
+            // DoP 必须独占设备：不能复用 PCM 独占端，也不能让旧链路继续重叠出声。
+            if let Some(older) = self.fading_out.take() {
+                older.playback.halt();
+            }
+            if let Some(old) = self.current.take() {
+                old.halt();
+            }
+        } else if self.output_mode.is_exclusive() {
             if let Some(older) = self.fading_out.take() {
                 older.playback.halt();
             }
@@ -1780,13 +2095,30 @@ impl RodioEngine {
         self.fade_in_started = None;
 
         let reused_device = reused_sink.is_some();
+        let mut dop_active = false;
         let sink = match reused_sink {
             Some(existing) => {
                 // 预热换源：旧环继续出声，等新解码源攒够缓冲再原子切换
                 existing.request_seamless_swap();
                 existing
             }
-            None => Arc::new(self.make_sink(track_rate)?),
+            None => {
+                if let Some((_, info)) = dop_source.as_ref() {
+                    match self.make_dop_sink(info.pcm_rate()) {
+                        Ok(sink) => {
+                            dop_active = true;
+                            Arc::new(sink)
+                        }
+                        Err(e) => {
+                            append_engine_log(&format!("DoP 输出初始化失败，回退 PCM: {e}"));
+                            dop_source = None;
+                            Arc::new(self.make_sink(track_rate)?)
+                        }
+                    }
+                } else {
+                    Arc::new(self.make_sink(track_rate)?)
+                }
+            }
         };
         // 逐样本淡变增益：新链路从静默开始，由 tick_fades 平滑推到目标音量。
         // 增益下移到 Source 层（GainSource 逐样本读取），避免 rodio set_volume 的 5ms 阶跃。
@@ -1837,6 +2169,15 @@ impl RodioEngine {
             let rate = rodio::Source::sample_rate(&source);
             let channels = rodio::Source::channels(&source);
             let dur = rodio::Source::total_duration(&source);
+            crate::player::trace::log(format!(
+                "[decode] play 打开 {} (seek={}ms limit={:?}ms) rate={} ch={} dur={:?}ms",
+                source_path.display(),
+                seek_ms,
+                limit_ms,
+                rate,
+                channels,
+                dur.map(|d| d.as_millis())
+            ));
             note_decoded_source(&source, rate != 44_100 && rate != 48_000);
             let bridged = crate::player::decode_ring::RingBridgeSource::spawn(
                 source, channels, rate, dur,
@@ -1898,13 +2239,25 @@ impl RodioEngine {
                 }
                 (None, None)
             } else {
-                let file = std::fs::File::open(path).map_err(|e| {
-                    AppError::Player(format!("无法打开音频文件 {}: {}", path.display(), e))
-                })?;
-                let decoder = rodio::Decoder::new(BufReader::with_capacity(256 * 1024, file))
-                    .map_err(|e| AppError::Player(format!("不支持的音频格式或文件损坏: {}", e)))?;
-                note_decoded_source(&decoder, false);
-                append_gain(&sink, AnalyserSource::new(EqSource::new(decoder, &self.eq), &self.viz_proc), &fade_gain, &loudness_gain);
+                // 原生格式整曲也走 FfmpegSource + RingBridgeSource 独立生产者线程。
+                // 绝不在音频回调里用 rodio::Decoder 同步解码：病态文件在回调线程内
+                // 卡住会冻结整个音频线程，进而拖死引擎主循环（sink.empty / tick_fades
+                // 都依赖音频线程），表现为所有命令 20s 超时、界面无响应（日志中
+                // swap_to_next 后卡死即此模式）。解码卡住只影响可丢弃的生产线程。
+                let source = crate::player::ffmpeg_decoder::FfmpegSource::open(
+                    &path, start_ms, duration_ms,
+                )?;
+                let rate = rodio::Source::sample_rate(&source);
+                let channels = rodio::Source::channels(&source);
+                let dur = rodio::Source::total_duration(&source);
+                if sink.is_exclusive() {
+                    append_gain(&sink, AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc), &fade_gain, &loudness_gain);
+                } else {
+                    let bridged = crate::player::decode_ring::RingBridgeSource::spawn(
+                        source, channels, rate, dur,
+                    );
+                    append_gain(&sink, AnalyserSource::new(EqSource::new(bridged, &self.eq), &self.viz_proc), &fade_gain, &loudness_gain);
+                }
                 (None, None)
             };
 
@@ -1933,15 +2286,32 @@ impl RodioEngine {
                 (None, None)
             };
 
+        // DoP：上面的 PCM 解码链仅用于兼容兜底，真正出声由独占渲染线程直接读取 DSD 源。
+        // start_dop 会先中止 PCM 环形，再把 DoP 环形挂到同一渲染线程。
+        let mut ffmpeg_child = ffmpeg_child;
+        let mut temp_file = temp_file;
+        if dop_active {
+            if let Some((dop_path, info)) = dop_source.as_ref() {
+                sink.start_dop(dop_path, info, start_ms)
+                    .map_err(|e| AppError::Player(format!("启动 DoP 输出失败: {e}")))?;
+                if let Some(child) = ffmpeg_child.take() {
+                    reap_child(child);
+                }
+                temp_file = None;
+            } else {
+                dop_active = false;
+            }
+        }
+
         // 新曲目从静默开始淡入；淡入淡出与响度归一化都在 Source 层逐样本处理，
         // 不再用 rodio set_volume 做渐变（其 5ms 批处理是车机"刺啦"声的根源）。
-        // sink 音量只保留用户音量/静音常量层。
+        // sink 音量只保留用户音量/静音常量层。DoP 不经过音量层。
         let base_volume = if self.muted { 0.0 } else { self.volume };
         sink.set_volume(base_volume);
         // 继承当前倍速（切歌/seek 重启后避免倍速丢失）
         sink.set_speed(self.rate);
         // 记录实际输出参数（独占是否生效 / Bit-Perfect 判定）
-        self.publish_output_status(&sink, gain_scale, track_rate, dsd_rate);
+        self.publish_output_status(&sink, gain_scale, track_rate, dsd_rate, dop_active);
         self.current = Some(Playback {
             sink,
             fade_gain,
@@ -1953,22 +2323,29 @@ impl RodioEngine {
             gain,
             track_rate,
             dsd_rate,
+            dop_source: if dop_active { dop_source.clone() } else { None },
         });
         self.fade_in_started = if reused_device { None } else { Some(Instant::now()) };
         self.current_path = Some(path.to_path_buf());
         self.current_gain = gain;
         // FfmpegSource 播放时 ffmpeg_child 为 None；若只按它判断，非原生/CUE/SACD 会被误判为
         // “非 ffmpeg”，seek 落到 rodio 的 Sink::try_seek（对不可 seek 源会永久等待、拖死引擎线程）。
-        self.current_is_ffmpeg = self
-            .current
-            .as_ref()
-            .map_or(false, |p| {
-                p.ffmpeg_child.is_some() || p.temp_file.is_some() || p.range.is_some()
-            })
-            // 带显式起播偏移的也是 ffmpeg 管道（原生格式被路由到 FfmpegSource 定位），
-            // 必须计入，否则共享回退态下 seek 会落到不可 seek 的链路上。
-            || explicit_start_ms > 0
-            || !is_native_format(path);
+        // Windows + ffmpeg-decode 构建下所有非 DoP 源（含原生整曲）都已走
+        // FfmpegSource + RingBridge 独立生产线程，seek 必须走重建源路径，
+        // 绝不能落到 rodio 的 Sink::try_seek（对 RingBridge 这类不可 seek 源会卡死引擎）。
+        #[cfg(all(not(target_os = "android"), feature = "ffmpeg-decode"))]
+        {
+            self.current_is_ffmpeg = !dop_active;
+        }
+        #[cfg(not(all(not(target_os = "android"), feature = "ffmpeg-decode")))]
+        {
+            self.current_is_ffmpeg = !dop_active
+                && (self.current.as_ref().map_or(false, |p| {
+                    p.ffmpeg_child.is_some() || p.temp_file.is_some() || p.range.is_some()
+                })
+                || explicit_start_ms > 0
+                || !is_native_format(path));
+        }
 
         // CUE 分轨的起点/时长已由上面的 ffmpeg 输入 seek（-ss/-t）精确定位，无需再 seek；
         // rodio 原生分支仅在无区间（整曲）时进入，天然从 0 播放。
@@ -1998,10 +2375,12 @@ impl RodioEngine {
             self.next_path = None;
             return Ok(());
         }
-        // 新预加载前先回收旧预加载链路
+        // 新预加载前先回收旧预加载链路，并立即清掉旧路径，防止残留路径命中
+        // play() 的「可接管」判定。
         if let Some(stale) = self.next.take() {
             stale.halt();
         }
+        self.next_path = None;
         // 预加载总是从曲首开始，没有显式起播偏移（与 play 保持同一套路由表达式）。
         let explicit_start_ms = 0u64;
         let dsd_rate = super::dsd::probe(path)
@@ -2043,6 +2422,15 @@ impl RodioEngine {
             let rate = rodio::Source::sample_rate(&source);
             let channels = rodio::Source::channels(&source);
             let dur = rodio::Source::total_duration(&source);
+            crate::player::trace::log(format!(
+                "[decode] preload 打开 {} (seek={}ms limit={:?}ms) rate={} ch={} dur={:?}ms",
+                source_path.display(),
+                seek_ms,
+                limit_ms,
+                rate,
+                channels,
+                dur.map(|d| d.as_millis())
+            ));
             note_decoded_source(&source, rate != 44_100 && rate != 48_000);
             let bridged = crate::player::decode_ring::RingBridgeSource::spawn(
                 source, channels, rate, dur,
@@ -2104,13 +2492,25 @@ impl RodioEngine {
                 }
                 (None, None)
             } else {
-                let file = std::fs::File::open(path).map_err(|e| {
-                    AppError::Player(format!("无法打开音频文件 {}: {}", path.display(), e))
-                })?;
-                let decoder = rodio::Decoder::new(BufReader::with_capacity(256 * 1024, file))
-                    .map_err(|e| AppError::Player(format!("不支持的音频格式或文件损坏: {}", e)))?;
-                note_decoded_source(&decoder, false);
-                append_gain(&sink, AnalyserSource::new(EqSource::new(decoder, &self.eq), &self.viz_proc), &fade_gain, &loudness_gain);
+                // 原生格式整曲也走 FfmpegSource + RingBridgeSource 独立生产者线程。
+                // 绝不在音频回调里用 rodio::Decoder 同步解码：病态文件在回调线程内
+                // 卡住会冻结整个音频线程，进而拖死引擎主循环（sink.empty / tick_fades
+                // 都依赖音频线程），表现为所有命令 20s 超时、界面无响应（日志中
+                // swap_to_next 后卡死即此模式）。解码卡住只影响可丢弃的生产线程。
+                let source = crate::player::ffmpeg_decoder::FfmpegSource::open(
+                    &path, start_ms, duration_ms,
+                )?;
+                let rate = rodio::Source::sample_rate(&source);
+                let channels = rodio::Source::channels(&source);
+                let dur = rodio::Source::total_duration(&source);
+                if sink.is_exclusive() {
+                    append_gain(&sink, AnalyserSource::new(EqSource::new(source, &self.eq), &self.viz_proc), &fade_gain, &loudness_gain);
+                } else {
+                    let bridged = crate::player::decode_ring::RingBridgeSource::spawn(
+                        source, channels, rate, dur,
+                    );
+                    append_gain(&sink, AnalyserSource::new(EqSource::new(bridged, &self.eq), &self.viz_proc), &fade_gain, &loudness_gain);
+                }
                 (None, None)
             };
 
@@ -2158,6 +2558,7 @@ impl RodioEngine {
             gain,
             track_rate: None,
             dsd_rate,
+            dop_source: None,
         });
         self.next_path = Some(path.to_path_buf());
         Ok(())
@@ -2166,20 +2567,31 @@ impl RodioEngine {
     /// 无缝接管预加载链路：旧曲目转入淡出，新曲目从静默淡入并开始发声。
     fn swap_to_next(&mut self) -> AppResult<()> {
         self.paused = false;
-        let next = self
-            .next
-            .take()
-            .ok_or_else(|| AppError::Player("没有预加载的曲目".into()))?;
+        let next = match self.next.take() {
+            Some(next) => next,
+            None => {
+                self.next_path = None;
+                return Err(AppError::Player("没有预加载的曲目".into()));
+            }
+        };
         let next_path = self.next_path.take();
+        crate::player::trace::log(format!(
+            "[engine] swap_to_next path={:?}",
+            next_path.as_ref().map(|p| p.display().to_string())
+        ));
+        // 细粒度卡点定位：切歌死锁排查用，每步都打点，日志会精确指出卡在哪一调用。
+        crate::player::trace::log("[engine] swap step 1/6: 取 next_gain");
         // 先取出新曲目的响度参数：preload 时已按该曲计算，不能沿用当前曲。
         let next_gain = next.gain;
 
         // 旧曲目转入淡出链路：起点取其 fade_gain 的当前值（0..1 的淡变包络），
         // 之后 tick_fades 从这个值逐样本平滑降到 0。用户音量/ReplayGain 由
         // sink 常量音量承担，不再混入淡变包络。
+        crate::player::trace::log("[engine] swap step 2/6: 旧曲转 fading_out");
         if let Some(old) = self.current.take() {
             let from = old.fade_gain.get();
             if let Some(older) = self.fading_out.take() {
+                crate::player::trace::log("[engine] swap step 2a: halt 旧 fading_out");
                 older.playback.halt();
             }
             self.fading_out = Some(FadingOut {
@@ -2199,8 +2611,11 @@ impl RodioEngine {
                 .map_or(false, |p| !is_native_format(p));
         // 新曲 fade_gain 在 preload 时已置 0，接管后由 tick_fades 逐样本淡入；
         // sink 音量保持 preload 时设定的常量，不再用 set_volume(0) 做静默起点。
+        crate::player::trace::log("[engine] swap step 3/6: set_speed");
         next.sink.set_speed(self.rate);
+        crate::player::trace::log("[engine] swap step 4/6: sink.play()");
         next.sink.play();
+        crate::player::trace::log("[engine] swap step 5/6: publish_output_status");
         self.current = Some(next);
         if let Some(current) = &self.current {
             self.publish_output_status(
@@ -2208,6 +2623,7 @@ impl RodioEngine {
                 self.gain_scale_for(next_gain),
                 current.track_rate,
                 current.dsd_rate,
+                current.dop_source.is_some(),
             );
         }
         self.current_is_ffmpeg = is_ffmpeg;
@@ -2215,7 +2631,9 @@ impl RodioEngine {
         self.current_path = next_path;
         self.current_gain = next_gain;
         // 响度增益跟随新曲目：目标 LUFS 变化或输出重建时不再误用上一曲的增益。
+        crate::player::trace::log("[engine] swap step 6/6: apply_loudness_gain");
         self.apply_loudness_gain();
+        crate::player::trace::log("[engine] swap_to_next DONE");
         Ok(())
     }
 
@@ -2306,6 +2724,12 @@ impl RodioEngine {
     /// 注：CUE 分轨按「整文件 + 绝对位置」重装载（分轨区间不参与复原）；
     /// SACD 虚拟轨则按 ISO + 轨号复原，避免把整盘镜像当音频文件打开。
     fn reopen_stream(&mut self, position_ms: u64) -> AppResult<()> {
+        crate::player::trace::log(format!(
+            "[engine] reopen_stream 开始 pos={position_ms}ms path={:?} paused={} mode={:?}",
+            self.current_path.as_ref().map(|p| p.display().to_string()),
+            self.paused,
+            self.output_mode
+        ));
         // 输出重建可能切换端点：旧预热客户端绑定的是之前的设备，一律丢弃。
         super::exclusive_sink::discard_prewarmed();
         let path = self.current_path.clone();
@@ -2360,6 +2784,44 @@ impl RodioEngine {
     }
 
     fn seek(&mut self, position_ms: u64) -> AppResult<()> {
+        // DoP：DSD 字节流按块重新定位，不需要 PCM 解码链；同一独占设备直接换 DopRing。
+        let dop_source = self
+            .current
+            .as_ref()
+            .and_then(|p| p.dop_source.clone());
+        if let Some((source, info)) = dop_source {
+            let abs_ms = self
+                .current
+                .as_ref()
+                .and_then(|p| p.range.map(|(base, _)| base.saturating_add(position_ms)))
+                .unwrap_or(position_ms);
+            let was_paused = self.paused;
+            let gain_scale = self
+                .current
+                .as_ref()
+                .map_or(1.0, |p| self.gain_scale_for(p.gain));
+            let (sink, track_rate, dsd_rate) = match self.current.as_ref() {
+                Some(p) => (p.sink.clone(), p.track_rate, p.dsd_rate),
+                None => return Ok(()),
+            };
+            {
+                let playback = self.current.as_mut().expect("current 刚检查过");
+                playback
+                    .sink
+                    .start_dop(&source, &info, abs_ms)
+                    .map_err(|e| AppError::Player(format!("DoP 定位失败: {e}")))?;
+                playback.dop_source = Some((source, info));
+                playback.fade_gain.set(1.0);
+                if was_paused {
+                    playback.sink.pause();
+                } else {
+                    playback.sink.play();
+                }
+            }
+            self.publish_output_status(&sink, gain_scale, track_rate, dsd_rate, true);
+            return Ok(());
+        }
+
         // 独占端不支持原地 seek（环形不可回退）：原生直连曲目改为
         // 「按 -ss 重建解码源」，复用 play 的 ffmpeg 输入定位分支。
         // SACD 临时 DSF / CUE / 非原生格式本来就走重建分支，无需在此处理。
@@ -2646,6 +3108,7 @@ impl RodioEngine {
             gain_scale,
             playback.track_rate,
             playback.dsd_rate,
+            playback.dop_source.is_some(),
         );
     }
 
@@ -3260,6 +3723,9 @@ pub struct EqConfig {
     /// 交叉馈送（Bauer 式）：把对声道经延迟+低通后少量混入，缓解耳机听感"头中效应"
     #[serde(default)]
     pub crossfeed: CrossfeedConfig,
+    /// 自动 EQ（LMS 自适应跟踪）：默认关闭，旧配置缺字段时安全回落。
+    #[serde(default)]
+    pub auto_eq: AutoEqConfig,
 }
 
 /// 交叉馈送配置：强度 0-100（0=关闭）。延迟/低通按耳机空间化经验值固定，
@@ -3285,6 +3751,7 @@ impl Default for EqConfig {
             output_gain_db: 0.0,
             bypass: false,
             crossfeed: CrossfeedConfig::default(),
+            auto_eq: AutoEqConfig::default(),
             bands: vec![
                 EqBand { freq: 60.0, gain_db: 0.0, q: 1.0, filter: EqFilterType::LowShelf },
                 EqBand { freq: 170.0, gain_db: 0.0, q: 1.0, filter: EqFilterType::Peaking },
@@ -3606,6 +4073,8 @@ pub struct EqProcessor {
     limiter: LimiterProcessor,
     /// 交叉馈送（EQ 之后、软限幅之前）
     crossfeed: CrossfeedProcessor,
+    /// 自动 EQ 控制器：预分配状态，音频线程只做观测/自适应，不分配内存。
+    auto_eq: AdaptiveEq,
 }
 
 impl EqProcessor {
@@ -3621,10 +4090,45 @@ impl EqProcessor {
             bypass: config.bypass,
             limiter: LimiterProcessor::new(&LimiterConfig::default()),
             crossfeed: CrossfeedProcessor::new(&config.crossfeed, sample_rate),
+            auto_eq: AdaptiveEq::new(
+                &config.auto_eq,
+                &config.bands.iter().map(|b| b.freq).collect::<Vec<_>>(),
+                sample_rate,
+            ),
         };
         // 新建即立即生效（无前值可插值）
         p.rebuild_filters(false);
         p
+    }
+
+    /// 用户曲线 + 自动 EQ 偏移后的实际生效频段。
+    /// 用户保存的 `config.bands` 不被改写；自动模式只叠加 LMS 学到的相对偏移。
+    fn effective_bands(&self) -> Vec<EqBand> {
+        if !self.auto_eq.is_enabled() {
+            return self.config.bands.clone();
+        }
+        self.config
+            .bands
+            .iter()
+            .enumerate()
+            .map(|(i, band)| {
+                let mut effective = band.clone();
+                effective.gain_db = (band.gain_db + self.auto_eq.gain_offset_db(i)).clamp(-15.0, 15.0);
+                effective
+            })
+            .collect()
+    }
+
+    /// 观测一批样本并在到达自适应周期时更新 EQ 系数（走既有斜坡，不中断音频流）。
+    /// 调用点必须在 EQ 处理之前，保证分析的是用户原始信号而非 EQ 输出。
+    pub fn observe_and_adapt(&mut self, samples: &[i16], channels: usize) {
+        if !self.auto_eq.is_enabled() {
+            return;
+        }
+        self.auto_eq.observe(samples, channels);
+        if self.auto_eq.adapt_due() {
+            self.rebuild_filters(true);
+        }
     }
 
     /// 按当前 `sample_rate` / `channels` / `config` 重建（或重新调谐）滤波器组。
@@ -3635,8 +4139,9 @@ impl EqProcessor {
     /// 注意：旧实现在构造时对所有频段一律用 `config.bands[0]` 调谐——10 个滤波器
     /// 全是同一个 60Hz 峰值，等于整段 EQ 失效。此处按下标取各自频段。
     fn rebuild_filters(&mut self, ramp: bool) {
+        let effective = self.effective_bands();
         let channels = self.channels as usize;
-        let bands = self.config.bands.len();
+        let bands = effective.len();
         let shape_ok =
             self.filters.len() == channels && self.filters.iter().all(|c| c.len() == bands);
         if !shape_ok {
@@ -3649,7 +4154,7 @@ impl EqProcessor {
                 .map(|c| {
                     (0..bands)
                         .map(|b| {
-                            let mut f = Biquad::new(self.sample_rate, &self.config.bands[b]);
+                            let mut f = Biquad::new(self.sample_rate, &effective[b]);
                             if let Some(prev) = old.get(c).and_then(|v| v.get(b)) {
                                 f.x1 = prev.x1;
                                 f.x2 = prev.x2;
@@ -3678,9 +4183,9 @@ impl EqProcessor {
         for c in 0..channels {
             for b in 0..bands {
                 if ramp {
-                    self.filters[c][b].retune(self.sample_rate, &self.config.bands[b]);
+                    self.filters[c][b].retune(self.sample_rate, &effective[b]);
                 } else {
-                    self.filters[c][b] = Biquad::new(self.sample_rate, &self.config.bands[b]);
+                    self.filters[c][b] = Biquad::new(self.sample_rate, &effective[b]);
                 }
             }
         }
@@ -3688,6 +4193,8 @@ impl EqProcessor {
 
     /// 更新配置（频段参数 / 总开关 / 输出增益变化时调用）。走系数插值，正在播放立即生效。
     pub fn set_config(&mut self, config: &EqConfig) {
+        let freqs: Vec<f32> = config.bands.iter().map(|b| b.freq).collect();
+        self.auto_eq.set_config(&config.auto_eq, &freqs, self.sample_rate);
         self.config = config.clone();
         self.output_gain = db_to_linear(config.output_gain_db);
         self.bypass = config.bypass;
@@ -3727,6 +4234,8 @@ impl EqProcessor {
         let rate_changed = sample_rate != self.sample_rate;
         self.sample_rate = sample_rate;
         self.channels = channels;
+        let freqs: Vec<f32> = config.bands.iter().map(|b| b.freq).collect();
+        self.auto_eq.set_config(&config.auto_eq, &freqs, sample_rate);
         self.config = config.clone();
         self.output_gain = db_to_linear(config.output_gain_db);
         self.bypass = config.bypass;
@@ -3832,6 +4341,9 @@ impl EqProcessor {
         if self.channels == 0 {
             return;
         }
+        let ch_count = self.channels as usize;
+        // 自适应观测必须在 EQ 改写样本之前，跟踪的是用户原始信号频谱。
+        self.observe_and_adapt(samples, ch_count);
         let eq_active = self.mix > 0.0 || self.mix_target > 0.0 || self.limiter.is_enabled();
         if eq_active {
             let ch = self.channels as usize;
@@ -3955,6 +4467,8 @@ where
         let ch_count = self.channels.max(1) as usize;
         let start_ch = self.ch_pos;
         let mut eq = self.eq.lock().unwrap_or_else(|e| e.into_inner());
+        // 与 EqProcessor::process_interleaved 同语义：先观测原始样本，再写 EQ。
+        eq.observe_and_adapt(&self.batch[..n], ch_count);
         if !eq.is_passthrough() {
             for (i, sample) in self.batch[..n].iter_mut().enumerate() {
                 let ch = (start_ch + i) % ch_count;
@@ -4394,6 +4908,52 @@ mod tests {
         assert_eq!(local.mix_target, 1.0, "EQ 开关未下发到在播链路");
     }
 
+    /// 自动 EQ 在音频批处理中跟踪目标曲线；热更新目标后继续收敛，不重建链路。
+    #[test]
+    fn auto_eq_tracks_target_curve_and_hot_reloads() {
+        let mut cfg = EqConfig::default();
+        cfg.enabled = true;
+        cfg.auto_eq.enabled = true;
+        cfg.auto_eq.strength = 1.0;
+        cfg.auto_eq.step_size = 0.06;
+        cfg.auto_eq.adapt_interval_ms = 20;
+        cfg.auto_eq.max_gain_db = 6.0;
+        cfg.auto_eq.min_gain_db = -6.0;
+        cfg.auto_eq.target_curve_db = vec![3.0; cfg.bands.len()];
+        let mut eq = EqProcessor::new(48_000, 2, &cfg);
+
+        // 60Hz 正弦：确保第 0 段（LowShelf 60Hz）有稳定带内能量可供 LMS 跟踪。
+        let tone: Vec<i16> = (0..2048)
+            .map(|i| {
+                let frame = i / 2;
+                (2.0 * std::f32::consts::PI * 60.0 * frame as f32 / 48_000.0)
+                    .sin()
+                    * 12_000.0
+            })
+            .map(|v| v as i16)
+            .collect();
+        let mut block = tone.clone();
+        for _ in 0..20 {
+            block.copy_from_slice(&tone);
+            eq.process_interleaved(&mut block);
+        }
+        let raised = eq.effective_bands()[0].gain_db;
+        assert!(raised > 1.0, "自动 EQ 应抬升目标频段: {raised}");
+
+        // 运行中改为平直目标：仍走 set_config → 系数斜坡，不重建播放链。
+        cfg.auto_eq.target_curve_db = vec![0.0; cfg.bands.len()];
+        eq.set_config(&cfg);
+        for _ in 0..40 {
+            block.copy_from_slice(&tone);
+            eq.process_interleaved(&mut block);
+        }
+        let flattened = eq.effective_bands()[0].gain_db;
+        assert!(
+            flattened.abs() < raised.abs(),
+            "热更新目标后应回落: {raised} -> {flattened}"
+        );
+    }
+
     /// 交叉淡化中单声道 → 立体声时，滤波器结构变化不得清零 IIR 状态。
     /// 旧实现直接 Biquad::new，淡出中的旧轨会瞬间跳变（白噪/咔哒）。
     #[test]
@@ -4480,7 +5040,9 @@ mod tests {
         }
         // 旧 CLI 管道需要回收子进程；启用进程内 FFmpeg 后没有子进程可 kill。
         #[cfg(not(feature = "ffmpeg-decode"))]
-        let _ = child.kill();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+        }
         #[cfg(feature = "ffmpeg-decode")]
         drop(child);
         let n = taken.len() as f64;
@@ -4727,6 +5289,7 @@ mod tests {
                 output_gain_db: 0.0,
                 bypass: false,
                 crossfeed: CrossfeedConfig::default(),
+                auto_eq: AutoEqConfig::default(),
                 bands: vec![EqBand { freq: center, gain_db, q: 1.0, filter }],
             };
             // 用与 eq_boosts_only_its_own_band 同源的 RMS 探测（这里简写复用系数直接算稳态幅值）
@@ -4912,6 +5475,33 @@ mod tests {
         assert_eq!(off, 44);
         assert_eq!(&bytes[off..off + 4], &[0x7F, 0xFE, 0x80, 0x01]);
         assert!(head_data_has_dts(&bytes));
+    }
+
+    /// 引擎回执必须**有界**等待：模拟引擎线程收到命令但不回执，
+    /// 有界 recv 应在超时后返回 Err，而不是永久阻塞。
+    /// 这是"引擎卡一条命令 → 整台播放器连界面一起卡死"根因的确定性回归。
+    #[test]
+    fn engine_ack_wait_is_bounded() {
+        let (ack_tx, ack_rx) = mpsc::channel::<AppResult<()>>();
+        // 持有发送端但不发送回执：ack_rx.recv() 会永久阻塞，recv_timeout 则超时返回。
+        let _hold = ack_tx;
+        let timeout = Duration::from_millis(60);
+        let start = Instant::now();
+        let result = recv_engine_ack_timeout(ack_rx, timeout);
+        let waited = start.elapsed();
+        assert!(result.is_err(), "无回执时必须超时返回错误");
+        assert!(
+            waited >= timeout && waited < timeout + Duration::from_secs(2),
+            "等待时长应在超时点附近，实际 {waited:?}"
+        );
+    }
+
+    /// 正常回执路径不受有界等待影响：立即返回 Ok。
+    #[test]
+    fn engine_ack_returns_on_time() {
+        let (ack_tx, ack_rx) = mpsc::channel::<AppResult<()>>();
+        ack_tx.send(Ok(())).unwrap();
+        assert!(recv_engine_ack(ack_rx).is_ok());
     }
 }
 

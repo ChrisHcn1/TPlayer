@@ -72,6 +72,8 @@ export interface PlayContext {
   sourceId: string | null
   /** 上下文曲目 ID 有序列表 */
   trackIds: string[]
+  /** 起播下标（列表双击时传入）：重复曲目时后端据此定位队列位置 */
+  startIndex?: number
   /** 续播/连播强制接管意图（Rust 经 compat-play 事件传入）：core 未就绪时也预热并在就绪后自动切播 */
   force?: boolean
 }

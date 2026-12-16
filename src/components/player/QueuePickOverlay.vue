@@ -71,12 +71,12 @@ function titleOf(id: string): string {
 </template>
 
 <style scoped>
-/* z 430：盖住驾驶模式（420），低于全局模态框（≥600），返回键由宿主按
-   drivingQueue(95) → drivingOverlay(94) 顺序逐层消费。 */
+/* --z-fullscreen-top（430）：盖住驾驶模式（420），低于全局浮层（≥500），
+   返回键由宿主按 drivingQueue(95) → drivingOverlay(94) 顺序逐层消费。 */
 .qp {
   position: fixed;
   inset: 0;
-  z-index: 430;
+  z-index: var(--z-fullscreen-top, 430);
   display: flex;
   flex-direction: column;
   padding: calc(16px + var(--app-inset-top, 0px)) 16px calc(16px + var(--app-inset-bottom, 0px));

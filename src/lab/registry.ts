@@ -111,6 +111,15 @@ export const LAB_FEATURES: LabFeatureDef[] = [
     defaultEnabled: false,
   },
   {
+    // 现代新界面（ui-pro）：大封面 + 品牌色传输 + 圆润控件，外壳由 ui-pro/ModernShell.vue
+    // 提供、令牌由 skins/pro.ts 注入。与 amber-ui/penpot-ui 同构，开关只控制外观层，
+    // 关闭后零残留。作为界面主题在设置页切换，不在实验室卡片重复展示。
+    id: 'pro-ui',
+    nameKey: 'lab.feature.proUi.name',
+    descriptionKey: 'lab.feature.proUi.description',
+    defaultEnabled: false,
+  },
+  {
     // CD 封面流主题：把封面播放页（桌面）与驾驶模式（移动端）的封面区换成
     // 「CD 盒 Cover Flow」——中心盒正脸 + 光盘抽出，两侧斜放露竖排书脊。
     // 同一组件（components/player/CdCoverFlow.vue）呈现，关闭后封面页回到原样式。

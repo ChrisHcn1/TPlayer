@@ -21,7 +21,7 @@ const { snapshot } = storeToRefs(playerStore)
 const { lyrics, status } = storeToRefs(lyricsStore)
 
 const activeIndex = computed(() =>
-  lyrics.value?.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1,
+  lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs),
 )
 
 const lineRefs = ref<HTMLElement[]>([])

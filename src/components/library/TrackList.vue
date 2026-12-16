@@ -63,22 +63,60 @@ const { openTrackMenu } = useTrackActions()
 // ---- 滚动按需补解析 ---------------------------------------------------------
 // 「全部歌曲」不再后台整库解析：滚到可见区才补该区普通占位的标签 / 时长，
 // 未滚动到的保持轻量占位（文件夹推断的专辑/艺人），从而加载/滚动/播放都不卡。
-// debounce 200ms 避免快速滚动时频繁请求；可见区前后各多取 10 行做预取。
+// debounce 200ms 避免快速滚动时频繁请求；之后让到浏览器空闲段，避免与曲库首次注入
+// 的 computed / 虚拟列表首挂载挤在同一帧，造成首次进入主界面掉帧。
+interface IdleDeadlineLike {
+  didTimeout: boolean
+  timeRemaining(): number
+}
+type IdleCallbackLike = (deadline: IdleDeadlineLike) => void
+type IdleWindow = Window & {
+  requestIdleCallback?: (cb: IdleCallbackLike, options?: { timeout: number }) => number
+  cancelIdleCallback?: (handle: number) => void
+}
+function getIdleWindow(): IdleWindow | null {
+  return typeof window === 'undefined' ? null : (window as IdleWindow)
+}
+
 let resolveTimer: ReturnType<typeof setTimeout> | null = null
+let cancelDeferredResolve: (() => void) | null = null
+
+function cancelResolve(): void {
+  if (resolveTimer != null) {
+    clearTimeout(resolveTimer)
+    resolveTimer = null
+  }
+  cancelDeferredResolve?.()
+  cancelDeferredResolve = null
+}
 
 function scheduleVisibleResolve(startIndex: number, endIndex: number): void {
-  if (resolveTimer != null) clearTimeout(resolveTimer)
+  cancelResolve()
   resolveTimer = setTimeout(() => {
     resolveTimer = null
-    const list = sortedTracks.value
-    const from = Math.max(0, startIndex - 10)
-    const to = Math.min(list.length - 1, endIndex + 10)
-    const ids: string[] = []
-    for (let i = from; i <= to; i += 1) {
-      const id = list[i]?.id
-      if (id) ids.push(id)
+    const run = (): void => {
+      cancelDeferredResolve = null
+      const list = sortedTracks.value
+      const from = Math.max(0, startIndex - 10)
+      const to = Math.min(list.length - 1, endIndex + 10)
+      const ids: string[] = []
+      for (let i = from; i <= to; i += 1) {
+        const id = list[i]?.id
+        if (id) ids.push(id)
+      }
+      void libraryStore.resolveTracks(ids)
     }
-    void libraryStore.resolveTracks(ids)
+    const idleWindow = getIdleWindow()
+    if (idleWindow?.requestIdleCallback) {
+      const handle = idleWindow.requestIdleCallback(run, { timeout: 800 })
+      cancelDeferredResolve = () => idleWindow.cancelIdleCallback?.(handle)
+    } else if (typeof requestAnimationFrame === 'function') {
+      const handle = requestAnimationFrame(() => run())
+      cancelDeferredResolve = () => cancelAnimationFrame(handle)
+    } else {
+      const handle = setTimeout(run, 0)
+      cancelDeferredResolve = () => clearTimeout(handle)
+    }
   }, 200)
 }
 
@@ -134,34 +172,35 @@ const resizeObserver = ref<ResizeObserver | null>(null)
 const densityObserver = ref<MutationObserver | null>(null)
 const scrollRoot = ref<HTMLElement | null>(null)
 
-// 外层滚动事件合并到下一帧：一帧内多次 scroll 只做一次 getBoundingClientRect，
-// 避免万级虚拟列表快速滚动时每个事件都触发同步布局。
-let scrollMeasureFrame: number | null = null
-function onScrollMeasure(): void {
-  if (scrollMeasureFrame !== null) return
-  scrollMeasureFrame = requestAnimationFrame(() => {
-    scrollMeasureFrame = null
+// 一帧内所有高度变化（滚动 / resize / ResizeObserver / 曲库注入）只做一次
+// getBoundingClientRect：首次数据到达时这些来源会同时触发，逐个同步测量会强制多次布局。
+let measureFrame: number | null = null
+function scheduleMeasure(): void {
+  if (measureFrame !== null) return
+  measureFrame = requestAnimationFrame(() => {
+    measureFrame = null
     measure()
   })
 }
 
+function onScrollMeasure(): void {
+  scheduleMeasure()
+}
+
 onMounted(() => {
   rowHeight.value = readRowHeight()
-  void nextTick(measure)
+  scheduleMeasure()
   const rootEl = scrollerEl.value
   scrollRoot.value = rootEl?.closest(
     '.app-shell__content-scroll, .penpot-shell__scroll, .amber-shell__scroll',
   ) as HTMLElement | null
   // 外层滚动时视口相对位置变化 → 实时调整高度（passive + rAF 合并）
   scrollRoot.value?.addEventListener('scroll', onScrollMeasure, { passive: true })
-  window.addEventListener('resize', measure)
-  resizeObserver.value = new ResizeObserver(() => measure())
+  window.addEventListener('resize', scheduleMeasure)
+  resizeObserver.value = new ResizeObserver(scheduleMeasure)
   if (scrollRoot.value) resizeObserver.value.observe(scrollRoot.value)
   // 密度档切换（html[data-density]）时同步 item-size
-  densityObserver.value = new MutationObserver(() => {
-    rowHeight.value = readRowHeight()
-    void nextTick(measure)
-  })
+  densityObserver.value = new MutationObserver(scheduleMeasure)
   densityObserver.value.observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['data-density'],
@@ -170,16 +209,13 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   // 卸载时取消待执行的按需解析：否则组件已销毁仍会触发 store 写入。
-  if (resolveTimer != null) {
-    clearTimeout(resolveTimer)
-    resolveTimer = null
-  }
+  cancelResolve()
   scrollRoot.value?.removeEventListener('scroll', onScrollMeasure)
-  if (scrollMeasureFrame !== null) {
-    cancelAnimationFrame(scrollMeasureFrame)
-    scrollMeasureFrame = null
+  if (measureFrame !== null) {
+    cancelAnimationFrame(measureFrame)
+    measureFrame = null
   }
-  window.removeEventListener('resize', measure)
+  window.removeEventListener('resize', scheduleMeasure)
   resizeObserver.value?.disconnect()
   resizeObserver.value = null
   densityObserver.value?.disconnect()
@@ -274,8 +310,8 @@ function scrollCurrentIntoView(smooth = true): boolean {
   if (!id) return false
   const index = sortedTracks.value.findIndex((item) => item.id === id)
   if (index < 0) return false
-  // 先确保虚拟列表自身高度正确（从 KeepAlive 恢复时），再定位
-  measure()
+  // 高度校正合入下一帧：首次数据到达时不再额外触发一次同步布局。
+  scheduleMeasure()
   scrollerRef.value?.scrollToItem(index, { behavior: smooth ? 'smooth' : 'auto' })
   return true
 }
@@ -290,10 +326,12 @@ watch(
 )
 
 
-// 排序变化后虚拟列表重渲染，重新测量并保持当前曲目可见
-watch(sortedTracks, async () => {
+// 仅排序条件变化时重新测量：曲目字段就地回填（元数据 / 时长）不再整数组替换，
+// 不应触发同步 getBoundingClientRect——那是回填期持续布局抖动 / 跳帧的放大器。
+// 列表高度与排序条件无关，回填后行高固定，无需重新测量。
+watch([sortField, sortDir], async () => {
   await nextTick()
-  measure()
+  scheduleMeasure()
 })
 
 // 首屏解析：数据首次到达时补第一屏（约一屏行数 + 预取），保证第一屏即有真实

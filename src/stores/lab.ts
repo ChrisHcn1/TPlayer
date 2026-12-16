@@ -23,25 +23,34 @@ export interface LabFeatureView {
   enabled: boolean
 }
 
-/** 互斥外壳：两套新界面都注入同名主题令牌，同时开启会互相覆盖、造成重复/混色界面。 */
-const EXCLUSIVE_SHELLS = ['amber-ui', 'penpot-ui'] as const
+/**
+ * 互斥外壳：三套新界面都注入主题令牌 / 替换外壳，同时开启会互相覆盖、造成重复或混色界面。
+ * 顺序即优先级：现代 > 多主题 > 琥珀金（与 uiTheme store 的 active 判定一致）。
+ */
+const EXCLUSIVE_SHELLS = ['amber-ui', 'penpot-ui', 'pro-ui'] as const
 
 export const useLabStore = defineStore('lab', () => {
   const state = ref<LabState>({ features: {} })
   const loaded = ref(false)
   const error = ref<string | null>(null)
 
-  /** 启动时加载一次实验室配置；历史配置若两套外壳同时开启，保留 Penpot 并落盘修正。 */
+  /**
+   * 启动时加载一次实验室配置；历史配置若多个互斥外壳同时开启，
+   * 只保留优先级最高者（pro > penpot > amber，顺序见 EXCLUSIVE_SHELLS），其余落盘关闭。
+   */
   async function init(): Promise<void> {
     const next = await labGet()
-    const amber = next.features['amber-ui'] ?? false
-    const penpot = next.features['penpot-ui'] ?? false
-    if (amber && penpot) {
-      next.features['amber-ui'] = false
-      try {
-        await labSetFeature('amber-ui', false)
-      } catch (cause) {
-        error.value = normalizeError(cause).message
+    const openShells = EXCLUSIVE_SHELLS.filter((id) => next.features[id] ?? false)
+    if (openShells.length > 1) {
+      const winner = openShells[openShells.length - 1]
+      for (const id of openShells) {
+        if (id === winner) continue
+        next.features[id] = false
+        try {
+          await labSetFeature(id, false)
+        } catch (cause) {
+          error.value = normalizeError(cause).message
+        }
       }
     }
     state.value = next
@@ -68,21 +77,24 @@ export const useLabStore = defineStore('lab', () => {
   }
 
   async function setEnabled(id: string, enabled: boolean): Promise<void> {
-    // 乐观更新，失败回滚
+    // 乐观更新，失败回滚。开启互斥外壳时关闭其余全部（三套主题严格互斥）。
     const prev = state.value.features[id]
-    const rivalId = enabled && EXCLUSIVE_SHELLS.includes(id as (typeof EXCLUSIVE_SHELLS)[number])
-      ? EXCLUSIVE_SHELLS.find((other) => other !== id)
-      : undefined
-    const prevRival = rivalId ? state.value.features[rivalId] : undefined
+    const isShell = enabled && (EXCLUSIVE_SHELLS as readonly string[]).includes(id)
+    const rivals = isShell
+      ? EXCLUSIVE_SHELLS.filter((other) => other !== id)
+      : []
+    const prevRivals = rivals.map((other) => state.value.features[other])
     state.value.features[id] = enabled
-    if (rivalId) state.value.features[rivalId] = false
+    for (const other of rivals) state.value.features[other] = false
     try {
-      if (rivalId) await labSetFeature(rivalId, false)
+      for (const other of rivals) await labSetFeature(other, false)
       await labSetFeature(id, enabled)
       error.value = null
     } catch (cause) {
       state.value.features[id] = prev ?? false
-      if (rivalId && prevRival !== undefined) state.value.features[rivalId] = prevRival
+      rivals.forEach((other, i) => {
+        if (prevRivals[i] !== undefined) state.value.features[other] = prevRivals[i]
+      })
       error.value = normalizeError(cause).message
     }
   }

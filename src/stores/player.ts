@@ -45,6 +45,26 @@ let lastBackgroundProgressAt = 0
 /** 续播快照推送节流：进度事件 250ms 一次，2s 推送足够接力且不刷屏 */
 const RESUME_SNAPSHOT_INTERVAL_MS = 2000
 let lastResumeSnapshotAt = 0
+
+/**
+ * 本地曲 ended 兜底：正常由 Rust tick 紧接着发 track 事件推进；若 tick 门意外关闭
+ * （如音频焦点丢失导致 status=Paused），后端不再切歌，这里延迟兜底一次 next()。
+ * 记录触发时的曲目 id，配合「收到新 track / 状态已朝新曲前进即清除」与触发时二次
+ * 确认，保证与 Rust 推进互斥、不双跳。模块级：同一 WebView 内跨 applyEvent 调用持久。
+ */
+const LOCAL_ENDED_FALLBACK_MS = 2500
+let localEndedFallbackTimer: number | null = null
+let localEndedTrackId: string | null = null
+
+/** 撤销本地 ended 兜底（Rust 已正常推进 / dispose 时调用） */
+function clearLocalEndedFallback(): void {
+  if (localEndedFallbackTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(localEndedFallbackTimer)
+  }
+  localEndedFallbackTimer = null
+  localEndedTrackId = null
+}
+
 const { isHidden: isAppHidden } = useAppVisibility()
 
 /** 仅在 sync-resume 开启且有在线会话时推送；失败静默，不影响播放主链路。 */
@@ -229,6 +249,19 @@ export const usePlayerStore = defineStore('player', () => {
   /** Android WebView 原生事件监听器（具名以便 dispose / 重复 init 时注销） */
   let androidMediaKeyHandler: ((ev: Event) => void) | null = null
   let androidAudioDeviceHandler: ((ev: Event) => void) | null = null
+  /**
+   * init 完成前的线控指令暂存：store 一创建就挂排队监听，init 末尾再撤掉并按序补发。
+   * 冷启动 / 大库加载期间方向盘与通知栏按键因此不会因为监听尚未挂载而被静默丢弃。
+   */
+  const pendingMediaActions: string[] = []
+  let earlyMediaKeyHandler: ((ev: Event) => void) | null = null
+  if (typeof window !== 'undefined') {
+    earlyMediaKeyHandler = (ev) => {
+      const action = (ev as CustomEvent<{ action?: string }>).detail?.action
+      if (typeof action === 'string') pendingMediaActions.push(action)
+    }
+    window.addEventListener('android-media-key', earlyMediaKeyHandler)
+  }
   /** 当前输出设备类型（speaker / wired / bluetooth），用于分设备记忆音量 */
   let androidDeviceType = 'speaker'
   /** 当前是否有传输命令在途（IPC 往返期间）：所有传输控件（播放/暂停/上一首/下一首）
@@ -374,6 +407,16 @@ export const usePlayerStore = defineStore('player', () => {
   function applyEvent(event: PlaybackEvent): void {
     switch (event.type) {
       case 'status':
+        // 主路径已收口：正常推进到新曲、或已停止/出错（睡眠定时器「播完即停」、
+        // 播完报错均无 track 事件），都要撤销本地 ended 兜底，避免误跳下一首。
+        if (localEndedTrackId !== null) {
+          const status = event.payload.status
+          const advanced =
+            (status === 'playing' && snapshot.value.trackId !== localEndedTrackId) ||
+            status === 'stopped' ||
+            status === 'error'
+          if (advanced) clearLocalEndedFallback()
+        }
         // 回到正常状态时清掉残留错误（自动跳过坏曲后只收到事件、无快照回拉的路径也能复位）
         snapshot.value = {
           ...snapshot.value,
@@ -383,6 +426,8 @@ export const usePlayerStore = defineStore('player', () => {
         void maybePublishResumeSnapshot(true)
         return
       case 'track': {
+        // 收到新曲目：Rust 已正常推进，撤销本地 ended 兜底，避免重复 next() 双跳
+        clearLocalEndedFallback()
         // 无网同步续播：新曲目开始 → 收口上一首（中途切走），登记新的待统计播放。
         // 自动连播（后端推进）也走这里，故此处不区分来源；用户显式点播由
         // `expectExplicit()` 登记的曲目 id 认领（见 utils/syncResume.ts）。
@@ -444,17 +489,37 @@ export const usePlayerStore = defineStore('player', () => {
       case 'rate':
         snapshot.value = { ...snapshot.value, rate: event.payload.rate }
         return
-      case 'ended':
+      case 'ended': {
+        // 新的 ended 先清掉上一首遗留的兜底，避免旧曲目定时器误触发 next()
+        clearLocalEndedFallback()
         // 无网同步续播：自然播完 → 收口事件（参与冷却）
         flushSyncResumePlay(true, snapshot.value.durationMs)
         snapshot.value = { ...snapshot.value, positionMs: 0 }
-        // 网络曲目：后端不会自动切歌，前端在收到 ended 后主动播放下一首。
+
+        const endedTrackId = event.payload.trackId || snapshot.value.trackId || ''
         const libraryStore = useLibraryStore()
-        const endedTrack = libraryStore.getTrack(snapshot.value.trackId ?? '')
+        const endedTrack = libraryStore.getTrack(endedTrackId)
         if (endedTrack && networkDescriptorForTrack(endedTrack)) {
+          // 网络曲目：后端不会自动切歌，前端在收到 ended 后主动播放下一首。
           void next()
+          return
         }
+        // 本地曲兜底：Rust 正常时紧随本事件会推 track 事件（见 case 'track' 清除兜底）。
+        // 若 tick 门关闭（如焦点丢失令 status=Paused）后端不再切歌，则延时自救一次。
+        if (!endedTrackId || typeof window === 'undefined') return
+        localEndedTrackId = endedTrackId
+        localEndedFallbackTimer = window.setTimeout(() => {
+          localEndedFallbackTimer = null
+          const fallbackTrackId = localEndedTrackId
+          localEndedTrackId = null
+          if (!fallbackTrackId) return
+          // 仍是同一首才算未推进；已切歌 / 已在播放则主路径生效，放弃兜底避免双跳。
+          if (snapshot.value.trackId !== fallbackTrackId) return
+          if (snapshot.value.status === 'playing') return
+          void next()
+        }, LOCAL_ENDED_FALLBACK_MS)
         return
+      }
       case 'error':
         snapshot.value = {
           ...snapshot.value,
@@ -599,11 +664,18 @@ export const usePlayerStore = defineStore('player', () => {
       if (androidMediaKeyHandler) window.removeEventListener('android-media-key', androidMediaKeyHandler)
       if (androidAudioDeviceHandler) window.removeEventListener('android-audio-device', androidAudioDeviceHandler)
 
+      // 撤掉排队监听并补发 init 期间收到的指令；与常驻监听不重叠，同一条指令只处理一次
+      if (earlyMediaKeyHandler) {
+        window.removeEventListener('android-media-key', earlyMediaKeyHandler)
+        earlyMediaKeyHandler = null
+      }
+
       androidMediaKeyHandler = (ev) => {
         const detail = (ev as CustomEvent<{ action: string }>).detail
         if (detail && typeof detail.action === 'string') applyMediaAction(detail.action)
       }
       window.addEventListener('android-media-key', androidMediaKeyHandler)
+      for (const action of pendingMediaActions.splice(0)) applyMediaAction(action)
 
       // 耳机插拔 / 蓝牙连接或断开：旧 cpal/Oboe 流仍绑定在失效设备上，
       // 不重建就会出现「进度继续走但没声音」，且 pause/resume 无法恢复。
@@ -618,6 +690,10 @@ export const usePlayerStore = defineStore('player', () => {
       androidAudioDeviceHandler = (ev) => {
         const detail = (ev as CustomEvent<{ kind: string; type?: string }>).detail
         const kind = detail?.kind
+        // 'focus' 是音频焦点变化回执，不是设备变化：若照常处理会把 androidDeviceType
+        // 置成 'unknown' 污染设备音量记忆，并无条件 scheduleReopen 重建输出流
+        // （打断正在播放的曲目 / 清掉预加载）。
+        if (kind === 'focus') return
         const nextType = detail?.type || (kind === 'noisy' ? 'speaker' : androidDeviceType)
         if (nextType !== androidDeviceType) {
           // 切走前记下当前设备音量；回到该设备时恢复，避免蓝牙切外放后突然震耳。
@@ -636,9 +712,10 @@ export const usePlayerStore = defineStore('player', () => {
             void setVolume(remembered)
           }
         }
-        // 拔掉耳机等 becoming-noisy：按系统惯例先暂停，避免从外放突然续播。
+        // 拔掉耳机 / 切蓝牙的 noisy 不再暂停：reopenOutput 不改状态机，
+        // 重建后可在新设备继续播放；若在这里 pause 将没有可靠恢复路径，
+        // 会永久停在 Paused 并关闭 Rust tick 门导致播完不续播。
         // 仍要安排重建，否则恢复播放时旧流依旧绑在已拔掉的设备上。
-        if (kind === 'noisy') void pause()
         scheduleReopen()
       }
       window.addEventListener('android-audio-device', androidAudioDeviceHandler)
@@ -1119,6 +1196,8 @@ export const usePlayerStore = defineStore('player', () => {
 
   /** 退出前释放引擎资源与事件订阅 */
   async function dispose(): Promise<void> {
+    // 撤销本地 ended 兜底定时器，避免 store 销毁后误触 next()
+    clearLocalEndedFallback()
     // 无网同步续播：释放前收口当前播放事件
     flushSyncResumePlay(false)
     await execute(async () => {
@@ -1150,6 +1229,11 @@ export const usePlayerStore = defineStore('player', () => {
           window.removeEventListener('android-audio-device', androidAudioDeviceHandler)
           androidAudioDeviceHandler = null
         }
+        if (earlyMediaKeyHandler) {
+          window.removeEventListener('android-media-key', earlyMediaKeyHandler)
+          earlyMediaKeyHandler = null
+        }
+        pendingMediaActions.length = 0
       }
       initialized.value = false
     })

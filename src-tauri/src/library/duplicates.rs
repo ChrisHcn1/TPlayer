@@ -599,7 +599,7 @@ pub async fn library_duplicate_groups(
             .library
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .tracks();
+            .tracks()?;
         Ok(detect_duplicates(&tracks, use_fingerprint))
     })
     .await

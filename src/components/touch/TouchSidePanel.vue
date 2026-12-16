@@ -40,7 +40,7 @@ const track = computed(() => libraryStore.getTrack(snapshot.value.trackId))
 const hasTrack = computed(() => Boolean(track.value))
 const isPlaying = computed(() => snapshot.value.status === 'playing')
 const activeLyricIndex = computed(() =>
-  lyricsData.value?.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1,
+  lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs),
 )
 
 /** 播放模式（顺序 / 列表循环 / 单曲循环 / 随机）图标与文案，链路与全屏播放页一致 */

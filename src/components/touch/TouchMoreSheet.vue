@@ -39,7 +39,7 @@ const settingsTabs = computed(() => {
     { key: 'library', labelKey: 'settings.library', icon: 'disc' },
     { key: 'lyrics', labelKey: 'settings.lyrics', icon: 'lyrics' },
     { key: 'report', labelKey: 'settings.report', icon: 'clock' },
-    { key: 'lab', labelKey: 'settings.lab', icon: 'settings' },
+    { key: 'lab', labelKey: 'settings.advanced', icon: 'settings' },
     { key: 'about', labelKey: 'settings.about', icon: 'info' },
   ]
   if (PLATFORM_CAPS.updater) {
@@ -96,11 +96,9 @@ function onCarAutoDriveChange(event: Event): void {
               <span class="touch-more__tile-icon"><Icon name="search" :size="22" /></span>
               <span class="touch-more__tile-label">{{ resolveNavLabel('nav.search') }}</span>
             </button>
-            <!-- 收听报告：路由存在但无 nav meta，桌面侧栏也没有入口，此处补齐 -->
-            <button type="button" class="touch-more__tile" :class="{ 'touch-more__tile--active': route.path === '/stats' }" @click="go('/stats')">
-              <span class="touch-more__tile-icon"><Icon name="clock" :size="22" /></span>
-              <span class="touch-more__tile-label">{{ t('lab.touchUi.stats') }}</span>
-            </button>
+            <!-- 收听报告不放这里：/stats 重定向到 /settings/report，与下方设置分组的
+                 report 页签是同一页，双入口会互相重复（且 /stats 的 active 态永不命中）。
+                 单一入口保留在「设置 → 收听报告」，命令面板 /stats 别名不受影响。 -->
           </div>
 
           <!-- 设置：每个页签直达，避免用户在新界面里找不到二级设置项 -->
@@ -151,8 +149,8 @@ function onCarAutoDriveChange(event: Event): void {
 .touch-more {
   position: fixed;
   inset: 0;
-  /* 低于 --z-modal-backdrop / --z-modal：切换界面时全局弹窗仍应盖在最上层 */
-  z-index: var(--z-dropdown, 100);
+  /* 壳内整屏层：低于全屏接管与 --z-modal-backdrop / --z-modal，切换界面时全局弹窗仍盖在最上层 */
+  z-index: var(--z-shell-overlay, 100);
   display: flex;
   flex-direction: column;
   justify-content: flex-end;

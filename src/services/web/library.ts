@@ -9,6 +9,7 @@
  */
 import {
   WEB_FAVORITES_STORAGE_KEY,
+  WEB_LIBRARY_SCAN_PROGRESS_EVENT,
   WEB_PLAYLISTS_STORAGE_KEY,
   WEB_RECENT_STORAGE_KEY,
   WEB_REMOVED_STORAGE_KEY,
@@ -22,6 +23,7 @@ import type {
   RenamePreviewItem,
   RenameResult,
   SacdExportResult,
+  ScanProgress,
   TagField,
   TagPatch,
   TagWriteOutcome,
@@ -145,6 +147,12 @@ function delay(): Promise<void> {
   return Promise.resolve()
 }
 
+/** Web 预览用窗口事件模拟 Tauri 的扫描进度广播，供 store 统一消费。 */
+function emitScanProgress(progress: ScanProgress): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(WEB_LIBRARY_SCAN_PROGRESS_EVENT, { detail: progress }))
+}
+
 function makePlaylistId(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
   return `p-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
@@ -152,9 +160,34 @@ function makePlaylistId(): string {
 
 export const webLibrary = {
   async scan(): Promise<boolean> {
-    // Web 预览无真实扫描：重新扫描视为"恢复全部 mock 曲目"（清空移除记录）
-    writeJSON(WEB_REMOVED_STORAGE_KEY, [])
+    // Web 预览无真实扫描：重新扫描视为"恢复全部 mock 曲目"（清空移除记录）。
+    // 进度事件让 Web 与 Tauri 共用同一套 store 更新链路，设置页与曲库视图都能实时感知。
+    const total = getAllTracks().length
+    emitScanProgress({
+      stage: 'discovering',
+      processed: 0,
+      total,
+      currentPath: null,
+      error: null,
+    })
     await delay()
+    writeJSON(WEB_REMOVED_STORAGE_KEY, [])
+    const count = visibleTracks().length
+    emitScanProgress({
+      stage: 'writing',
+      processed: count,
+      total: count,
+      currentPath: null,
+      error: null,
+    })
+    await delay()
+    emitScanProgress({
+      stage: 'done',
+      processed: count,
+      total: count,
+      currentPath: null,
+      error: null,
+    })
     return true
   },
 
@@ -505,7 +538,12 @@ export const webLibrary = {
   },
 
   // Web 预览曲库已在内存：按标题/歌手/专辑做同样的子串匹配。
-  async search(query: string, limit = 200): Promise<Track[]> {
+  // exact / fuzzy 在 Web 端都走子串匹配（无 FTS5），接口签名保持与 Tauri 端一致。
+  async search(
+    query: string,
+    limit = 200,
+    matchMode?: 'fuzzy' | 'exact',
+  ): Promise<Track[]> {
     const q = query.trim().toLowerCase()
     if (!q) return []
     const all = await this.tracks()
@@ -516,6 +554,15 @@ export const webLibrary = {
           t.artists.join(' ').toLowerCase().includes(q) ||
           t.album.toLowerCase().includes(q),
       )
+      .sort((a, b) => {
+        // 模拟后端 exact 排序：title 命中优先
+        if (matchMode === 'exact') {
+          const aTitle = a.title.toLowerCase().includes(q) ? 0 : 1
+          const bTitle = b.title.toLowerCase().includes(q) ? 0 : 1
+          if (aTitle !== bTitle) return aTitle - bTitle
+        }
+        return 0
+      })
       .slice(0, limit)
   },
 }

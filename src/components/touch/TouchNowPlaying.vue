@@ -50,7 +50,7 @@ const lyricsListRef = ref<HTMLElement | null>(null)
 const lyricLineRefs = ref<HTMLElement[]>([])
 
 const activeLyricIndex = computed(() =>
-  lyricsData.value?.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1,
+  lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs),
 )
 
 function setLyricLineRef(el: Element | null, index: number): void {
@@ -447,7 +447,8 @@ function onTouchEnd(event: TouchEvent): void {
 .touch-np {
   position: fixed;
   inset: 0;
-  z-index: var(--z-dropdown, 100);
+  /* 壳内整屏层：低于全屏接管（驾驶模式）与全局浮层（菜单 / 模态 / Toast） */
+  z-index: var(--z-shell-overlay, 100);
   display: flex;
   flex-direction: column;
   padding-top: var(--app-inset-top, 0px);

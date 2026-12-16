@@ -5,6 +5,11 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.text.Spannable
+import android.text.SpannableString
+import android.text.style.BackgroundColorSpan
+import android.text.style.StyleSpan
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -35,8 +40,9 @@ import kotlin.math.ceil
  * 以 [WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY] 覆盖在任意 App 之上，满足
  * 「后台播放时仍能看到歌词并控制」的需求（含车机环境）。
  *
- * 歌词高亮策略：前端以低频（1s）推送播放进度做「漂移校正」，本组件自身按播放态用墙钟
- * 时间推算当前进度（playing 时 = 基准 + 经过墙钟），即使 WebView 冻结也能持续高亮当前行。
+ * 歌词高亮策略：前端每次 playback://event 都推送同源 positionMs，本组件收到即重新对齐；
+ * 若 WebView 在后台冻结导致推送中断，则在播放态用墙钟做**有界外推**，避免歌词停在某一行。
+ * 外推上限受曲目时长 / MAX_EXTRAPOLATION_MS 约束，回到前台后下次推送立即校正。
  *
  * 控制指令复用既有通道：按钮 → [MediaSessionController.dispatch] → WebView 事件
  * `android-media-key` → 前端 [applyMediaAction] → Rust，与锁屏 / 蓝牙线控同源，零新增后端。
@@ -69,12 +75,29 @@ class FloatingLyricsController(
     private var visible = false
 
     // ---- 歌词与播放状态 ----
-    private data class Line(val timeMs: Long, val text: String, val translation: String = "")
+    /** 逐字时间点（QRC / YRC / TTML 等格式才有；LRC 普通行 words 为空） */
+    private data class LyricWord(val timeMs: Long, val text: String)
+    private data class Line(
+        val timeMs: Long,
+        val text: String,
+        val translation: String = "",
+        val words: List<LyricWord> = emptyList(),
+    )
     private var lines: List<Line> = emptyList()
-    private var positionBaseMs = 0L
-    private var baseElapsed = 0L
+    /**
+     * 当前播放进度（毫秒）。每次收到前端同源推送都会重置基准，**优先信任前端值**。
+     *
+     * 仅在推送中断时（WebView 后台冻结 / Doze / 车机省电）用墙钟做有界外推：
+     * 旧实现无限外推会与 Rust 后端漂移；完全不外推又会在后台停行。
+     * 这里取折中：playing 时按 elapsedRealtime 增量推进，但最多外推
+     * MAX_EXTRAPOLATION_MS（或曲目时长），下次推送立刻重新对齐。
+     */
+    private var currentPositionMs = 0L
+    private var lastPushAtMs = 0L
     private var playing = false
     private var activeIndex = -2
+    /** 逐字歌词当前高亮下标；-2 表示尚未计算（与 activeIndex 分开，避免同行内不刷新） */
+    private var activeWordIndex = -2
 
     // ---- 样式（纯文字：仅字号与颜色；宽度按内容/屏幕自适应） ----
     private var fontSizePx = 22f
@@ -90,6 +113,15 @@ class FloatingLyricsController(
     private val controlButtons: MutableList<TextView> = mutableListOf()
     /** 用户拖动过（或上次会话保存过位置）后不再自动水平居中 */
     private var userPositioned = false
+
+    /**
+     * 自动居中时锁定的水平中心（物理 px）。歌词宽度随文本变化时围绕这个固定
+     * 中心收敛，而不是基于窗口左边缘做增量补偿——后者会让歌词越变越偏。
+     * null 表示尚未锁定（首次显示 / 屏幕宽度变化后需重新取屏幕中心）。
+     */
+    private var anchorCenterX: Float? = null
+    /** 记录锁定锚点时的屏幕宽度，用于检测旋转 / 分屏导致的可视宽度变化 */
+    private var anchorScreenWidth = 0
 
     /** 控制栏默认隐藏，点击歌词时显示，闲置数秒后自动收起 */
     private var controlsVisible = false
@@ -195,8 +227,18 @@ class FloatingLyricsController(
     @JavascriptInterface
     fun setLyrics(json: String) {
         onMain {
-            lines = parseLines(json)
+            // 归一化：排序 + 补齐缺失 timeMs（逐字格式行级 timeMs=0 时用首词兜底）
+            // 源文件乱序（TTML 字幕常见）是停行/跳变的首因，此处保证 lines 升序
+            val raw = parseLines(json)
+            val normalized = raw.map { line ->
+                if (line.timeMs > 0) line
+                else line.copy(
+                    timeMs = line.words.firstOrNull { it.timeMs > 0 }?.timeMs ?: 0,
+                )
+            }.sortedBy { it.timeMs }
+            lines = normalized
             activeIndex = -2
+            activeWordIndex = -2
             updateActiveLine()
         }
     }
@@ -204,8 +246,10 @@ class FloatingLyricsController(
     @JavascriptInterface
     fun setPlayback(positionMs: Long, playing: Boolean) {
         onMain {
-            positionBaseMs = positionMs.coerceAtLeast(0)
-            baseElapsed = SystemClock.elapsedRealtime()
+            // 每次前端推送都重新对齐：前端活跃时 ~20ms 一次，外推窗口几乎不可见；
+            // 后台冻结时才由 currentMs() 用墙钟继续推进。
+            currentPositionMs = positionMs.coerceAtLeast(0)
+            lastPushAtMs = SystemClock.elapsedRealtime()
             val wasPlaying = this.playing
             this.playing = playing
             if (playing && !wasPlaying) handler.post(ticker)
@@ -219,6 +263,18 @@ class FloatingLyricsController(
         onMain {
             parseStyle(json)
             applyStyle()
+        }
+    }
+
+    /**
+     * 曲目总时长注入（毫秒）。Layer 3 降级所需：纯静态歌词无时间戳时，
+     * Kotlin 端靠 track duration + positionMs 做平均分配近似更新。
+     * 前端在 trackId 切换时同步 track.duration * 1000。
+     */
+    @JavascriptInterface
+    fun setTrackDuration(durationMs: Long) {
+        onMain {
+            fallbackDurationMs = durationMs.coerceAtLeast(0L)
         }
     }
 
@@ -254,6 +310,9 @@ class FloatingLyricsController(
             } else {
                 x = ((dm.widthPixels - widthPx) / 2).coerceAtLeast(0)
                 y = dpToPx(80)
+                // 锁定初始水平中心，后续歌词宽度变化时围绕它收敛（不漂移）。
+                anchorScreenWidth = dm.widthPixels
+                anchorCenterX = dm.widthPixels / 2f
             }
         }
         params = p
@@ -329,7 +388,8 @@ class FloatingLyricsController(
         )
         rootView.addView(currentLine, textLp)
         rootView.addView(translation, LinearLayout.LayoutParams(textLp))
-        rootView.addView(controls)
+        // 控制栏同样占满窗口宽度，内部按钮才能居中（Gravity.CENTER 才有意义）
+        rootView.addView(controls, LinearLayout.LayoutParams(textLp))
 
         updatePlayPauseIcon()
 
@@ -391,45 +451,170 @@ class FloatingLyricsController(
             .coerceIn(minWidth, maxWidth)
         if (lp.width != desiredWidth) {
             lp.width = desiredWidth
-            // 窗口贴合文字后宽度变化；若仍按左上角定位，歌词会越变越靠左。
-            // 未被用户拖动时保持水平中心不动，歌词才真正居中。
-            lp.x = if (userPositioned) {
-                lp.x.coerceIn(0, (dm.widthPixels - desiredWidth).coerceAtLeast(0))
-            } else {
-                ((dm.widthPixels - desiredWidth) / 2).coerceAtLeast(0)
-            }
         }
+        // 居中重算不依赖「宽度是否变化」：歌词长度/字号/控制栏变化、屏幕旋转、
+        // 分屏都会改变实际居中位置。未被用户拖动时围绕锁定的水平中心收敛，
+        // 保证歌词始终准确居中且不随文本变化漂移。
+        if (!userPositioned) lp.x = centeredX(desiredWidth, dm)
         val viewHeight = rootView.height.takeIf { it > 0 } ?: dpToPx(64)
         lp.y = lp.y.coerceIn(0, (dm.heightPixels - viewHeight).coerceAtLeast(0))
         runCatching { windowManager.updateViewLayout(rootView, lp) }
             .onFailure { Log.w(TAG, "resize overlay failed", it) }
+
+        // 文字宽度的估算值与实际排版可能有几像素差异；布局完成后再按实测宽度
+        // 收敛一次窗体矩形，保证「文字居中」与「定位底框居中」使用同一个中心。
+        if (!userPositioned) {
+            rootView.post {
+                if (userPositioned) return@post
+                val measured = rootView.width.takeIf { it > 0 } ?: desiredWidth
+                val x = centeredX(measured, dm)
+                if (x != lp.x) {
+                    lp.x = x
+                    runCatching { windowManager.updateViewLayout(rootView, lp) }
+                        .onFailure { Log.w(TAG, "recenter overlay failed", it) }
+                }
+            }
+        }
+    }
+
+    /** 围绕锁定的水平锚点计算窗体左上角；旋转 / 分屏时重新取屏幕中心。 */
+    private fun centeredX(frameWidth: Int, dm: android.util.DisplayMetrics): Int {
+        val center = if (anchorScreenWidth != dm.widthPixels) {
+            anchorScreenWidth = dm.widthPixels
+            (dm.widthPixels / 2f).also { anchorCenterX = it }
+        } else {
+            anchorCenterX ?: (dm.widthPixels / 2f).also { anchorCenterX = it }
+        }
+        return (center - frameWidth / 2f).toInt()
+            .coerceIn(0, (dm.widthPixels - frameWidth).coerceAtLeast(0))
     }
 
     // ================= 播放进度与高亮 =================
 
-    private fun currentMs(): Long =
-        if (playing) positionBaseMs + (SystemClock.elapsedRealtime() - baseElapsed) else positionBaseMs
+    /** 有界外推：优先前端推送值；仅在推送中断且 playing 时按墙钟继续，下次推送立即校正。 */
+    private fun currentMs(): Long {
+        if (!playing || lastPushAtMs <= 0L) return currentPositionMs
+        val elapsed = (SystemClock.elapsedRealtime() - lastPushAtMs).coerceAtLeast(0L)
+        if (elapsed <= 0L) return currentPositionMs
+        // 上限：有 duration 时不超过曲目时长，否则最多外推 30s，避免无限漂移。
+        val maxAhead = if (fallbackDurationMs > 0L) {
+            (fallbackDurationMs - currentPositionMs).coerceAtLeast(0L)
+        } else {
+            MAX_EXTRAPOLATION_MS
+        }
+        return currentPositionMs + minOf(elapsed, maxAhead)
+    }
 
     private fun updateActiveLine() {
         val view = currentLineView ?: return
         val ms = currentMs()
-        // 找到时间 <= 当前进度的最大下标（同步歌词）
-        var idx = -1
-        for (i in lines.indices) {
-            if (lines[i].timeMs in 1..ms) idx = i else break
+        val n = lines.size
+        if (n == 0) return
+
+        // ---- 三层降级 ----
+        // Layer 1：精确时间戳（已经在 setLyrics 里归一化排序）
+        //   二分查找最后一个 timeMs <= ms 的行
+        val hasValidTimeMs = lines.any { it.timeMs > 0 }
+        val idx = if (hasValidTimeMs) {
+            // 二分查找
+            var lo = 0
+            var hi = n - 1
+            var active = -1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                if (lines[mid].timeMs <= ms) {
+                    active = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if (active >= 0) active
+            // target < 第一行 timeMs：返回 0 让 UI 显示首句而非空白
+            else if (ms < lines[0].timeMs) 0
+            else -1
+        } else {
+            // Layer 3：平均分配（纯静态歌词，无任何时间戳）
+            // 注意：Android 原生悬浮窗拿不到曲目 duration，这里兜底用行号轮换
+            // 让每行按均等时间出现（近似效果，比空白/停在首句好）
+            val totalDurationMs = fallbackDurationMs
+            if (totalDurationMs > 0) {
+                val ratio = ms.toDouble().coerceIn(0.0, totalDurationMs.toDouble()) / totalDurationMs
+                val i = (ratio * n).toInt().coerceIn(0, n - 1)
+                i
+            } else {
+                -1  // 完全没线索，只能停在首句（见下方 fallback）
+            }
         }
-        if (idx == activeIndex) return
-        activeIndex = idx
-        // 显示当前句；非同步歌词（全部 timeMs=0）且无命中时回退到首句，避免空白
+
         val line = if (idx >= 0) lines[idx] else lines.firstOrNull()
+
+        // 逐字歌词（QRC / YRC / TTML）在同一行内继续高亮当前字/词
+        var wordIdx = -1
+        if (line != null && line.words.isNotEmpty()) {
+            // 词级时间同样不保证严格递增，取 <= ms 的最大者
+            var bestWord = Long.MIN_VALUE
+            for (i in line.words.indices) {
+                val t = line.words[i].timeMs
+                if (t <= ms && t >= bestWord) {
+                    bestWord = t
+                    wordIdx = i
+                }
+            }
+        }
+        if (idx == activeIndex && wordIdx == activeWordIndex) return
+        activeIndex = idx
+        activeWordIndex = wordIdx
+
         val text = line?.text ?: context.getString(R.string.fl_no_lyrics)
-        view.text = if (text.isBlank()) context.getString(R.string.fl_no_lyrics) else text
+        view.text = if (text.isBlank()) {
+            context.getString(R.string.fl_no_lyrics)
+        } else {
+            renderLineText(text, line, wordIdx)
+        }
         translationView?.apply {
             val tr = line?.translation.orEmpty()
             this.text = tr
             visibility = if (tr.isBlank()) View.GONE else View.VISIBLE
         }
         resizeToContent()
+    }
+
+    /** Layer 3 降级所需：从前端收到的曲目总时长（毫秒）。
+     *  由 setTrackDuration 接口在曲目切换时注入；前端 track.duration * 1000 同步过来。
+     *  默认 0 → 纯静态歌词无时长线索时只能停首句（和之前行为一致）。 */
+    private var fallbackDurationMs: Long = 0L
+
+    /** 把当前字/词加粗并加半透明底色；普通 LRC 行原样返回，零额外开销。 */
+    private fun renderLineText(text: String, line: Line?, wordIdx: Int): CharSequence {
+        if (line == null || wordIdx < 0 || wordIdx >= line.words.size) return text
+        val word = line.words[wordIdx]
+        var cursor = 0
+        var start = -1
+        for (i in 0..wordIdx) {
+            val piece = line.words[i].text
+            val at = text.indexOf(piece, cursor)
+            if (at < 0) {
+                start = -1
+                break
+            }
+            if (i == wordIdx) {
+                start = at
+                break
+            }
+            cursor = at + piece.length
+        }
+        if (start < 0) return text
+        val end = (start + word.text.length).coerceAtMost(text.length)
+        return SpannableString(text).apply {
+            setSpan(StyleSpan(Typeface.BOLD), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(
+                BackgroundColorSpan(withAlpha(textColor, 0.22f)),
+                start,
+                end,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
     }
 
     private fun updatePlayPauseIcon() {
@@ -558,9 +743,28 @@ class FloatingLyricsController(
                     .replace(Regex("[\\r\\n]+"), " ")
                     .replace(Regex("\\s+"), " ")
                     .trim()
-                out.add(Line(timeMs, text, translation))
+                val words = parseWords(obj.optJSONArray("words")).sortedBy { it.timeMs }
+                // 少数逐字格式只给词级时间而没有行级时间；用词级起点补齐，
+                // 否则整行 timeMs=0 会被当作非同步歌词，悬浮窗只显示首句。
+                val effectiveTime = if (timeMs > 0L) timeMs else words.firstOrNull()?.timeMs ?: 0L
+                out.add(Line(effectiveTime, text, translation, words))
             }
         }.onFailure { Log.w(TAG, "parse lyrics failed", it) }
+        return out
+    }
+
+    /** 逐字数组解析：前端推送的 QRC / YRC / TTML 逐字时间点 */
+    private fun parseWords(arr: JSONArray?): List<LyricWord> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<LyricWord>(arr.length())
+        for (i in 0 until arr.length()) {
+            val w = arr.optJSONObject(i) ?: continue
+            val text = w.optString("text", "")
+                .replace(Regex("[\\r\\n]+"), " ")
+                .trim()
+            if (text.isEmpty()) continue
+            out.add(LyricWord(w.optLong("timeMs", 0L), text))
+        }
         return out
     }
 
@@ -613,6 +817,8 @@ class FloatingLyricsController(
         private const val KEY_X = "overlay_x"
         private const val KEY_Y = "overlay_y"
         private const val TICK_MS = 100L
+        /** 前端进度推送中断时允许的最大墙钟外推（毫秒）；收到推送即重置 */
+        private const val MAX_EXTRAPOLATION_MS = 30_000L
         /** 判定为拖动（而非点击）的位移阈值（像素） */
         private const val TAP_SLOP = 8f
         /** 双击判定窗口（毫秒）；单击控制栏显隐会延迟该时长再执行 */

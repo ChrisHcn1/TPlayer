@@ -159,6 +159,7 @@ mod tests {
             track_ids: vec!["t1".to_string(), "t2".to_string()],
             remote_only: Vec::new(),
             played: Vec::new(),
+            start_index: None,
         }
     }
 

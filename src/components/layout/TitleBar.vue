@@ -6,7 +6,7 @@
  *   - 高 --size-titlebar-h，背景 --color-bg-sidebar，底部 1px --color-border-subtle
  *   - 左：Logo（--size-icon-lg）+ 品牌名 "TPlayer"
  *   - 中：全局搜索（320 × 28）+ Ctrl K 快捷键提示
- *   - 右：主题切换、设置入口、窗口控制（最小化 / 最大化 / 关闭）
+ *   - 右：主题切换、窗口控制（最小化 / 最大化 / 关闭）；设置入口由侧栏底部承载
  *   - 非 Tauri 环境：窗口控制整体不渲染（不占位、不引起右侧控件位移）
  *
  * 图标（§3.7）：图标集 M1 接入。本轮所有按钮保留与 SideBar 一致的"图标位"占位，
@@ -334,8 +334,9 @@ function handleDragDoubleClick(event: MouseEvent) {
       >Ctrl K</button>
     </div>
 
-    <!-- 右：主题切换 + 设置 + 窗口控制（可交互区域，需排除窗口拖拽）。
-         主题切换按 §4.3 固定在标题栏，全应用仅此一枚主题图标。 -->
+    <!-- 右：主题切换 + 窗口控制（可交互区域，需排除窗口拖拽）。
+         主题切换按 §4.3 固定在标题栏，全应用仅此一枚主题图标。
+         设置入口不再占标题栏：侧栏底部固定组常驻「设置」，消除同语义重复入口。 -->
     <div class="title-bar__right u-no-drag">
       <button
         type="button"
@@ -346,10 +347,6 @@ function handleDragDoubleClick(event: MouseEvent) {
       >
         <Icon :name="themeIcon" :size="16" />
       </button>
-
-      <RouterLink class="title-bar__btn" to="/settings" :aria-label="resolveNavLabel('nav.settings')" :title="resolveNavLabel('nav.settings')">
-        <Icon name="settings" :size="16" />
-      </RouterLink>
 
       <template v-if="hasWindowControls">
         <button

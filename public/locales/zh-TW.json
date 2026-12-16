@@ -83,6 +83,7 @@
     "theme-to-light": "淺色",
     "theme-to-dark": "深色",
     "collapse": "摺疊",
+    "moreBrowse": "更多瀏覽",
     "expand": "展開",
     "collapse-hint": "收合側邊欄（Ctrl+B）",
     "expand-hint": "展開側邊欄（Ctrl+B）",
@@ -155,6 +156,8 @@
     "favoriteHint": "收藏（F）",
     "unfavoriteHint": "取消收藏（F）",
     "sleepTimer": "睡眠計時器",
+    "moreMenu": "更多播放選項",
+    "moreMenuHint": "睡眠計時、倍速、均衡器、訊號鏈",
     "sleepAfterTrack": "播完目前曲目後停止",
     "sleepRemaining": "剩餘 {minutes}:{seconds} 後暫停",
     "sleepRemainingSec": "剩餘 {seconds} 秒後暫停",
@@ -210,6 +213,18 @@
       "car": "車用"
     },
     "eqBypass": "A/B 旁通",
+    "eqAutoTitle": "自動 EQ（LMS 自適應）",
+    "eqAutoEnable": "啟用自動跟蹤",
+    "eqAutoTarget": "目標曲線",
+    "eqAutoTargetFlat": "平直",
+    "eqAutoTargetWarmth": "溫暖",
+    "eqAutoTargetClarity": "清晰",
+    "eqAutoTargetCustom": "自訂",
+    "eqAutoStrength": "目標強度",
+    "eqAutoStep": "收斂步長",
+    "eqAutoOrder": "濾波器階數",
+    "eqAutoInterval": "更新週期（毫秒）",
+    "eqAutoHint": "依即時頻段能量以 LMS 跟蹤目標曲線；參數執行中熱更新，不中斷播放。",
     "eqFilter": {
       "peaking": "峰值",
       "lowShelf": "低頻架",
@@ -249,6 +264,23 @@
     "lyricsLater": "歌詞延後 0.5 秒"
   },
   "settings": {
+    "modeLabel": "設定模式",
+    "modeSimple": "一般",
+    "modeAdvanced": "進階",
+    "modeSimpleHint": "只顯示日常播放與曲庫管理需要的選項，專業項收進進階。",
+    "modeAdvancedHint": "展開全部設定，包含排障、實驗室與專業音訊選項。",
+    "loudnessCoverageLabel": "響度分析覆蓋",
+    "loudnessCoverage": "已分析 {analyzed}/{total} 首；未分析曲目先依內嵌標籤或曲庫中位數增益播放",
+    "loudnessAnalyze": "分析缺失曲目",
+    "loudnessAnalyzeRunning": "分析中…",
+    "loudnessAnalyzeDone": "已分析 {count} 首，下次播放生效",
+    "loudnessAnalyzeEmpty": "暫無需要分析的曲目",
+    "loudnessAnalyzeFailed": "響度分析失敗，請稍後重試",
+    "loudnessReanalyzeHint": "「重新分析全部」會以自算 EBU R128 結果覆蓋曲目內嵌的 ReplayGain 標籤值，讓曲庫增益統一來源；耗時較長，建議閒置時執行",
+    "loudnessReanalyze": "重新分析全部（覆蓋標籤值）",
+    "loudnessReanalyzeRunning": "重新分析中…",
+    "loudnessReanalyzeDone": "已重新分析 {count} 首，內嵌標籤值已被自算結果覆蓋",
+    "loudnessReanalyzeEmpty": "暫無需要重新分析的曲目",
     "navLabel": "設定頁籤",
     "group": {
       "preferences": "偏好",
@@ -310,6 +342,7 @@
     "lyrics": "歌詞",
     "tools": "工具",
     "lab": "實驗室",
+    "advanced": "進階功能",
     "diagnostics": "診斷與基準",
     "update": "更新",
     "about": "關於",
@@ -548,7 +581,7 @@
     "outputModeAsioExperimental": "ASIO 為實驗性輸出：依公開介面直接驅動 ASIO，請先用一般曲目試聽確認。",
     "dsdModeTitle": "DSD 原生輸出（DoP）",
     "dsdModeDesc": "對 .dsf / .dff 直接輸出 DoP，繞過 PCM 轉換（需 WASAPI 獨佔或 ASIO，並關閉 EQ / 交叉饋送）。",
-    "dsdModeHint": "條件不滿足時自動回退 PCM 解碼並在狀態中說明原因；DoP 是 1-bit 位元流，音量必須為 100% 且未靜音。",
+    "dsdModeHint": "裝置無法承載 DoP 時自動回退 PCM 解碼並在狀態中說明原因；DoP 是 1-bit 位元流，會略過應用程式音量與 DSP，請用 DAC 或播放器硬體調整音量。",
     "dsdModeOn": "已開啟 DSD DoP 輸出",
     "dsdModeOff": "已關閉 DSD 原生輸出",
     "dsdModeFailed": "切換 DSD 輸出失敗",
@@ -561,7 +594,11 @@
     "outputStatusNotBitPerfect": "非 Bit-Perfect",
     "outputStatusIdle": "尚未開始播放",
     "outputStatusFrames": "已輸出 {frames} 幀",
-    "workspace": "工作台"
+    "workspace": "工作台",
+    "trackCoverTitle": "曲目封面",
+    "trackCoverDesc": "在曲目清單每一行標題前顯示該曲目的封面縮圖（矩形圓角）。關閉後清單更緊湊，長清單捲動也更輕。",
+    "trackCoverEnable": "顯示曲目封面",
+    "trackCoverEnableHint": "關閉後，曲目清單行不再顯示封面縮圖；播放條與車機大封面不受影響"
   },
   "empty": {
     "playlists": "還沒有播放清單，建立一個開始整理你的音樂吧。",
@@ -685,7 +722,10 @@
     "filterPlaceholder": "搜尋標題 / 藝人 / 專輯",
     "emptyTitle": "搜尋曲庫",
     "emptyDescription": "在上方輸入曲目、藝人或專輯名稱；也可以隨時按 Ctrl+K 全域直達",
-    "noMatchDescription": "換個關鍵字試試，或在指令浮層（Ctrl+K）中查看專輯與藝人"
+    "noMatchDescription": "換個關鍵字試試，或在指令浮層（Ctrl+K）中查看專輯與藝人",
+    "matchModeLabel": "比對模式",
+    "modeFuzzy": "模糊",
+    "modeExact": "精確"
   },
   "converter": {
     "title": "音訊轉換",
@@ -868,7 +908,7 @@
     }
   },
   "lab": {
-    "intro": "實驗室模式：更多功能正在醞釀中，敬請期待。實驗室功能預設關閉、與現有功能隔離，開啟後即可體驗；成熟後併入正式版。",
+    "intro": "進階功能：低頻與專業能力收納於此，分類查找。其中的實驗功能預設關閉、與現有功能隔離，開啟後即可體驗；成熟後併入正式版。",
     "custom": "自訂",
     "devSuffix": "（開發中）",
     "feature": {
@@ -927,6 +967,10 @@
       "penpotUi": {
         "name": "清新介面",
         "description": "4 套品牌配色（新芽綠 / 天藍 / 珊瑚橙 / 莫蘭迪紫）× 明暗 = 8 套主題的設計系統：統一色板、圓角與陰影層級，全介面換膚；關閉開關即恢復原介面"
+      },
+      "proUi": {
+        "name": "現代介面",
+        "description": "大封面沉浸式版面、品牌色播放控制與圓潤卡片層級；與琥珀金 / 清新並列的獨立介面主題，切換其它主題即恢復原介面"
       },
       "cdCoverflow": {
         "name": "CD 封面流",
@@ -1122,6 +1166,16 @@
     "metaVerifyIdle": "閒置",
     "metaVerifyDesc": "只補全缺少的資訊，不會覆蓋你已標註的內容；辨識有誤可右鍵「辨識中繼資料」單曲修正。",
     "wip": "功能開發中，敬請期待。",
+    "section": {
+      "aria": "進階功能分類",
+      "output": "音訊輸出",
+      "sync": "多裝置同步",
+      "network": "網路與線上",
+      "library": "曲庫維護",
+      "ui": "介面與模式",
+      "system": "系統與效能",
+      "empty": "目前平台在此分類下暫無可用功能"
+    },
     "workspace": {
       "title": "模組化工作台",
       "experimental": "實驗功能",
@@ -1574,7 +1628,9 @@
     "trackNumber": "音軌",
     "lyrics": "歌詞",
     "noLyricsFound": "找不到歌詞",
-    "columnIndex": "序號"
+    "columnIndex": "序號",
+    "columnsMenu": "欄位顯示",
+    "cover": "封面"
   },
   "quality": {
     "label": {
@@ -1609,7 +1665,10 @@
     "play": "播放 {title}"
   },
   "emptyState": {
-    "defaultTitle": "暫無內容"
+    "defaultTitle": "暫無內容",
+    "loading": "載入中…",
+    "error": "載入失敗",
+    "retry": "重試"
   },
   "searchBox": {
     "placeholder": "搜尋曲目 / 專輯 / 歌手"
@@ -1678,7 +1737,7 @@
     "dLibrary": "開啟媒體庫設定頁籤",
     "cLyrics": "歌詞設定",
     "dLyrics": "開啟歌詞設定頁籤",
-    "cLab": "實驗室",
+    "cLab": "進階功能",
     "dLab": "開啟實驗室頁籤",
     "cUpdate": "更新設定",
     "dUpdate": "開啟更新設定頁籤",

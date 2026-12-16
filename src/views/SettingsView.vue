@@ -21,6 +21,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 import pkg from '../../package.json'
 import { useSettingsStore } from '../stores/settings'
+import type { SettingsMode } from '../stores/settings'
 import { useLibraryStore } from '../stores/library'
 import { useTheme } from '../composables/useTheme'
 import { useUiThemeStore, UI_THEME_OPTIONS } from '../stores/uiTheme'
@@ -30,18 +31,18 @@ import { useDialogStore } from '../stores/dialog'
 import { pickDirectory, pickDepsPackage } from '../services/dialog'
 import { lyricsService } from '../services/lyrics'
 import { appService } from '../services/app'
-import { callCommand, isTauriRuntime, normalizeError } from '../services/ipc'
+import { isTauriRuntime, normalizeError } from '../services/ipc'
 // 输出模式（共享 / 独占）UI 已移入实验室面板 LabView.vue
 import { getWatcherStatus, subscribeWatcher, type WatcherStatus } from '../services/watcher'
 import BaseButton from '../components/common/BaseButton.vue'
 import Icon from '../components/common/Icon.vue'
-import EqPanel from '../components/player/EqPanel.vue'
+import AdvancedAudioSettings from '../components/settings/AdvancedAudioSettings.vue'
 import ConverterView from './ConverterView.vue'
 import StatsView from './StatsView.vue'
 import LabView from './LabView.vue'
 import { useLayout } from '../composables/useLayout'
 import SkinManagementView from './SkinManagementView.vue'
-import { isAndroid, isWindows, PLATFORM_CAPS } from '../utils/platform'
+import { isWindows, PLATFORM_CAPS } from '../utils/platform'
 import { useFloatingLyrics } from '../lab/features/floating-lyrics'
 import { useFloatingLyricsSettings } from '../stores/floatingLyricsSettings'
 import {
@@ -66,13 +67,11 @@ import {
   isSystemPickerUnavailable,
 } from '../services/androidLibrary'
 import AndroidFolderPicker from '../components/common/AndroidFolderPicker.vue'
-import SignalChainPanel from '../components/player/SignalChainPanel.vue'
 import { useUpdaterStore } from '../stores/updater'
 import { useDepsStore } from '../stores/deps'
 import { useRoute, useRouter } from 'vue-router'
 import { depsService } from '../services/deps'
 import { localizeStableCode, t, useI18n } from '../i18n'
-import type { CrossfadeCurve } from '../types'
 
 type SettingsTab =
   | 'appearance'
@@ -129,7 +128,7 @@ const TAB_GROUPS: ReadonlyArray<TabGroup> = [
       ...(PLATFORM_CAPS.desktopLayout
         ? [{ key: 'tools' as const, labelKey: 'settings.tools', icon: 'swap' }]
         : []),
-      { key: 'lab', labelKey: 'settings.lab', icon: 'settings' },
+      { key: 'lab', labelKey: 'settings.advanced', icon: 'settings' },
     ],
   },
   {
@@ -186,12 +185,14 @@ const builtinDecodeFormats = [
 const HIDDEN_TABS: ReadonlySet<SettingsTab> =
   new Set<SettingsTab>(CONVERTER_UI_ENABLED ? [] : ['tools'])
 
-const visibleTabGroups = computed<ReadonlyArray<TabGroup>>(() =>
-  TAB_GROUPS.map((group) => ({
-    ...group,
-    tabs: group.tabs.filter((tab) => !HIDDEN_TABS.has(tab.key)),
-  })).filter((group) => group.tabs.length > 0),
-)
+/**
+ * 「高级模式」专属页签：常规模式下隐藏，切到高级模式即恢复。
+ *
+ * 工具（格式转换 / 分轨导出）与高级（LabView：输出、同步、网络、库、界面、系统）
+ * 都属低频深水区，默认不打扰普通用户；页签 key 与 /settings/:tab 路由保持稳定，
+ * 只控制导航可见性与直达回落，不改任何功能本体。
+ */
+const ADVANCED_MODE_TABS: ReadonlySet<SettingsTab> = new Set<SettingsTab>(['tools', 'lab'])
 
 const settingsStore = useSettingsStore()
 const libraryStore = useLibraryStore()
@@ -204,11 +205,59 @@ const { isCoverAccentEnabled, setCoverAccent } = useLayout()
 const router = useRouter()
 const route = useRoute()
 
+/** 设置页视图模式：simple=常规（默认）/ advanced=高级；持久化在设置配置里 */
+const settingsMode = computed<SettingsMode>(() => settingsStore.settingsMode)
+const isAdvancedMode = computed(() => settingsStore.settingsMode === 'advanced')
+
+/**
+ * 当前可见页签分组 = 平台/功能隐藏（HIDDEN_TABS）∩ 视图模式分层。
+ * 常规模式下整个「高级」分组会因 lab 被隐藏而消失，不留空分组、不留空 panel。
+ */
+const visibleTabGroups = computed<ReadonlyArray<TabGroup>>(() =>
+  TAB_GROUPS.map((group) => ({
+    ...group,
+    tabs: group.tabs.filter(
+      (tab) =>
+        !HIDDEN_TABS.has(tab.key) &&
+        (isAdvancedMode.value || !ADVANCED_MODE_TABS.has(tab.key)),
+    ),
+  })).filter((group) => group.tabs.length > 0),
+)
+
+/** 当前模式下真正可达的页签集合 */
+const visibleTabKeys = computed<ReadonlySet<SettingsTab>>(
+  () =>
+    new Set<SettingsTab>(
+      visibleTabGroups.value.flatMap((group) => group.tabs.map((tab) => tab.key)),
+    ),
+)
+
+function isVisibleTab(value: unknown): value is SettingsTab {
+  return typeof value === 'string' && visibleTabKeys.value.has(value as SettingsTab)
+}
+
+/**
+ * 解析路由页签：可见 → 直接用；存在但当前模式隐藏（tools/lab）→ 回落播放页；
+ * 完全不存在的值 → null（保持默认页，不覆盖用户当前选择）。
+ */
+function resolveVisibleTab(value: unknown): SettingsTab | null {
+  if (isVisibleTab(value)) return value
+  if (isSettingsTab(value)) return 'playback'
+  return null
+}
+
+async function setSettingsMode(next: SettingsMode): Promise<void> {
+  await settingsStore.setSettingsMode(next)
+  // 切回常规模式时，当前页签若已被隐藏则迁到播放页，避免落到空 panel
+  if (!isAdvancedMode.value && ADVANCED_MODE_TABS.has(activeTab.value)) {
+    selectTab('playback')
+  }
+}
+
 /** 国际化：当前语言 / 可选语言清单 / 切换 */
 const { currentLocale, availableLocales, setLocale } = useI18n()
 
 /** 音效抽屉：EQ / 限制器入口（此前只在播放器抽屉，用户找不到） */
-const eqPanelOpen = ref(false)
 
 /** 悬浮歌词（已从实验室毕业为正式功能，能力本体保留在 lab/features/floating-lyrics.ts） */
 const floatingLyrics = useFloatingLyrics()
@@ -282,71 +331,11 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onCaptureKeydown, true)
 })
 
-/** 输出设备列表（仅桌面 Tauri；Android 走系统路由自动切换） */
-interface AudioDeviceOption {
-  name: string
-  isDefault: boolean
-  isActive: boolean
-}
-const audioDevices = ref<AudioDeviceOption[]>([])
-const audioDevicesLoading = ref(false)
-const canSelectOutputDevice = !isAndroid() && isTauriRuntime()
-
-async function loadAudioDevices(): Promise<void> {
-  if (!canSelectOutputDevice) return
-  audioDevicesLoading.value = true
-  try {
-    audioDevices.value = await callCommand<AudioDeviceOption[]>('audio_output_devices')
-  } catch (cause) {
-    console.error('[settings] 读取输出设备列表失败:', cause)
-  } finally {
-    audioDevicesLoading.value = false
-  }
-}
-
-async function onOutputDeviceChange(event: Event): Promise<void> {
-  const value = (event.target as HTMLSelectElement).value
-  const device = value === '' ? null : value
-  try {
-    const effective = await settingsStore.setOutputDevice(device)
-    if (device && effective !== device) {
-      toastStore.warning(
-        effective
-          ? t('settings.outputDeviceFallback', { name: effective })
-          : t('settings.outputDeviceChanged'),
-      )
-    } else {
-      toastStore.success(t('settings.outputDeviceChanged'))
-    }
-    await loadAudioDevices()
-  } catch (cause) {
-    toastStore.error(t('settings.outputDeviceFailed'))
-    console.error('[settings] 切换输出设备失败:', cause)
-    await loadAudioDevices()
-  }
-}
-
-onMounted(() => {
-  void loadAudioDevices()
-})
-
 /** 输出模式（共享 / 独占）已移入实验室面板（LabView） */
 
 function onLocaleChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value
   void setLocale(value)
-}
-
-/** 淡化曲线选项（文案走 i18n，避免硬编码） */
-const crossfadeCurveOptions: { value: CrossfadeCurve; labelKey: string }[] = [
-  { value: 'equalPower', labelKey: 'settings.crossfadeCurveEqualPower' },
-  { value: 'equalGain', labelKey: 'settings.crossfadeCurveEqualGain' },
-  { value: 'fast', labelKey: 'settings.crossfadeCurveFast' },
-]
-
-function onCrossfadeCurveChange(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value as CrossfadeCurve
-  void settingsStore.setCrossfadeCurve(value)
 }
 
 /** 在线歌词源选项（免 Key 多源回退顺序） */
@@ -359,6 +348,53 @@ const lyricSourceOptions = computed(() => [
 const DEFAULT_TAB: SettingsTab = 'appearance'
 const activeTab = ref<SettingsTab>(DEFAULT_TAB)
 const scanning = ref(false)
+
+/**
+ * 设置页左侧分组折叠状态（桌面模式）。
+ * 默认全部展开（Set 为空表示没有折叠的组）；持久化到 localStorage，重启不丢失。
+ * 当前激活 tab 所在组自动展开，避免"内容显示但导航隐藏"的困惑。
+ */
+const COLLAPSED_STORAGE_KEY = 'tplayer:settingsCollapsedGroups'
+const collapsedGroups = ref<Set<string>>(
+  (() => {
+    try {
+      const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY)
+      if (raw) return new Set(JSON.parse(raw) as string[])
+    } catch { /* ignore */ }
+    return new Set()
+  })(),
+)
+watch(
+  collapsedGroups,
+  (v) => {
+    try {
+      localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify([...v]))
+    } catch { /* ignore */ }
+  },
+  { deep: true },
+)
+
+/** activeTab 变化时，确保所在组处于展开状态 */
+watch(activeTab, (tab) => {
+  const group = TAB_GROUPS.find((g) => g.tabs.some((t) => t.key === tab))
+  if (group && collapsedGroups.value.has(group.key)) {
+    collapsedGroups.value.delete(group.key)
+  }
+})
+
+function toggleGroup(groupKey: string): void {
+  if (collapsedGroups.value.has(groupKey)) {
+    collapsedGroups.value.delete(groupKey)
+  } else {
+    collapsedGroups.value.add(groupKey)
+  }
+}
+
+function isGroupActive(groupKey: string): boolean {
+  return TAB_GROUPS.some(
+    (g) => g.key === groupKey && g.tabs.some((t) => t.key === activeTab.value),
+  )
+}
 
 /**
  * 媒体库长任务阶段（Android）。
@@ -403,10 +439,14 @@ async function refreshWatcherStatus(): Promise<void> {
 }
 
 onMounted(() => {
-  // 支持 /settings/:tab 直达；目标平台不存在的页签（Android 的 tools/update）
-  // 已被 TAB_KEYS 排除，自动回落到默认页
-  if (isSettingsTab(route.params.tab)) {
-    activeTab.value = route.params.tab
+  // 支持 /settings/:tab 直达：不存在于平台（Android 的 tools/update）或当前模式
+  // 已隐藏（常规模式的 tools/lab）的页签一律回落，绝不渲染空 panel
+  const arrived = resolveVisibleTab(route.params.tab)
+  if (arrived) {
+    activeTab.value = arrived
+    if (arrived !== route.params.tab) {
+      void router.replace({ name: 'settings-tab', params: { tab: arrived } })
+    }
   }
   // Android 横向页签：进入页面即把当前页签滚到中间
   centerActiveTab()
@@ -439,10 +479,14 @@ onMounted(() => {
 watch(
   () => route.params.tab,
   (tab) => {
-    if (isSettingsTab(tab)) {
-      activeTab.value = tab
-      centerActiveTab()
+    const target = resolveVisibleTab(tab)
+    if (!target) return
+    activeTab.value = target
+    if (target !== tab) {
+      void router.replace({ name: 'settings-tab', params: { tab: target } })
+      return
     }
+    centerActiveTab()
   },
 )
 
@@ -881,23 +925,71 @@ async function copyVersionInfo(): Promise<void> {
     <!-- 桌面：左侧分组页签；Android：顶部横向可滚动页签（Material 风格单栏） -->
     <nav class="settings__nav" :aria-label="t('settings.navLabel')">
       <template v-for="group in visibleTabGroups" :key="group.key">
-        <p class="settings__nav-group">{{ t(group.labelKey) }}</p>
         <button
-          v-for="tab in group.tabs"
-          :key="tab.key"
           type="button"
-          class="settings__nav-item"
-          :class="{ 'settings__nav-item--active': activeTab === tab.key }"
-          @click="selectTab(tab.key, $event)"
+          class="settings__nav-group"
+          :class="{ 'settings__nav-group--active': isGroupActive(group.key) }"
+          :aria-expanded="!collapsedGroups.has(group.key)"
+          @click="toggleGroup(group.key)"
         >
-          <Icon :name="tab.icon" :size="17" />
-          {{ t(tab.labelKey) }}
+          {{ t(group.labelKey) }}
+          <Icon
+            :name="collapsedGroups.has(group.key) ? 'chevron-right' : 'chevron-down'"
+            :size="12"
+            class="settings__nav-group-chevron"
+          />
         </button>
+        <div
+          class="settings__nav-items"
+          v-show="!collapsedGroups.has(group.key)"
+        >
+          <button
+            v-for="tab in group.tabs"
+            :key="tab.key"
+            type="button"
+            class="settings__nav-item"
+            :class="{ 'settings__nav-item--active': activeTab === tab.key }"
+            @click="selectTab(tab.key, $event)"
+          >
+            <Icon :name="tab.icon" :size="17" />
+            {{ t(tab.labelKey) }}
+          </button>
+        </div>
       </template>
     </nav>
 
     <!-- 右侧内容 -->
     <div class="settings__content">
+      <!-- 页头：视图模式分段切换（常规 / 高级）。只切换可见性，不改任何设置值 -->
+      <header class="settings__header">
+        <div class="settings__mode">
+          <span class="settings__mode-label">{{ t('settings.modeLabel') }}</span>
+          <div class="mode-switch" role="group" :aria-label="t('settings.modeLabel')">
+            <button
+              type="button"
+              class="mode-switch__item"
+              :class="{ 'mode-switch__item--active': settingsMode === 'simple' }"
+              :aria-pressed="settingsMode === 'simple'"
+              @click="setSettingsMode('simple')"
+            >
+              {{ t('settings.modeSimple') }}
+            </button>
+            <button
+              type="button"
+              class="mode-switch__item"
+              :class="{ 'mode-switch__item--active': settingsMode === 'advanced' }"
+              :aria-pressed="settingsMode === 'advanced'"
+              @click="setSettingsMode('advanced')"
+            >
+              {{ t('settings.modeAdvanced') }}
+            </button>
+          </div>
+          <p class="settings__mode-hint">
+            {{ isAdvancedMode ? t('settings.modeAdvancedHint') : t('settings.modeSimpleHint') }}
+          </p>
+        </div>
+      </header>
+
       <!-- 外观：语言 / 主题 / 氛围 -->
       <div v-if="activeTab === 'appearance'" class="panel">
         <section class="setting-card">
@@ -948,8 +1040,8 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <!-- 多主题配色（4 套） -->
-        <section v-if="uiThemeStore.active === 'penpot'" class="setting-card">
+        <!-- 多主题配色（4 套）：低频外观微调，仅高级模式展示 -->
+        <section v-if="isAdvancedMode && uiThemeStore.active === 'penpot'" class="setting-card">
           <h2 class="setting-card__title">{{ t('lab.penpotUi.brandTitle') }}</h2>
           <p class="setting-card__desc">{{ t('lab.penpotUi.brandDesc') }}</p>
           <div class="theme-options">
@@ -967,8 +1059,8 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <!-- 统一皮肤管理系统：皮肤包 / 皮肤设计 / 配色 / 壁纸（仅 Windows） -->
-        <section v-if="isWindows()" class="setting-card">
+        <!-- 统一皮肤管理系统：皮肤包 / 皮肤设计 / 配色 / 壁纸（仅 Windows；低频装修改造，仅高级模式展示） -->
+        <section v-if="isWindows() && isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('skins.title') }}</h2>
           <SkinManagementView />
         </section>
@@ -986,8 +1078,8 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <!-- 窗口关闭行为：托盘存在即可用，故桌面端统一展示（原先仅 Windows） -->
-        <section v-if="PLATFORM_CAPS.desktopLayout" class="setting-card">
+        <!-- 窗口关闭行为：低频设置，仅高级模式展示 -->
+        <section v-if="PLATFORM_CAPS.desktopLayout && isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.windowCloseTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.windowCloseDesc') }}</p>
           <label class="setting-row">
@@ -1025,7 +1117,8 @@ async function copyVersionInfo(): Promise<void> {
               @change="settingsStore.setOnlineEnabled(($event.target as HTMLInputElement).checked)"
             />
           </label>
-          <label class="setting-row" :class="{ 'setting-row--disabled': !settingsStore.online.enabled }">
+          <!-- 上传授权 / 歌词来源 / 缓存清理：低频与排障项，仅高级模式展示；在线服务总开关保留在常规模式 -->
+          <label v-if="isAdvancedMode" class="setting-row" :class="{ 'setting-row--disabled': !settingsStore.online.enabled }">
             <span class="setting-row__text">
               <span class="setting-row__label">{{ t('settings.allowUpload') }}</span>
               <span class="setting-row__hint">{{ t('settings.allowUploadHint') }}</span>
@@ -1038,7 +1131,11 @@ async function copyVersionInfo(): Promise<void> {
               @change="settingsStore.setAllowLibraryUpload(($event.target as HTMLInputElement).checked)"
             />
           </label>
-          <div class="setting-row setting-row--column" :class="{ 'setting-row--disabled': !settingsStore.online.enabled }">
+          <div
+            v-if="isAdvancedMode"
+            class="setting-row setting-row--column"
+            :class="{ 'setting-row--disabled': !settingsStore.online.enabled }"
+          >
             <span class="setting-row__text">
               <span class="setting-row__label">{{ t('settings.lyricSources') }}</span>
               <span class="setting-row__hint">{{ t('settings.lyricSourcesHint') }}</span>
@@ -1065,7 +1162,7 @@ async function copyVersionInfo(): Promise<void> {
             </div>
           </div>
 
-          <div class="panel__actions">
+          <div v-if="isAdvancedMode" class="panel__actions">
             <BaseButton variant="subtle" size="sm" @click="clearLyricsCache">
               <Icon name="trash-2" :size="15" />
               {{ t('settings.clearLyricsCache') }}
@@ -1074,10 +1171,11 @@ async function copyVersionInfo(): Promise<void> {
         </section>
       </div>
 
-      <!-- 播放：交叉淡化 / 音量归一化 -->
+      <!-- 播放：输出设备 / 交叉淡化 / 音量归一化（常规模式即可见；DSP 与信号链留在高级功能页） -->
       <div v-else-if="activeTab === 'playback'" class="panel">
-        <!-- Android：替代原「工具 → 第三方解码包」的内置无损解码能力说明 -->
-        <section v-if="caps.safLibrary" class="setting-card">
+        <AdvancedAudioSettings scope="basic" />
+        <!-- Android：替代原「工具 → 第三方解码包」的内置无损解码能力说明（仅高级模式） -->
+        <section v-if="caps.safLibrary && isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('android.decode.title') }}</h2>
           <p class="setting-card__desc">{{ t('android.decode.desc') }}</p>
           <div class="decode-formats">
@@ -1087,187 +1185,27 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <section class="setting-card">
+        <section v-if="isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.dspTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.dspDesc') }}</p>
           <div class="setting-row">
             <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.dspOpenTitle') }}</span>
-              <span class="setting-row__hint">{{ t('settings.dspOpenHint') }}</span>
+              <span class="setting-row__label">{{ t('settings.advanced') }}</span>
+              <span class="setting-row__hint">{{ t('settings.outputModeHint') }}</span>
             </span>
-            <BaseButton size="sm" variant="subtle" @click="eqPanelOpen = true">
-              {{ t('settings.dspOpenButton') }}
+            <BaseButton
+              size="sm"
+              variant="subtle"
+              @click="router.push({ name: 'settings-tab', params: { tab: 'lab' } })"
+            >
+              {{ t('settings.advanced') }}
             </BaseButton>
           </div>
         </section>
 
-        <section v-if="canSelectOutputDevice" class="setting-card">
-          <h2 class="setting-card__title">{{ t('settings.outputDeviceTitle') }}</h2>
-          <p class="setting-card__desc">{{ t('settings.outputDeviceDesc') }}</p>
-          <label class="setting-row">
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.outputDeviceLabel') }}</span>
-              <span class="setting-row__hint">{{ t('settings.outputDeviceHint') }}</span>
-            </span>
-            <select
-              class="select"
-              :value="settingsStore.outputDevice ?? ''"
-              :disabled="audioDevicesLoading"
-              @change="onOutputDeviceChange"
-            >
-              <option value="">{{ t('settings.outputDeviceDefault') }}</option>
-              <option v-for="device in audioDevices" :key="device.name" :value="device.name">
-                {{ device.name }}{{ device.isDefault ? ` · ${t('settings.outputDeviceSystemDefault')}` : '' }}
-              </option>
-            </select>
-          </label>
-        </section>
 
-        <section class="setting-card">
-          <h2 class="setting-card__title">{{ t('settings.crossfadeTitle') }}</h2>
-          <p class="setting-card__desc">{{ t('settings.crossfadeDesc') }}</p>
-          <label class="setting-row">
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.crossfadeEnable') }}</span>
-              <span class="setting-row__hint">{{ t('settings.crossfadeEnableHint') }}</span>
-            </span>
-            <input
-              type="checkbox"
-              class="switch"
-              :checked="settingsStore.crossfade.enabled"
-              @change="settingsStore.setCrossfadeEnabled(($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <label class="setting-row">
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.gaplessAuto') }}</span>
-              <span class="setting-row__hint">{{ t('settings.gaplessAutoHint') }}</span>
-            </span>
-            <input
-              type="checkbox"
-              class="switch"
-              :checked="settingsStore.gaplessAuto"
-              @change="settingsStore.setGaplessAuto(($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <label v-if="isAndroid()" class="setting-row">
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.keepScreenOn') }}</span>
-              <span class="setting-row__hint">{{ t('settings.keepScreenOnHint') }}</span>
-            </span>
-            <input
-              type="checkbox"
-              class="switch"
-              :checked="settingsStore.keepScreenOn"
-              @change="settingsStore.setKeepScreenOn(($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <div
-            class="setting-row setting-row--column"
-            :class="{ 'setting-row--disabled': !settingsStore.crossfade.enabled }"
-          >
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.crossfadeDuration') }}</span>
-              <span class="setting-row__hint">{{ t('settings.crossfadeDurationHint') }}</span>
-            </span>
-            <input
-              type="range"
-              class="range"
-              min="0"
-              max="3000"
-              step="100"
-              :value="settingsStore.crossfade.duration_ms"
-              :disabled="!settingsStore.crossfade.enabled"
-              @input="
-                settingsStore.setCrossfadeDuration(
-                  Number(($event.target as HTMLInputElement).value),
-                )
-              "
-            />
-            <span class="setting-row__value u-tabular">
-              {{ (settingsStore.crossfade.duration_ms / 1000).toFixed(1) }}s
-            </span>
-          </div>
-          <div
-            class="setting-row setting-row--column"
-            :class="{ 'setting-row--disabled': !settingsStore.crossfade.enabled }"
-          >
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.crossfadeCurve') }}</span>
-              <span class="setting-row__hint">{{ t('settings.crossfadeCurveHint') }}</span>
-            </span>
-            <select
-              class="select"
-              :value="settingsStore.crossfade.curve"
-              :disabled="!settingsStore.crossfade.enabled"
-              @change="onCrossfadeCurveChange"
-            >
-              <option
-                v-for="option in crossfadeCurveOptions"
-                :key="option.value"
-                :value="option.value"
-              >
-                {{ t(option.labelKey) }}
-              </option>
-            </select>
-          </div>
-        </section>
-
-        <section class="setting-card">
-          <h2 class="setting-card__title">{{ t('settings.normalizeTitle') }}</h2>
-          <p class="setting-card__desc">{{ t('settings.normalizeDesc') }}</p>
-          <label class="setting-row">
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.normalizeEnable') }}</span>
-              <span class="setting-row__hint">{{ t('settings.normalizeEnableHint') }}</span>
-            </span>
-            <input
-              type="checkbox"
-              class="switch"
-              :checked="settingsStore.replaygain.enabled"
-              @change="settingsStore.setReplaygainEnabled(($event.target as HTMLInputElement).checked)"
-            />
-          </label>
-          <label class="setting-row">
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.normalizeTarget') }}</span>
-              <span class="setting-row__hint">{{
-                t('settings.normalizeTargetHint', { lufs: settingsStore.replaygain.targetLufs })
-              }}</span>
-            </span>
-            <input
-              type="range"
-              min="-24"
-              max="-8"
-              step="1"
-              :value="settingsStore.replaygain.targetLufs"
-              @input="settingsStore.setReplaygainTarget(Number(($event.target as HTMLInputElement).value))"
-            />
-          </label>
-          <label class="setting-row">
-            <span class="setting-row__text">
-              <span class="setting-row__label">{{ t('settings.normalizeMode') }}</span>
-              <span class="setting-row__hint">{{ t('settings.normalizeModeHint') }}</span>
-            </span>
-            <select
-              class="select"
-              :value="settingsStore.replaygain.mode"
-              @change="settingsStore.setReplaygainMode(($event.target as HTMLSelectElement).value as 'track' | 'album')"
-            >
-              <option value="track">{{ t('settings.normalizeModeTrack') }}</option>
-              <option value="album">{{ t('settings.normalizeModeAlbum') }}</option>
-            </select>
-          </label>
-        </section>
-
-        <section class="setting-card">
-          <h2 class="setting-card__title">{{ t('chain.settingsTitle') }}</h2>
-          <p class="setting-card__desc">{{ t('chain.settingsDesc') }}</p>
-          <SignalChainPanel compact />
-        </section>
-
-        <!-- 悬浮歌词（从实验室毕业；桌面独立窗 / 任务栏 / Android 原生浮层） -->
-        <section class="setting-card">
+        <!-- 悬浮歌词（从实验室毕业；桌面独立窗 / 任务栏 / Android 原生浮层）——仅高级模式 -->
+        <section v-if="isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('lab.feature.floatingLyrics.name') }}</h2>
           <p class="setting-card__desc">
             {{ t(caps.floatingLyricsWindow ? 'lab.floatingLyrics.desc' : 'lab.floatingLyrics.mobileDesc') }}
@@ -1320,7 +1258,7 @@ async function copyVersionInfo(): Promise<void> {
 
         <!-- 模块化工作台：已移入实验室 -->
 
-        <section v-if="caps.globalShortcuts" class="setting-card">
+        <section v-if="caps.globalShortcuts && isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('shortcuts.title') }}</h2>
           <p class="setting-card__desc">{{ t('shortcuts.desc') }}</p>
           <p class="setting-card__desc">{{ t('shortcuts.captureHint') }}</p>
@@ -1352,7 +1290,7 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <section class="setting-card">
+        <section v-if="isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.audioQualityBadgeTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.audioQualityBadgeDesc') }}</p>
           <label class="setting-row">
@@ -1365,6 +1303,23 @@ async function copyVersionInfo(): Promise<void> {
               class="switch"
               :checked="settingsStore.showAudioQuality"
               @change="settingsStore.setShowAudioQuality(($event.target as HTMLInputElement).checked)"
+            />
+          </label>
+        </section>
+
+        <section v-if="isAdvancedMode" class="setting-card">
+          <h2 class="setting-card__title">{{ t('settings.trackCoverTitle') }}</h2>
+          <p class="setting-card__desc">{{ t('settings.trackCoverDesc') }}</p>
+          <label class="setting-row">
+            <span class="setting-row__text">
+              <span class="setting-row__label">{{ t('settings.trackCoverEnable') }}</span>
+              <span class="setting-row__hint">{{ t('settings.trackCoverEnableHint') }}</span>
+            </span>
+            <input
+              type="checkbox"
+              class="switch"
+              :checked="settingsStore.showTrackCover"
+              @change="settingsStore.setShowTrackCover(($event.target as HTMLInputElement).checked)"
             />
           </label>
         </section>
@@ -1455,7 +1410,8 @@ async function copyVersionInfo(): Promise<void> {
           @cancel="folderPickerOpen = false"
         />
 
-        <section class="setting-card">
+        <!-- 启动扫描行为：低频设置，仅高级模式展示（开关本体与存储键不变） -->
+        <section v-if="isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.startupTitle') }}</h2>
           <label class="setting-row">
             <span class="setting-row__text">
@@ -1600,10 +1556,10 @@ async function copyVersionInfo(): Promise<void> {
         </section>
       </div>
 
-      <!-- 实验室：实验功能开关（默认关闭、与现有功能隔离，可上线 / 废除） -->
+      <!-- 高级功能：低频 / 专业能力按二级分类收纳（页内子导航），实验功能开关默认关闭 -->
       <div v-else-if="activeTab === 'lab'" class="panel">
         <section class="setting-card">
-          <h2 class="setting-card__title">{{ t('settings.lab') }}</h2>
+          <h2 class="setting-card__title">{{ t('settings.advanced') }}</h2>
           <LabView />
         </section>
       </div>
@@ -1772,8 +1728,8 @@ async function copyVersionInfo(): Promise<void> {
           </div>
         </section>
 
-        <!-- 键盘快捷键（当前已接线的布局快捷键）：Android 无物理键盘，隐藏 -->
-        <section v-if="caps.globalShortcuts" class="setting-card">
+        <!-- 键盘快捷键说明（参考性内容）：低频查阅项，仅高级模式展示 -->
+        <section v-if="caps.globalShortcuts && isAdvancedMode" class="setting-card">
           <h2 class="setting-card__title">{{ t('settings.shortcutsTitle') }}</h2>
           <p class="setting-card__desc">{{ t('settings.shortcutsDesc') }}</p>
           <dl class="about__shortcuts">
@@ -1811,7 +1767,8 @@ async function copyVersionInfo(): Promise<void> {
               <dd>{{ t('settings.icpNumber') }}</dd>
             </div>
           </dl>
-          <div class="panel__actions">
+          <!-- 恢复出厂设置：排障类破坏性入口，仅高级模式展示；逻辑与确认流程不变 -->
+          <div v-if="isAdvancedMode" class="panel__actions">
             <BaseButton variant="danger" size="sm" @click="resetSettings">
               <Icon name="trash-2" :size="15" />
               {{ t('settings.restoreDefaults') }}
@@ -1821,7 +1778,6 @@ async function copyVersionInfo(): Promise<void> {
       </div>
     </div>
 
-    <EqPanel :open="eqPanelOpen" @close="eqPanelOpen = false" />
   </section>
 </template>
 
@@ -2029,6 +1985,65 @@ async function copyVersionInfo(): Promise<void> {
   color: var(--color-text-tertiary);
 }
 
+/* ---- 页头：视图模式分段切换 ---- */
+.settings__header {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: var(--space-3);
+}
+
+.settings__mode {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.settings__mode-label {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
+  letter-spacing: 0.04em;
+}
+
+.settings__mode-hint {
+  width: 100%;
+  margin: 0;
+  text-align: right;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--color-text-tertiary);
+}
+
+.mode-switch {
+  display: inline-flex;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-border-subtle);
+}
+
+.mode-switch__item {
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-pill, 999px);
+  cursor: pointer;
+  transition: color var(--transition-colors), background var(--transition-colors);
+}
+
+.mode-switch__item:hover {
+  color: var(--color-text-primary);
+}
+
+.mode-switch__item--active {
+  color: var(--color-text-inverse);
+  background: var(--color-accent);
+}
+
 /* ---- 左侧导航（分组） ---- */
 .settings__nav {
   display: flex;
@@ -2037,16 +2052,44 @@ async function copyVersionInfo(): Promise<void> {
 }
 
 .settings__nav-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
   margin: var(--space-3) var(--space-3) var(--space-1);
+  padding: 0;
   font-size: var(--font-size-xs);
   line-height: 1;
   letter-spacing: 0.04em;
   color: var(--color-text-tertiary);
   user-select: none;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: color var(--transition-colors);
+}
+
+.settings__nav-group:hover {
+  color: var(--color-text-secondary);
+}
+
+.settings__nav-group--active {
+  color: var(--color-brand);
 }
 
 .settings__nav-group:first-child {
   margin-top: 0;
+}
+
+.settings__nav-group-chevron {
+  flex-shrink: 0;
+  transition: transform var(--transition-colors);
+}
+
+.settings__nav-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
 }
 
 .settings__nav-item {

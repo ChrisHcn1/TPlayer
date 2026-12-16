@@ -56,6 +56,16 @@ pub enum AppError {
     #[error("BUNDLED_DEPS_ONLY")]
     BundledDepsOnly,
 
+    /// 网络路径（SMB/WebDAV/UNC）不可达——**应静默跳过**的播放错误。
+    ///
+    /// 与 `Player` / `Io` 区别：NetworkUnreachable 只用于「播放阶段遇到不可达
+    /// 的网络路径」，`play_or_skip` 收到此码时**不向前端 emit Error 事件**
+    /// （用户不应被网络掉线打扰），仅标记坏曲并继续下一首；而 Player/Io 会
+    /// 正常上报给前端。
+    /// 不可达共享由 `net_guard` 拉黑，后续曲目零等待跳过。
+    #[error("网络共享不可达，已跳过：{0}")]
+    NetworkUnreachable(String),
+
     #[error("I/O 错误：{0}")]
     Io(#[from] std::io::Error),
 
@@ -83,6 +93,7 @@ impl AppError {
             Self::Converter(_) => "CONVERTER_ERROR",
             Self::DependencyMissing(_) => "DEPENDENCY_MISSING",
             Self::BundledDepsOnly => "BUNDLED_DEPS_ONLY",
+            Self::NetworkUnreachable(_) => "NETWORK_UNREACHABLE",
             Self::Io(_) => "IO_ERROR",
             Self::Sync(_) => "SYNC_ERROR",
         }

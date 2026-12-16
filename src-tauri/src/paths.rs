@@ -30,11 +30,48 @@ pub fn log_dir() -> PathBuf {
     cache_dir().join("TPlayer")
 }
 
+/// 把一行诊断输出镜像到 Android logcat（tag = `TPlayer`）。
+///
+/// Android 发布版的 Rust `eprintln!` 不进入 logcat，而应用私有 cache 目录在非
+/// debuggable 包上也无法 `adb pull`；`__android_log_print` 对 logcat 始终可见
+/// （`adb logcat -s TPlayer`），是车机/真机取日志的主通道。非 Android 平台为空操作。
+#[allow(unused_variables)]
+pub fn android_log(line: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        #[link(name = "log")]
+        extern "C" {
+            fn __android_log_print(
+                prio: c_int,
+                tag: *const c_char,
+                fmt: *const c_char,
+                ...
+            ) -> c_int;
+        }
+        const ANDROID_LOG_INFO: c_int = 4;
+        static TAG: &[u8] = b"TPlayer\0";
+        let clean: Vec<u8> = line.bytes().filter(|b| *b != 0).collect();
+        if let Ok(msg) = CString::new(clean) {
+            unsafe {
+                __android_log_print(
+                    ANDROID_LOG_INFO,
+                    TAG.as_ptr() as *const c_char,
+                    b"%s\0".as_ptr() as *const c_char,
+                    msg.as_ptr(),
+                );
+            }
+        }
+    }
+}
+
 /// 把解码失败的技术细节写入 `decode.log`，同时输出到 logcat / stderr。
 ///
 /// 前端只看到稳定错误码，真机无法开 USB 调试时，用户仍可从应用缓存目录取到日志。
 pub fn append_log(line: &str) {
     eprintln!("{line}");
+    android_log(line);
     let dir = log_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;

@@ -48,8 +48,10 @@ class AndroidMediaBridge(private val controller: MediaSessionController) {
             Thread(runnable, "TPlayerArtwork").apply { isDaemon = true }
         }
 
-    /** Activity 销毁时关闭后台解码线程池，避免频繁重建累积线程 */
+    /** Activity 销毁时关闭后台解码线程池，避免频繁重建累积线程刘 */
     fun dispose() {
+        // WakeLock 释放由 MediaSessionController.release() 负责（playing→pause 时已释放，
+        // 这里只处理 AndroidMediaBridge 自己的 artwork 后台线程池）。
         artworkExecutor.shutdownNow()
     }
 
@@ -111,7 +113,7 @@ class AndroidMediaBridge(private val controller: MediaSessionController) {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decoded)
     }
 
-    /** 前端曲库浏览查询结果回传，匹配 [MediaSessionController.requestBrowse] */
+    /** 前芳端曲库浏览查询结果回传，匹配 [MediaSessionController.requestBrowse] */
     @JavascriptInterface
     fun onBrowseResult(requestId: String?, json: String?) {
         val id = requestId ?: return
@@ -179,7 +181,7 @@ data class MediaSnapshot(
  *  - 开始/恢复播放（updatePlayback(true)）→ requestAudioFocus(AUDIOFOCUS_GAIN)；
  *  - 短暂停失（来电 AUDIOFOCUS_LOSS_TRANSIENT）→ 暂停并记录 needResume，等待回归；
  *  - 焦点回归（AUDIOFOCUS_GAIN，通话结束）→ 若 needResume，则恢复播放；
- *  - 永久丢失（AUDIOFOCUS_LOSS）→ 暂停，不再自动恢复；
+ *  - 永久丢失（AUDIOFOCUS_LOSS）→ 暂停并标记待恢复，焦点回归（GAIN）后续播；
  *  - 暂停（updatePlayback(false)）**不**立即放弃焦点：保留焦点才能在未来来电结束后
  *    仍能收到 GAIN 并自动恢复，避免"声道/状态无法回落"导致的无法继续播放。
  *  - 彻底停止（abandonFocus）才释放焦点。
@@ -188,8 +190,21 @@ data class MediaSnapshot(
  */
 class MediaSessionController(
     private val context: android.content.Context,
-    internal val webView: android.webkit.WebView?,
+    webView: android.webkit.WebView?,
 ) {
+    /**
+     * 控制器是 Activity 级单例，而 WebView 会在重建（配置变更 / 进程内重新创建）时换实例；
+     * 若固定持有构造期的实例，线控与车机指令会打到已销毁的 WebView 上被静默丢弃，
+     * 因此由 [attachWebView] 随时重新挂接。
+     */
+    @Volatile
+    private var webView: android.webkit.WebView? = webView
+
+    /** WebView 重建后重新挂接（见 [webView]） */
+    fun attachWebView(view: android.webkit.WebView?) {
+        webView = view
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private val session: MediaSession = MediaSession(context, "TPlayer")
     private val audioManager =
@@ -202,6 +217,34 @@ class MediaSessionController(
         private set
     /** 因短暂丢失焦点而暂停，通话结束需自动恢复 */
     private var needResume = false
+
+    /**
+     * PARTIAL_WAKE_LOCK：Android Doze 模式下 CPU 仍持续运行。
+     *
+     * 为什么需要它：前台服务（FOREGROUND_SERVICE_MEDIA_PLAYBACK）只保证进程不被杀，
+     * 但 Doze / 低功耗模式下系统仍会把前台服务的普通 CPU 线程（含 Rust 跨语言
+     * 调用的 progress-clock 线程）的 sleep 拉长到几秒甚至几十秒。没有 PARTIAL
+     * 锁时 progress-clock 的 50ms tick 被节流 → 曲末判定窗口被错过 → 表现为
+     * "播放完卡住不跳下一首"。
+     *
+     * 生命周期：playing=true acquire（不超时，CPU 不挂）；pause/stop 立即 release。
+     * PARTIAL 对耗电影响最小（屏幕可熄、其他组件正常休眠），只保证 Rust 音频
+     * 引擎与 progress-clock 线程的定时精度。
+     *
+     * 注意：WAKE_LOCK 权限已在 sync-android-sources.ps1 自动注入 Manifest，
+     * 但权限本身只声明 capability，真正生效必须有 PowerManager.acquire() 调用。
+     */
+    private val wakeLock: android.os.PowerManager.WakeLock? by lazy {
+        runCatching {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            pm.newWakeLock(
+                android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                "TPlayer:ProgressClock",
+            ).apply {
+                setReferenceCounted(false) // 手动 acquire/release，避免嵌套释放
+            }
+        }.getOrNull()
+    }
 
     /** 播放进度基准：只在低频推送时更新，系统据此自行推算锁屏进度条 */
     internal var positionMs = 0L
@@ -218,14 +261,19 @@ class MediaSessionController(
     val token get() = session.sessionToken
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        Log.i("TPlayerMedia", "focus change=$change lastPlaying=$lastPlaying needResume=$needResume hasFocus=$hasFocus")
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
-                // 永久丢失（其他应用长期占用）：暂停且不再自动恢复
-                if (lastPlaying) dispatchToWebView("pause")
-                needResume = false
-                // 保留焦点请求：路由切换期间偶发 LOSS 会连带放弃焦点，
-                // 之后的 GAIN 再也收不到，表现为「断开后无法恢复」。
-                // 彻底停止才由 stopForegroundPlayback() 释放焦点。
+                // 永久丢失（其他应用长期占用 / 车机路由切换）：先暂停，但按
+                // 「失焦前是否在播」标记待恢复——焦点回来（GAIN）时必须续播，
+                // 否则车机切一次蓝牙/USB 就永久停在暂停态，tick 门关闭不再切歌。
+                val wasPlaying = lastPlaying
+                if (wasPlaying) dispatchToWebView("pause")
+                needResume = wasPlaying
+                // 必须清 hasFocus：否则后续 updatePlayback(true) 会被
+                // requestFocus() 的 `if (hasFocus) return` 早退，永远不再真正申请焦点。
+                // 焦点请求本身不 abandon，保证重新拿到焦点时仍能收到 GAIN 回调。
+                hasFocus = false
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 // 短暂丢失（来电 / 其他 App 短暂播放）：暂停，记待恢复
@@ -238,13 +286,20 @@ class MediaSessionController(
                 // 可降音量（导航播报等）：保持播放，由系统压低 STREAM_MUSIC 音量
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                // 焦点回归（通话结束）：若因短暂丢失暂停，则自动恢复
+                // 焦点确实回来了：无论是否自动恢复，都同步 hasFocus，
+                // 避免后续 updatePlayback(true) 误判「已有焦点」而跳过申请。
+                hasFocus = true
+                // 因失焦（永久 / 瞬态）暂停过的，焦点回归时恢复播放；
+                // 用户本就暂停时 needResume=false，不会错误自动播放。
                 if (needResume) {
                     needResume = false
                     dispatchToWebView("play")
                 }
-                // 焦点回归也可能伴随输出路由变化，顺带重建输出流
-                dispatchAudioEvent("focus")
+                // 焦点回归不等于输出路由变化：设备增删 / becoming noisy 已有专门的
+                // AudioDeviceCallback / 广播通知。旧实现在这里派发 "focus" 事件，
+                // 前端把它当设备变化处理（androidDeviceType 被写成 "unknown" 并
+                // 无条件 scheduleReopen），会把正在播放的输出流拆掉重建。
+                Log.i("TPlayerMedia", "focus gain handled (no device reopen)")
             }
         }
     }
@@ -304,7 +359,10 @@ class MediaSessionController(
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
                     if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                        if (lastPlaying) dispatchToWebView("pause")
+                        // 不再派 pause：拔耳机 / 切蓝牙若先暂停，前端再无可靠恢复路径，
+                        // 会永久停在 Paused 并关闭 Rust tick 的 Playing 门，播完不续播。
+                        // 只派 noisy 事件，由前端重建输出流后继续播放（reopen 不改状态机）。
+                        Log.i("TPlayerMedia", "becoming noisy: lastPlaying=$lastPlaying, 仅重建输出流不暂停")
                         dispatchAudioEvent("noisy", "speaker")
                     }
                 }
@@ -341,10 +399,17 @@ class MediaSessionController(
     private fun dispatchAudioEvent(kind: String, type: String = "unknown") {
         val now = SystemClock.elapsedRealtime()
         if (kind != "noisy") {
-            if (now - lastDeviceEventAt < 600L) return
+            if (now - lastDeviceEventAt < 600L) {
+                Log.i("TPlayerMedia", "audio event throttled: kind=$kind type=$type")
+                return
+            }
             lastDeviceEventAt = now
         }
-        val view = webView ?: return
+        Log.i("TPlayerMedia", "audio event dispatch: kind=$kind type=$type")
+        val view = webView ?: run {
+            Log.i("TPlayerMedia", "audio event dropped (no webview): kind=$kind type=$type")
+            return
+        }
         val safe = kind.replace(Regex("[^a-zA-Z0-9_-]"), "")
         val safeType = type.replace(Regex("[^a-zA-Z0-9_-]"), "")
         val script =
@@ -358,6 +423,8 @@ class MediaSessionController(
 
     fun release() {
         handler.removeCallbacks(degradeForeground)
+        // 确保 WakeLock 释放，避免进程退出前锁泄漏
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         if (listenersRegistered) {
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -404,6 +471,7 @@ class MediaSessionController(
             )
         }
         hasFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        Log.i("TPlayerMedia", "requestFocus result=$result hasFocus=$hasFocus")
     }
 
     fun abandonFocus() {
@@ -564,8 +632,20 @@ class MediaSessionController(
     }
 
     fun updatePlayback(playing: Boolean) {
+        if (playing != lastPlaying) {
+            Log.i("TPlayerMedia", "updatePlayback playing=$playing")
+        }
         handler.removeCallbacks(degradeForeground)
         lastPlaying = playing
+        // PARTIAL_WAKE_LOCK：playing 时 acquire（防止 Doze 冻结 Rust progress-clock），
+        // 暂停 / 停止时立即 release（省电，progress-clock 本来就会降到 500ms tick）。
+        runCatching {
+            if (playing) {
+                wakeLock?.let { if (!it.isHeld) it.acquire() }
+            } else {
+                wakeLock?.let { if (it.isHeld) it.release() }
+            }
+        }
         // 开始/恢复播放 → 申请焦点；暂停 → 保留焦点（便于来电后自动恢复）
         if (playing) requestFocus()
         snapshot = snapshot.copy(playing = playing)
@@ -688,16 +768,23 @@ class MediaSessionController(
 
     /** 把线控指令回传前端（detail.action 与 Windows SMTC 同一套语义） */
     private fun dispatchToWebView(action: String) {
-        val view = webView ?: return
+        val view = webView
+        if (view == null) {
+            diag("media:key $action dropped (no webview)")
+            return
+        }
+        diag("media:key $action")
         // action 仅来自受控常量，不含用户输入；转义以防未来扩展引入注入风险
         val safe = action.replace(Regex("[^a-zA-Z0-9:-]"), "")
         val script =
             "window.dispatchEvent(new CustomEvent('android-media-key',{detail:{action:'$safe'}}))"
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            view.evaluateJavascript(script, null)
-        } else {
-            view.post { view.evaluateJavascript(script, null) }
-        }
+        runCatching {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                view.evaluateJavascript(script, null)
+            } else {
+                view.post { view.evaluateJavascript(script, null) }
+            }
+        }.onFailure { Log.w("TPlayerMedia", "media key dispatch failed: $safe", it) }
     }
 
     companion object {

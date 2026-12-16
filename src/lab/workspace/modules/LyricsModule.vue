@@ -14,7 +14,9 @@ const { snapshot } = storeToRefs(player)
 const { lyrics, status } = storeToRefs(lyricsStore)
 
 const listRef = ref<HTMLElement | null>(null)
-const activeIndex = computed(() => lyricsStore.activeLineIndexAt(snapshot.value.positionMs))
+const activeIndex = computed(() =>
+  lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs),
+)
 
 watch(
   () => snapshot.value.trackId,

@@ -200,6 +200,20 @@ pub fn last_starvation_ago_ms() -> u64 {
     LAST_STARVATION_AGO_MS.load(Ordering::Relaxed)
 }
 
+/// 音频回调最近一次拉取样本距今的毫秒数；进程内从未观测到回调时返回 `None`。
+///
+/// 只用于「输出流是否还活着」的健康判定：Android 上所有播放链都经
+/// `RingBridgeSource`，其 `next()` 在音频回调线程按样本被调用并刷新
+/// `LAST_CALL_NS`。该值持续增长说明音频回调已停摆（Oboe/AAudio 流断开后
+/// cpal 不会重建，表现为进度照走但彻底无声）。
+pub fn audio_call_age_ms() -> Option<u64> {
+    let last = LAST_CALL_NS.load(Ordering::Relaxed);
+    if last == 0 {
+        return None;
+    }
+    Some(now_ns().saturating_sub(last) / 1_000_000)
+}
+
 /// 读取窗口内最大回调间隔（微秒）
 pub fn max_call_gap_us() -> u64 {
     MAX_CALL_GAP_US.load(Ordering::Relaxed)

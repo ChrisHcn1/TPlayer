@@ -21,6 +21,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::decode_ring::{DecodedRing, StereoResampler};
+#[cfg(windows)]
+use super::dsd::{dop_ring_frames, DopPacker, DsdReader, DOP_FRAME_BYTES};
+use super::dsd::{DopRing, DsdInfo};
 
 /// 最近一次独占渲染错误（供输出状态快照展示，用户可在设置页看到原因）。
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -84,6 +87,27 @@ impl OutputSink {
         match &self.kind {
             SinkKind::Shared(_) => None,
             SinkKind::Exclusive(s) => Some(s.format()),
+        }
+    }
+
+    /// 让独占端直接读取 DSD 源并输出 DoP 帧。共享端不支持（会被 PCM 链路忽略）。
+    pub fn start_dop(
+        &self,
+        path: &std::path::Path,
+        info: &DsdInfo,
+        start_ms: u64,
+    ) -> Result<(), String> {
+        match &self.kind {
+            SinkKind::Exclusive(s) => s.start_dop(path, info, start_ms),
+            SinkKind::Shared(_) => Err("共享输出不支持 DoP，请切换到独占输出".to_string()),
+        }
+    }
+
+    /// 本链路是否正在输出 DoP 帧（供输出状态快照如实展示）。
+    pub fn is_dop(&self) -> bool {
+        match &self.kind {
+            SinkKind::Exclusive(s) => s.is_dop(),
+            SinkKind::Shared(_) => false,
         }
     }
 
@@ -204,6 +228,7 @@ pub struct ExclusiveSink {
     format: super::exclusive::SampleFormat,
     buffer_frames: u32,
     ring_slot: Arc<Mutex<Option<Arc<DecodedRing>>>>,
+    dop_slot: Arc<Mutex<Option<Arc<DopRing>>>>,
     pump: Mutex<Option<JoinHandle<()>>>,
     render: Mutex<Option<JoinHandle<()>>>,
 }
@@ -245,43 +270,66 @@ impl ExclusiveSink {
     /// 保证后续 `RingBridgeSource` 生产者按该采样率重采样。
     #[cfg(windows)]
     pub fn open(requested_rate: u32) -> Result<Self, String> {
-        Self::open_with(requested_rate, false)
+        Self::open_with(requested_rate, false, false)
+    }
+
+    /// DoP 专用：只协商 24/32-bit 立体声，且采样率必须与目标 DSD 的 DoP 频率一致。
+    #[cfg(windows)]
+    pub fn open_dop(requested_rate: u32) -> Result<Self, String> {
+        Self::open_with(requested_rate, false, true)
     }
 
     /// 启动预热用：打开独占客户端但渲染线程保持暂停（不 Start、不写设备），
     /// 首次播放接管后再解除暂停开始出声。
     #[cfg(windows)]
     pub fn open_paused(requested_rate: u32) -> Result<Self, String> {
-        Self::open_with(requested_rate, true)
+        Self::open_with(requested_rate, true, false)
     }
 
     #[cfg(windows)]
-    fn open_with(requested_rate: u32, paused: bool) -> Result<Self, String> {
+    fn open_with(requested_rate: u32, paused: bool, dop: bool) -> Result<Self, String> {
         clear_last_error();
         FRAMES_WRITTEN.store(0, Ordering::Relaxed);
         let shared = Arc::new(Shared::new(paused));
         let ring_slot: Arc<Mutex<Option<Arc<DecodedRing>>>> = Arc::new(Mutex::new(None));
+        let dop_slot: Arc<Mutex<Option<Arc<DopRing>>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel::<Result<(super::exclusive::SampleFormat, u32), String>>();
         let shared_render = shared.clone();
         let slot_render = ring_slot.clone();
+        let dop_render = dop_slot.clone();
         let rate = requested_rate;
 
         let render = std::thread::Builder::new()
             .name("wasapi-exclusive".into())
-            .spawn(move || render_loop(rate, shared_render, slot_render, tx))
+            .spawn(move || render_loop(rate, dop, shared_render, slot_render, dop_render, tx))
             .map_err(|e| format!("创建独占渲染线程失败: {e}"))?;
 
+        // 有界等待设备协商回执：渲染线程若在 COM/WASAPI 初始化里卡住，
+        // 无界 recv 会把引擎线程（单线程命令循环）一起拖死。超时按初始化失败
+        // 处理，走既有共享输出回退路径。
         let (format, buffer_frames) = rx
-            .recv()
-            .map_err(|_| "独占渲染线程初始化中断".to_string())??;
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| "独占渲染线程初始化超时".to_string())?
+            .map_err(|e| e)?;
 
         // 声道必须为 2（泵线程只输出立体声）；位深只支持 16/24/32 整数 PCM。
+        // DoP 需要能原样写入标记字节，因此只接受 24/32-bit，且不能回退到别的采样率。
         let invalid = if format.channels != 2 {
             Some(format!(
                 "独占设备协商为 {} 声道，当前仅支持立体声独占",
                 format.channels
             ))
-        } else if !matches!(format.bits_per_sample, 16 | 24 | 32) {
+        } else if dop && !matches!(format.bits_per_sample, 24 | 32) {
+            Some(format!(
+                "DoP 需要 24/32-bit 独占格式，设备协商为 {} bit",
+                format.bits_per_sample
+            ))
+        } else if dop && requested_rate > 0 && format.sample_rate != requested_rate {
+            Some(format!(
+                "设备不接受 DoP 目标采样率 {} Hz（实际 {} Hz）",
+                requested_rate, format.sample_rate
+            ))
+        } else if !dop && !matches!(format.bits_per_sample, 16 | 24 | 32) {
             Some(format!(
                 "独占设备协商为 {} bit，当前仅支持 16/24/32 bit 整数 PCM",
                 format.bits_per_sample
@@ -304,6 +352,7 @@ impl ExclusiveSink {
             format,
             buffer_frames,
             ring_slot,
+            dop_slot,
             pump: Mutex::new(None),
             render: Mutex::new(Some(render)),
         })
@@ -317,6 +366,11 @@ impl ExclusiveSink {
     #[cfg(not(windows))]
     pub fn open_paused(_requested_rate: u32) -> Result<Self, String> {
         Err("当前平台尚未实现独占输出（仅 Windows WASAPI 可用）".to_string())
+    }
+
+    #[cfg(not(windows))]
+    pub fn open_dop(_requested_rate: u32) -> Result<Self, String> {
+        Err("当前平台尚未实现 DoP 输出（仅 Windows WASAPI 可用）".to_string())
     }
 
     /// 渲染线程是否仍存活（设备被拔出 / 失效时线程会退出，此端不可再复用）。
@@ -512,6 +566,102 @@ impl ExclusiveSink {
         }
     }
 
+    /// 启动 DoP：绕开 PCM 环形，直接把 DSD 数据打包成 24-bit 容器帧写入声卡。
+    #[cfg(windows)]
+    pub fn start_dop(
+        &self,
+        path: &std::path::Path,
+        info: &DsdInfo,
+        start_ms: u64,
+    ) -> Result<(), String> {
+        if !matches!(self.format.bits_per_sample, 24 | 32) {
+            return Err(format!(
+                "DoP 需要 24/32-bit 独占格式，当前为 {} bit",
+                self.format.bits_per_sample
+            ));
+        }
+        if info.channels != 2 {
+            return Err(format!(
+                "DoP 仅支持双声道 DSD，当前为 {} 声道",
+                info.channels
+            ));
+        }
+        if self.format.sample_rate != info.pcm_rate() {
+            return Err(format!(
+                "独占采样率 {} Hz 与 DoP 目标 {} Hz 不一致",
+                self.format.sample_rate,
+                info.pcm_rate()
+            ));
+        }
+
+        self.clear();
+        let ring = Arc::new(DopRing::new(dop_ring_frames(info.pcm_rate())));
+        if let Ok(mut slot) = self.dop_slot.lock() {
+            *slot = Some(ring.clone());
+        }
+        self.shared.finished.store(false, Ordering::Relaxed);
+
+        let shared = self.shared.clone();
+        let path = path.to_path_buf();
+        let info = *info;
+        let handle = std::thread::Builder::new()
+            .name("wasapi-dop".into())
+            .spawn(move || {
+                super::decode_ring::elevate_producer_priority();
+                let Ok((mut reader, _)) = DsdReader::open(&path) else {
+                    ring.set_done();
+                    return;
+                };
+                if start_ms > 0 {
+                    let _ = reader.seek_ms(start_ms);
+                }
+                let mut packer = DopPacker::new(&info);
+                let mut group = Vec::new();
+                let mut frames = Vec::new();
+                loop {
+                    if shared.stop.load(Ordering::Relaxed) || ring.is_finished() {
+                        break;
+                    }
+                    match reader.next_group(&mut group) {
+                        Ok(true) => {
+                            frames.clear();
+                            if packer.pack(&group, &mut frames) == 0 {
+                                continue;
+                            }
+                            if !ring.push(&frames) {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                ring.set_done();
+            })
+            .ok();
+        if let Ok(mut guard) = self.pump.lock() {
+            retire_thread(guard.take());
+            *guard = handle;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_dop(
+        &self,
+        _path: &std::path::Path,
+        _info: &DsdInfo,
+        _start_ms: u64,
+    ) -> Result<(), String> {
+        Err("当前平台不支持 DoP".to_string())
+    }
+
+    pub fn is_dop(&self) -> bool {
+        self.dop_slot
+            .lock()
+            .ok()
+            .map_or(false, |slot| slot.is_some())
+    }
+
     pub fn set_volume(&self, volume: f32) {
         self.shared
             .volume
@@ -524,6 +674,11 @@ impl ExclusiveSink {
 
     pub fn clear(&self) {
         if let Ok(mut slot) = self.ring_slot.lock() {
+            if let Some(ring) = slot.take() {
+                ring.abort();
+            }
+        }
+        if let Ok(mut slot) = self.dop_slot.lock() {
             if let Some(ring) = slot.take() {
                 ring.abort();
             }
@@ -669,22 +824,39 @@ unsafe fn write_pcm_sample(dst: *mut u8, sample: i16, bytes_per_sample: usize) {
     }
 }
 
+/// 把一个 24-bit DoP 字写入设备缓冲：3-byte 容器原样拷贝，32-bit 容器左对齐。
+#[cfg(windows)]
+#[inline]
+unsafe fn write_dop_word(dst: *mut u8, src: &[u8], bytes_per_sample: usize) {
+    match bytes_per_sample {
+        3 => std::ptr::copy_nonoverlapping(src.as_ptr(), dst, 3),
+        4 => {
+            let word = [0u8, src[0], src[1], src[2]];
+            std::ptr::copy_nonoverlapping(word.as_ptr(), dst, 4);
+        }
+        _ => {}
+    }
+}
+
 /// 独占渲染线程：协商格式 → Start → 循环从环形取样本写入声卡。
 #[cfg(windows)]
 fn render_loop(
     requested_rate: u32,
+    dop: bool,
     shared: Arc<Shared>,
     ring_slot: Arc<Mutex<Option<Arc<DecodedRing>>>>,
+    dop_slot: Arc<Mutex<Option<Arc<DopRing>>>>,
     tx: mpsc::Sender<Result<(super::exclusive::SampleFormat, u32), String>>,
 ) {
     use super::exclusive::SampleFormat;
     use super::wasapi_exclusive::exclusive_init;
 
-    // 位深优先 16（最大兼容，且与解码链的 i16 一致），失败再试 24 / 32。
+    // PCM 优先 16（最大兼容）；DoP 必须保留 24-bit 容器里的标记字节，只试 24/32。
     // 采样率为 0 时由 exclusive_init 跟随设备原生值。
+    let bit_depths: &[u16] = if dop { &[24, 32] } else { &[16, 24, 32] };
     let mut opened = None;
     let mut last_err = String::new();
-    for bits in [16u16, 24, 32] {
+    for &bits in bit_depths {
         let fmt = SampleFormat {
             sample_rate: requested_rate,
             channels: 2,
@@ -786,6 +958,45 @@ fn render_loop(
                 continue;
             }
         };
+
+        // DoP 优先：DopRing 存在时直接写 24-bit 容器，绝不经过重采样 / 淡化 / 音量。
+        let dop = dop_slot.try_lock().ok().and_then(|g| g.clone());
+        if let Some(dop_ring) = dop {
+            let mut scratch = vec![0u8; write_frames as usize * DOP_FRAME_BYTES];
+            let got = dop_ring.try_pop_bytes(&mut scratch);
+            let complete = got / DOP_FRAME_BYTES;
+            for frame in 0..write_frames as usize {
+                let word = if frame < complete {
+                    Some(&scratch[frame * DOP_FRAME_BYTES..(frame + 1) * DOP_FRAME_BYTES])
+                } else {
+                    None
+                };
+                for ch in 0..channels.min(2) {
+                    let offset = (frame * channels + ch) * bytes_per_sample;
+                    if let Some(word) = word {
+                        unsafe {
+                            write_dop_word(
+                                ptr.add(offset),
+                                &word[ch * 3..ch * 3 + 3],
+                                bytes_per_sample,
+                            );
+                        }
+                    } else {
+                        unsafe { std::ptr::write_bytes(ptr.add(offset), 0, bytes_per_sample) };
+                    }
+                }
+            }
+            if let Err(e) = unsafe { client.render().ReleaseBuffer(write_frames, 0) } {
+                record_error(format!("ReleaseBuffer 失败: {:#010X}", e.code().0));
+                continue;
+            }
+            FRAMES_WRITTEN.fetch_add(write_frames as u64, Ordering::Relaxed);
+            if got == 0 && dop_ring.is_finished() {
+                shared.finished.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
 
         let ring = ring_slot.lock().ok().and_then(|g| g.clone());
         // 环形身份变化 = 发生了一次换源（拖动进度 / 切歌）：开始一轮短交叉淡化。

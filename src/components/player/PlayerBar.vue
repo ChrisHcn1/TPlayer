@@ -4,7 +4,7 @@
  *
  * 左：封面 + 标题/艺术家（可跳详情）+ 收藏；
  * 中：播放模式 / 上一首 / 播放暂停 / 下一首 + 进度条；
- * 右：歌词 / 队列面板开关 + 音量。
+ * 右：歌词 / 队列面板开关 + 「⋯ 更多」（睡眠 / 倍速 / EQ / 信号链）+ 音量。
  * 状态只读消费 player snapshot，动作经 player store，不直接碰 services。
  */
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
@@ -25,7 +25,6 @@ import { useContextMenu, type MenuItem } from '../../composables/useContextMenu'
 import type { PlayMode } from '../../types'
 import ProgressBar from './ProgressBar.vue'
 import VolumeControl from './VolumeControl.vue'
-import SignalChainPopover from './SignalChainPopover.vue'
 // 重型面板按需加载：首屏只下载播放条本身，EQ / 信号链 / 频谱在用户首次打开时再加载。
 const SignalChainPanel = defineAsyncComponent(() => import('./SignalChainPanel.vue'))
 const EqPanel = defineAsyncComponent(() => import('./EqPanel.vue'))
@@ -145,7 +144,7 @@ const sleepLabel = computed(() => {
     : t('player.sleepRemainingSec', { seconds })
 })
 
-function openSleepMenu(event: MouseEvent): void {
+function buildSleepItems(): MenuItem[] {
   const items: MenuItem[] = [
     ...SLEEP_PRESETS.map((minutes) => ({
       key: `sleep-${minutes}`,
@@ -165,7 +164,7 @@ function openSleepMenu(event: MouseEvent): void {
       onClick: () => void playerStore.cancelSleepTimer(),
     })
   }
-  openAt(event.clientX, event.clientY, items, t('player.sleepTimer'))
+  return items
 }
 
 /** 格式化倍速：1 → "1.0x"，0.75 → "0.75x"，2 → "2.0x" */
@@ -173,14 +172,50 @@ function formatRate(r: number): string {
   return `${r.toFixed(r === Math.round(r) ? 1 : 2).replace(/\.?0+$/, '')}x`
 }
 
-function openRateMenu(event: MouseEvent): void {
-  const items: MenuItem[] = RATE_PRESETS.map((rate) => ({
+function buildRateItems(): MenuItem[] {
+  return RATE_PRESETS.map((rate) => ({
     key: `rate-${rate}`,
     label: formatRate(rate),
     icon: Math.abs(snapshot.value.rate - rate) < 0.001 ? 'check' : undefined,
     onClick: () => void playerStore.setRate(rate),
   }))
-  openAt(event.clientX, event.clientY, items, t('player.playbackRate'))
+}
+
+/**
+ * 播放条「⋯ 更多」菜单：低频专业入口统一收拢（睡眠定时 / 倍速 / 均衡器 / 信号链），
+ * 核心控制（播放 / 进度 / 音量 / 歌词 / 队列）保持平铺，降低新用户认知负担。
+ * 每项仍为 1 步可达；信号链复用右面板「信息」页签（内含同款 SignalChainPanel）。
+ */
+function openMoreMenu(event: MouseEvent): void {
+  const items: MenuItem[] = [
+    {
+      key: 'sleep',
+      label: sleepTimer.value.active ? sleepLabel.value : t('player.sleepTimer'),
+      icon: 'timer',
+      children: buildSleepItems(),
+    },
+    {
+      key: 'rate',
+      label: `${t('player.playbackRate')} ${formatRate(snapshot.value.rate)}`,
+      icon: 'speed',
+      children: buildRateItems(),
+    },
+    {
+      key: 'eq',
+      label: t('player.eqNonVolume'),
+      icon: 'equalizer',
+      onClick: () => {
+        eqOpen.value = true
+      },
+    },
+    {
+      key: 'chain',
+      label: t('chain.open'),
+      icon: 'info',
+      onClick: () => togglePanelTab('info'),
+    },
+  ]
+  openAt(event.clientX, event.clientY, items, t('player.moreMenu'))
 }
 
 /* ---- Android 辅助功能面板：全部内联，不使用坐标式右键菜单 ---- */
@@ -665,34 +700,16 @@ function openArtist(): void {
       <button
         type="button"
         class="side-btn"
-        :class="{ 'side-btn--active': sleepTimer.active }"
-        :aria-label="t('player.sleepTimer')"
-        :title="sleepLabel"
-        @click="openSleepMenu($event)"
+        :class="{
+          'side-btn--active':
+            sleepTimer.active || Math.abs(snapshot.rate - 1) > 0.001 || eqOpen,
+        }"
+        :aria-label="t('player.moreMenu')"
+        :title="t('player.moreMenuHint')"
+        @click="openMoreMenu($event)"
       >
-        <Icon name="timer" :size="18" />
+        <Icon name="more-horizontal" :size="18" />
       </button>
-      <button
-        type="button"
-        class="side-btn side-btn--rate"
-        :class="{ 'side-btn--active': Math.abs(snapshot.rate - 1) > 0.001 }"
-        :aria-label="t('player.playbackRate')"
-        :title="`${t('player.playbackRate')} ${formatRate(snapshot.rate)}`"
-        @click="openRateMenu($event)"
-      >
-        <span class="side-btn__rate-label">{{ formatRate(snapshot.rate) }}</span>
-      </button>
-      <button
-        type="button"
-        class="side-btn"
-        :class="{ 'side-btn--active': eqOpen }"
-        :aria-label="t('player.eqNonVolume')"
-        :title="t('player.eqHintNonVolume')"
-        @click="eqOpen = true"
-      >
-        <Icon name="equalizer" :size="18" />
-      </button>
-      <SignalChainPopover />
       <VolumeControl />
     </div>
 
@@ -936,19 +953,6 @@ function openArtist(): void {
   color: var(--color-brand);
 }
 
-/* 倍速按钮：与 icon 按钮同尺寸，文字 label 居中 */
-.side-btn--rate {
-  min-width: 44px;
-  padding: 0 var(--space-1);
-}
-
-.side-btn__rate-label {
-  font-size: 11px;
-  font-weight: var(--font-weight-semibold, 600);
-  line-height: 1;
-  letter-spacing: 0.02em;
-}
-
 /* ---- Android 分层播放条 ---- */
 .player-bar--mobile {
   display: block;
@@ -978,8 +982,8 @@ function openArtist(): void {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
-  width: 40px;
-  height: 40px;
+  width: var(--pb-mobile-cover, 48px);
+  height: var(--pb-mobile-cover, 48px);
   padding: 0;
   overflow: hidden;
   color: var(--color-text-tertiary);
@@ -987,6 +991,10 @@ function openArtist(): void {
   border: none;
   border-radius: var(--radius-sm);
   cursor: pointer;
+}
+/* 车机 / 平板：封面放大到 64px（热区 + 可读性兼顾） */
+@media (hover: none) and (min-width: 720px) {
+  .player-mobile__cover { --pb-mobile-cover: 64px; }
 }
 
 .player-mobile__cover:disabled {
@@ -1130,7 +1138,7 @@ function openArtist(): void {
 .mobile-extras__layer {
   position: fixed;
   inset: 0;
-  z-index: 45;
+  z-index: calc(var(--z-titlebar, 40) + 5);
   display: flex;
   align-items: flex-end;
   justify-content: center;

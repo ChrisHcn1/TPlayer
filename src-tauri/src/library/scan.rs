@@ -123,10 +123,53 @@ fn is_junk_dir_name(name: &str) -> bool {
 
 /// 路径任一段命中垃圾目录名即视为垃圾路径。
 pub(crate) fn is_junk_path(path: &Path) -> bool {
-    path.components().any(|c| match c {
-        std::path::Component::Normal(s) => s.to_str().is_some_and(is_junk_dir_name),
-        _ => false,
-    })
+    // 兼容各平台/URI：Path::components 在 Linux 下不会把反斜杠或 webdav:// URI
+    // 内的分段拆开，导致 Windows/URI 形式的垃圾目录漏判；这里再按 '/' 与 '\'
+    // 二次拆分，保证跨平台/跨协议一致。
+    let raw = path.to_string_lossy();
+    let decoded;
+    let text: &str = if raw.contains('%') {
+        // WebDAV / URI 路径里 '#' 等字符会被百分号编码（群晖回收站 `#recycle`
+        // 存成 `%23recycle`）。不解码会漏判，导致回收站死曲目入库后长期
+        // 显示 0:00（占位无法回填）。只在含 '%' 时解码，普通本地路径零开销。
+        decoded = percent_decode_segments(&raw);
+        &decoded
+    } else {
+        &raw
+    };
+    text.split(['/', '\\']).any(|seg| is_junk_dir_name(seg))
+        || path.components().any(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().is_some_and(is_junk_dir_name),
+            _ => false,
+        })
+}
+
+/// 最小化百分号解码：只把 `%XX` 还原为对应字节，供垃圾目录名判定使用。
+/// 非法转义按原样保留，不影响普通路径。
+fn percent_decode_segments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 计算目录树指纹：递归收集每一层子目录的 mtime 并哈希。
@@ -944,14 +987,25 @@ fn parse_replaygain_gain_db(raw: &str) -> Option<f32> {
     numeric.parse::<f32>().ok().map(|v| v.clamp(-24.0, 24.0))
 }
 
-/// 解析 ReplayGain TRACK_PEAK 标签（形如 "0.987654" 或 "0.98765 dBFS"）
+/// 解析 ReplayGain 峰值标签：线性值原样返回；`dBFS` 后缀按 20log10 换算为线性。
+///
+/// 旧实现只去掉 `dBFS` 后缀，导致 `-1.5 dBFS` 被 clamp 成 0，峰值保护完全失效；
+/// 车机上表现为归一化后的强曲削波、弱曲又被 1/peak 误压。这里统一收敛到 0..=1。
 fn parse_replaygain_peak(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
-    let numeric = trimmed
-        .trim_end_matches("dBFS")
-        .trim_end_matches("dbfs")
-        .trim();
-    numeric.parse::<f32>().ok().map(|v| v.clamp(0.0, 10.0))
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(numeric) = lower.strip_suffix("dbfs") {
+        let db = numeric.trim().parse::<f32>().ok()?;
+        if !db.is_finite() {
+            return None;
+        }
+        return Some(10.0_f32.powf(db / 20.0).clamp(0.0001, 1.0));
+    }
+    let value = trimmed.parse::<f32>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.clamp(0.0, 1.0))
 }
 
 fn split_artists(raw: &str) -> Vec<String> {
@@ -2155,6 +2209,10 @@ mod tests {
             r"/home/u/.Trashes/a.mp3",
             r"/lost+found/a.iso",
             "webdav://172.18.0.21:5005/sound/#recycle/Music/a.flac",
+            // 群晖 WebDAV 实际入库形式：'#' 被百分号编码成 %23
+            "webdav://172.18.0.21:5005/sound/%23recycle/Music/a.flac",
+            "webdav://172.18.0.21:5005/sound/%23RECYCLE/Music/a.flac",
+            "webdav://172.18.0.21:5005/music/Music/%40eaDir/a.flac",
             "webdav://172.18.0.21:5005/sound/@eaDir/a.flac",
         ] {
             let path = p(raw);
@@ -2246,5 +2304,18 @@ mod tests {
         assert!(!needs_metadata_refresh(&known));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod replaygain_tag_tests {
+    use super::parse_replaygain_peak;
+
+    #[test]
+    fn replaygain_peak_accepts_linear_and_dbfs() {
+        assert!((parse_replaygain_peak("0.5").unwrap() - 0.5).abs() < 1e-6);
+        let dbfs = parse_replaygain_peak("-1.5 dBFS").unwrap();
+        assert!((dbfs - 0.841395).abs() < 1e-4, "dBFS must be linearized: {dbfs}");
+        assert_eq!(parse_replaygain_peak("garbage"), None);
     }
 }

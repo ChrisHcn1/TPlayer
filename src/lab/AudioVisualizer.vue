@@ -321,10 +321,12 @@ watch(vizPos, () => {
 </template>
 
 <style scoped>
-/* 覆盖层：定位/尺寸全部由 script 按测量结果写入，不参与任何布局流 */
+/* 覆盖层：定位/尺寸全部由 script 按测量结果写入，不参与任何布局流。
+   层级取 --z-titlebar（40）：停靠形态只填侧栏空白 / 工具条间隙且 pointer-events:none，
+   不会拦截点击；浮动卡片需要能拖到标题栏之上，降到播放条层会被标题栏盖住。 */
 .av-widget {
   position: fixed;
-  z-index: 40;
+  z-index: var(--z-titlebar, 40);
   overflow: hidden;
   background: transparent;
   pointer-events: none;

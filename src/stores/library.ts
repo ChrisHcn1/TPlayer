@@ -14,7 +14,15 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { listen } from '@tauri-apps/api/event'
 
-import { libraryService } from '../services/library'
+import { WEB_LIBRARY_SCAN_PROGRESS_EVENT } from '../constants'
+
+import {
+  analyzeMissingLoudness as analyzeMissingLoudnessIpc,
+  reanalyzeAllLoudness as reanalyzeAllLoudnessIpc,
+  getLoudnessCoverage as getLoudnessCoverageIpc,
+  libraryService,
+} from '../services/library'
+import type { LoudnessCoverage } from '../services/library'
 import { isTauriRuntime, normalizeError } from '../services/ipc'
 import { useToastStore } from './toast'
 import { t } from '../i18n'
@@ -145,7 +153,13 @@ function trackHaystack(track: Track): string {
  * 附加匹配域：文件后缀名（如 "flac"、".flac"、"dsf"），供内部按格式筛选用，UI 不提示。
  */
 export function matchTrackKeyword(track: Track, key: string): boolean {
-  if (trackHaystack(track).includes(key)) {
+  // 支持「不匹配」模式：以 "-" 前缀的关键词表示排除匹配
+  // （例如 "-flac" 匹配所有非 flac 曲目；可与普通关键词组合由调用方拆分）。
+  const trimmed = key.trim()
+  if (trimmed.startsWith('-')) {
+    return !matchTrackKeyword(track, trimmed.slice(1).trim())
+  }
+  if (trackHaystack(track).includes(trimmed)) {
     return true
   }
   // 后缀名匹配：取最后一个点之后的片段（无点时沿用整个文件名，与旧实现一致）
@@ -154,7 +168,7 @@ export function matchTrackKeyword(track: Track, key: string): boolean {
   const ext = (dot >= 0 ? filePath.slice(dot + 1) : filePath).toLowerCase()
   if (ext.length === 0) return false
   // 去掉 key 的前导点（等价于旧的 `key.replace(/^\.+/, '')`）
-  let bare = key
+  let bare = trimmed
   let i = 0
   while (i < bare.length && bare.charCodeAt(i) === 46) i++
   if (i > 0) bare = bare.slice(i)
@@ -502,37 +516,44 @@ export const useLibraryStore = defineStore('library', () => {
    * 重复 invoke 会让后端并发遍历网络盘并多次整库刷新，界面长时间无响应。
    * 后端 `scan_busy` 已挡一层，这里再挡掉同一 WebView 内的重复调用。
    */
-  let scanInFlight = false
+  let scanInFlight: Promise<void> | null = null
 
   async function scan(force = true): Promise<void> {
-    if (scanInFlight) return
-    scanInFlight = true
-    error.value = null
-    scanError.value = null
-    const previousIds = new Set(tracks.value.map((track) => track.id))
+    // 并发调用必须共享同一次扫描的 Promise：原来直接 return 会让调用方误以为
+    // 扫描已完成并弹出「完成」提示，但实际刷新仍在进行，列表看起来没有更新。
+    if (scanInFlight) return scanInFlight
+    const task = (async () => {
+      error.value = null
+      scanError.value = null
+      const previousIds = new Set(tracks.value.map((track) => track.id))
+      try {
+        const changed = await libraryService.scan(force)
+        // 后端「未变更则跳过」快路径不会发进度事件，也没有数据可拉；跳过整库刷新。
+        if (changed) {
+          await refresh()
+          notifyAddedTracks(previousIds)
+          // 扫描完成后显式刷新聚合（专辑/艺术家/统计），避免后台节流导致列表空
+          await refreshAggregates()
+        }
+        // 后台补解析阶段（stage=backfilling）由后端事件驱动，
+        // 不能被这里的 'done' 覆盖掉（否则「后台解析中 x/y」指示器会闪退）
+        if (scanProgress.value.stage !== 'backfilling') {
+          scanProgress.value = { ...scanProgress.value, stage: 'done' }
+        }
+        const resolved = resolveScanError(scanError.value)
+        if (resolved) {
+          toast.warning(resolved)
+        }
+      } catch (cause) {
+        error.value = normalizeError(cause).message
+        scanProgress.value = { ...scanProgress.value, stage: 'failed', error: error.value }
+      }
+    })()
+    scanInFlight = task
     try {
-      const changed = await libraryService.scan(force)
-      // 后端「未变更则跳过」快路径不会发进度事件，也没有数据可拉；跳过整库刷新。
-      if (changed) {
-        await refresh()
-        notifyAddedTracks(previousIds)
-        // 扫描完成后显式刷新聚合（专辑/艺术家/统计），避免后台节流导致列表空
-        await refreshAggregates()
-      }
-      // 后台补解析阶段（stage=backfilling）由后端事件驱动，
-      // 不能被这里的 'done' 覆盖掉（否则「后台解析中 x/y」指示器会闪退）
-      if (scanProgress.value.stage !== 'backfilling') {
-        scanProgress.value = { ...scanProgress.value, stage: 'done' }
-      }
-      const resolved = resolveScanError(scanError.value)
-      if (resolved) {
-        toast.warning(resolved)
-      }
-    } catch (cause) {
-      error.value = normalizeError(cause).message
-      scanProgress.value = { ...scanProgress.value, stage: 'failed', error: error.value }
+      await task
     } finally {
-      scanInFlight = false
+      if (scanInFlight === task) scanInFlight = null
     }
   }
 
@@ -611,6 +632,67 @@ export const useLibraryStore = defineStore('library', () => {
     scanProgress.value = progress
   }
 
+  // -------------------------------------------------------------------------
+  // 响度（音量归一化）覆盖率
+  // -------------------------------------------------------------------------
+  /** 曲库响度分析覆盖率；null = 尚未查询 */
+  const loudnessCoverage = ref<LoudnessCoverage | null>(null)
+  /** 一键分析缺失响度进行中 */
+  const loudnessAnalyzing = ref(false)
+
+  /** 查询曲库响度分析覆盖率（只读，不触发任何测量） */
+  async function refreshLoudnessCoverage(): Promise<LoudnessCoverage | null> {
+    try {
+      const coverage = await getLoudnessCoverageIpc()
+      loudnessCoverage.value = coverage
+      return coverage
+    } catch (cause) {
+      // 覆盖率只是展示信息，失败不打断设置页
+      console.error('[library] 读取响度覆盖率失败：', normalizeError(cause))
+      return null
+    }
+  }
+
+  /**
+   * 一键分析曲库中缺失响度数据的曲目（后台串行，不阻塞播放）。
+   * 返回本次成功分析数量；完成后自动刷新覆盖率。
+   */
+  async function analyzeMissingLoudness(limit?: number): Promise<number> {
+    if (loudnessAnalyzing.value) return 0
+    loudnessAnalyzing.value = true
+    try {
+      const analyzed = await analyzeMissingLoudnessIpc(limit)
+      await refreshLoudnessCoverage()
+      return analyzed
+    } catch (cause) {
+      console.error('[library] 批量响度分析失败：', normalizeError(cause))
+      throw cause
+    } finally {
+      loudnessAnalyzing.value = false
+    }
+  }
+
+  /**
+   * 强制重新分析曲目响度，**覆盖**已有内嵌 ReplayGain 标签值。
+   *
+   * 只给高级模式用：它会把整库音频重新解码一遍，CPU 占用远高于「补分析缺失」，
+   * 常规模式下不暴露。返回本次成功分析数量；完成后自动刷新覆盖率。
+   */
+  async function reanalyzeAllLoudness(limit?: number): Promise<number> {
+    if (loudnessAnalyzing.value) return 0
+    loudnessAnalyzing.value = true
+    try {
+      const analyzed = await reanalyzeAllLoudnessIpc(limit)
+      await refreshLoudnessCoverage()
+      return analyzed
+    } catch (cause) {
+      console.error('[library] 强制重分析响度失败：', normalizeError(cause))
+      throw cause
+    } finally {
+      loudnessAnalyzing.value = false
+    }
+  }
+
   /**
    * 后端在完成事件里带回的扫描错误。
    *
@@ -627,14 +709,25 @@ export const useLibraryStore = defineStore('library', () => {
    * （stage = `backfilling`）的进度完全收不到，前端既看不到
    * 「后台解析中 x/y」，也不知道解析结果何时陆续到达。
    */
+  function handleScanProgress(progress: ScanProgress): void {
+    applyScanProgress(progress)
+    if (progress.stage === 'done' && progress.error) {
+      scanError.value = progress.error
+    }
+  }
+
   if (isTauriRuntime()) {
     void listen<ScanProgress>('library://scan-progress', (e) => {
-      applyScanProgress(e.payload)
-      if (e.payload.stage === 'done' && e.payload.error) {
-        scanError.value = e.payload.error
-      }
+      handleScanProgress(e.payload)
     }).catch(() => {
       /* 事件订阅失败不阻断扫描本身 */
+    })
+  } else if (typeof window !== 'undefined') {
+    // Web 预览无 Tauri 事件总线：webLibrary 用同名语义的 window 事件广播进度，
+    // 这里与 Tauri 分支共用 handleScanProgress，保证两套环境状态机一致。
+    window.addEventListener(WEB_LIBRARY_SCAN_PROGRESS_EVENT, (event) => {
+      const progress = (event as CustomEvent<ScanProgress>).detail
+      if (progress) handleScanProgress(progress)
     })
   }
 
@@ -666,26 +759,35 @@ export const useLibraryStore = defineStore('library', () => {
       tracks.value = tracks.value.filter((track) => !removed.has(track.id))
     }
     if (updated.length > 0) {
-      // 增量合并：基于 id 的 Map 替换 / 新增，配合 songDedupSeen 就地增删去重键，
-      // 避免每次回填批次都对全量曲目执行 O(n) 的 dedupeSongs 重建（大库回填期
-      // 的 O(n²) 抖动根因）。SACD 分轨不走跨目录去重，直接保留。
-      const byId = new Map(allTracks.value.map((track) => [track.id, track]))
+      // 就地更新同 id 曲目的字段，保持对象引用与数组引用稳定。
+      // 大库回填（滚动可见 / 在线元数据 / 标签写回）每批只改少量字段，若每次都
+      // [...byId.values()] 重建数组，会连带触发 O(n) 聚合索引重算、sortedTracks
+      // 重排、RecycleScroller 可见行全量 patch，表现为滚动 / 后台回填期持续闪烁跳帧。
+      // 只有真正新增的 id 才追加并替换数组引用（新增数量远小于回填数量）。
+      const allById = new Map(allTracks.value.map((track) => [track.id, track]))
+      const additions: Track[] = []
       for (const track of updated) {
-        // 同 id 替换：先清旧键，避免旧 key 残留导致新条目被误判重复
-        const existing = byId.get(track.id)
-        if (existing && !existing.isSacd) songDedupSeen.delete(songDedupKey(existing))
-        if (track.isSacd) {
-          byId.set(track.id, track)
-        } else {
+        const existing = allById.get(track.id)
+        if (existing) {
+          // 去重键可能因元数据回填而变化：先删旧键，就地合并后再加新键
+          if (!existing.isSacd) songDedupSeen.delete(songDedupKey(existing))
+          Object.assign(existing, track)
+          if (!track.isSacd) songDedupSeen.add(songDedupKey(track))
+          continue
+        }
+        if (!track.isSacd) {
           const key = songDedupKey(track)
           if (songDedupSeen.has(key)) continue // 与另一条不同曲目重复，跳过
           songDedupSeen.add(key)
-          byId.set(track.id, track)
         }
+        additions.push(track)
+        allById.set(track.id, track)
       }
-      allTracks.value = [...byId.values()]
-      // 普通列表剔除 SACD 5.1 环绕轨，保持与 refresh() 的过滤口径一致
-      tracks.value = allTracks.value.filter((track) => !isSacdMultich(track))
+      if (additions.length > 0) {
+        allTracks.value = [...allTracks.value, ...additions]
+        // 新增可能含 SACD 5.1 环绕轨，保持与 refresh() 的过滤口径一致
+        tracks.value = allTracks.value.filter((track) => !isSacdMultich(track))
+      }
     }
     void refreshAggregates()
 
@@ -1038,6 +1140,11 @@ export const useLibraryStore = defineStore('library', () => {
     keyword,
     loading,
     error,
+    loudnessCoverage,
+    loudnessAnalyzing,
+    refreshLoudnessCoverage,
+    analyzeMissingLoudness,
+    reanalyzeAllLoudness,
     isEmpty,
     isScanning,
     isBackfilling,

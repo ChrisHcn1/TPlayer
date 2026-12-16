@@ -157,8 +157,13 @@ impl FfmpegSource {
         ffmpeg::init().map_err(|e| decode_error(format!("init: {e}")))?;
         // 增大 AVIO 缓冲区（默认仅 32KB），改善从慢速外部存储（U 盘 / SD 卡）顺序
         // 读取时的播放流畅度，避免低性能车机出现卡顿。
+        // 同时加超时保护：损坏 APE/MP3 文件在 FFmpeg 容器解析器里可能死循环，
+        // stimeout 设 30s（微秒）防止无限等待；max_analyze_duration 限制探测时长。
         let mut opts = Dictionary::new();
         opts.set("buffer_size", "262144");
+        opts.set("stimeout", "30000000");
+        opts.set("timeout", "30000000");
+        opts.set("max_analyze_duration", "5000000");
         let mut input = input_with_dictionary(path, opts)
             .map_err(|e| decode_error(format!("open {}: {e}", path.display())))?;
 
@@ -252,6 +257,12 @@ impl FfmpegSource {
         ffmpeg::init().ok()?;
         let mut opts = Dictionary::new();
         opts.set("buffer_size", "262144");
+        // 与 FfmpegSource::open 一致的网络/AVIO 超时：探测发生在持有 player 锁的
+        // 进度时钟线程上，若对不可达 NAS 的 open 无界等待，整台播放器连同界面卡死。
+        // 这些选项对本地文件是空操作，仅在走网络协议时生效。
+        opts.set("stimeout", "30000000");
+        opts.set("timeout", "30000000");
+        opts.set("max_analyze_duration", "5000000");
         let input = input_with_dictionary(path, opts).ok()?;
         let micros = input.duration(); // AV_TIME_BASE 单位（微秒）
         if micros > 0 {
@@ -263,7 +274,16 @@ impl FfmpegSource {
 
     /// 从输入流拉包 → 送解码器 → 收帧 → 重采样 → 入缓冲；返回 false 表示流结束或不可恢复错误。
     fn refill(&mut self) -> bool {
+        // 迭代上限：损坏 APE 文件在 FFmpeg 容器解析器里可能死循环，
+        // 限制 50 万次迭代（约 5-10 秒 CPU 时间）防止无限阻塞整个播放引擎。
+        const MAX_PACKET_ITERATIONS: u32 = 500_000;
+        let mut iter = 0u32;
         loop {
+            iter += 1;
+            if iter > MAX_PACKET_ITERATIONS {
+                log_decode(&format!("refill exceeded {MAX_PACKET_ITERATIONS} iterations, aborting"));
+                return false;
+            }
             match self.input.packets().next() {
                 // ffmpeg-the-third 4.x 的 PacketIter 返回 Option<Result<..>>；
                 // 单个坏包或读错误都不致命，跳过继续。
@@ -316,7 +336,15 @@ impl FfmpegSource {
 
     /// 从解码器收取全部已解码帧并送重采样；单帧解码错误跳过剩余（不致命）。
     fn drain_decoder(&mut self) -> bool {
+        // 同样加迭代上限：损坏解码器输出可能无限产帧
+        const MAX_FRAME_ITERATIONS: u32 = 10_000;
+        let mut iter = 0u32;
         loop {
+            iter += 1;
+            if iter > MAX_FRAME_ITERATIONS {
+                log_decode(&format!("drain_decoder exceeded {MAX_FRAME_ITERATIONS} iterations, aborting"));
+                break;
+            }
             let mut frame = AudioFrame::empty();
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {

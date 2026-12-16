@@ -3,6 +3,10 @@
 //! 每个命令对应 src/services/player.ts 中的一个方法（IPlayer 实现）。
 //! 前端以 camelCase 传参，Tauri 自动映射到 snake_case 参数。
 
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
@@ -12,6 +16,30 @@ use crate::player::output_mode::{DsdMode, OutputMode, OUTPUT_MODE_CHANGED_EVENT}
 use crate::player::state::{PlayContext, PlayMode, PlaybackSnapshot, SleepTimerStatus};
 use crate::player::PlayerConfig;
 use crate::AppState;
+
+/// UI 播放命令等待 player 锁的上限。
+///
+/// 进度时钟曾在持 player 锁时做网络探测 / ffprobe / 20s 引擎回执等待；
+/// 早期还有 player↔library 反向加锁的 AB-BA。命令若无界 `lock()`，
+/// 前端会一直 await，表现为「程序未响应」。这里给所有命令一个有界等待，
+/// 超时后返回稳定的错误码，WebView 仍可操作，用户可重试或切歌绕过。
+const PLAYER_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+pub(crate) fn lock_player<T>(mutex: &Mutex<T>) -> AppResult<MutexGuard<'_, T>> {
+    let deadline = Instant::now() + PLAYER_LOCK_WAIT;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(AppError::Player("PLAYER_BUSY".into()));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
 
 /// 应用前后台 / 焦点状态变化：降低后台进度推送频率并挂起频谱分析。
 /// 由前端统一可见性模块在 visibilitychange / blur / Android 生命周期变化时下发。
@@ -33,15 +61,18 @@ pub async fn player_init(app: AppHandle) -> AppResult<Option<PlayContext>> {
     // 初始化会读全库并可能加载当前曲目（引擎打开/ffmpeg/SACD 提取会阻塞），
     // 放到阻塞线程池，避免卡住主线程。
     let app_bg = app.clone();
-    let restored = tauri::async_runtime::spawn_blocking(move || {
+    let restored = tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<PlayContext>> {
         let state = app.state::<AppState>().inner();
-        let tracks = state.library.lock().unwrap_or_else(|e| e.into_inner()).tracks();
-        let mut player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+        let tracks = {
+            let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+            library.tracks()?
+        }; // 显式先释放 library，绝不与 player 形成 AB-BA
+        let mut player = lock_player(&state.player)?;
         player.set_tracks(tracks);
-        player.apply_pending_restore()
+        Ok(player.apply_pending_restore())
     })
     .await
-    .map_err(|e| AppError::Player(format!("播放器初始化任务失败: {e}")))?;
+    .map_err(|e| AppError::Player(format!("播放器初始化任务失败: {e}")))??;
 
     // 自动续播移到后台执行：避免在初始化命令内同步触发「打开文件 + 解码」，
     // 否则在 Android 单进程下会抢占 WebView 主线程，表现为「开屏无响应但音乐已响」。
@@ -49,7 +80,9 @@ pub async fn player_init(app: AppHandle) -> AppResult<Option<PlayContext>> {
     if restored.is_some() {
         tauri::async_runtime::spawn_blocking(move || {
             let state = app_bg.state::<AppState>().inner();
-            let mut player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut player) = lock_player(&state.player) else {
+                return; // 播放器正忙：本次后台续播放弃，用户操作仍可进行
+            };
             if player.resume(&app_bg).is_err() {
                 let _ = player.play_current_or_skip(&app_bg);
             }
@@ -67,7 +100,7 @@ pub async fn player_init(app: AppHandle) -> AppResult<Option<PlayContext>> {
 pub async fn player_context(app: AppHandle) -> AppResult<Option<PlayContext>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        let player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+        let player = lock_player(&state.player)?;
         Ok(player.current_context())
     })
     .await
@@ -79,7 +112,7 @@ pub async fn player_context(app: AppHandle) -> AppResult<Option<PlayContext>> {
 pub async fn player_capabilities(app: AppHandle) -> AppResult<EngineCapabilities> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        Ok(state.player.lock().unwrap_or_else(|e| e.into_inner()).capabilities())
+        Ok(lock_player(&state.player)?.capabilities())
     })
     .await
     .map_err(|e| AppError::Player(format!("查询引擎能力任务执行失败: {e}")))?
@@ -95,7 +128,7 @@ pub async fn player_capabilities(app: AppHandle) -> AppResult<EngineCapabilities
 pub async fn player_snapshot(app: AppHandle) -> AppResult<PlaybackSnapshot> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        Ok(state.player.lock().unwrap_or_else(|e| e.into_inner()).snapshot.clone())
+        Ok(lock_player(&state.player)?.snapshot.clone())
     })
     .await
     .map_err(|e| AppError::Player(format!("获取播放快照任务执行失败: {e}")))?
@@ -109,7 +142,7 @@ pub async fn player_snapshot(app: AppHandle) -> AppResult<PlaybackSnapshot> {
 pub async fn player_reopen_output(app: AppHandle) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).reopen_output()
+        lock_player(&state.player)?.reopen_output()
     })
     .await
     .map_err(|e| AppError::Player(format!("重建音频输出任务失败: {e}")))?
@@ -125,11 +158,11 @@ pub async fn player_play(app: AppHandle, track_id: String, context: Option<PlayC
         let track = state
             .library
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_track(&track_id)
             .ok_or_else(|| AppError::Player(format!("曲目不存在: {}", track_id)))?;
 
-        let mut player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+        let mut player = lock_player(&state.player)?;
         player.play(&track, context, &app)
     })
     .await
@@ -140,7 +173,7 @@ pub async fn player_play(app: AppHandle, track_id: String, context: Option<PlayC
 pub async fn player_pause(app: AppHandle) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).pause(&app)
+        lock_player(&state.player)?.pause(&app)
     })
     .await
     .map_err(|e| AppError::Player(format!("暂停任务执行失败: {e}")))?
@@ -150,7 +183,7 @@ pub async fn player_pause(app: AppHandle) -> AppResult<()> {
 pub async fn player_stop(app: AppHandle) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).stop(&app)
+        lock_player(&state.player)?.stop(&app)
     })
     .await
     .map_err(|e| AppError::Player(format!("停止任务执行失败: {e}")))?
@@ -161,7 +194,7 @@ pub async fn player_resume(app: AppHandle) -> AppResult<()> {
     // resume 可能触发引擎加载当前曲目（阻塞），移出主线程
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).resume(&app)
+        lock_player(&state.player)?.resume(&app)
     })
     .await
     .map_err(|e| AppError::Player(format!("继续播放任务执行失败: {e}")))?
@@ -173,22 +206,16 @@ pub async fn player_next(app: AppHandle) -> AppResult<()> {
     // 避免时钟线程在窗口期内二次推进造成跳两首/双链路。起播会等引擎 ack，移出主线程。
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        let next_id = state
-            .player
-            .lock()
-            .unwrap()
+        let next_id = lock_player(&state.player)?
             .peek_next_id()
             .ok_or_else(|| AppError::Player("队列已到末尾或队列为空".into()))?;
         let track = state
             .library
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_track(&next_id)
             .ok_or_else(|| AppError::Player(format!("曲目不存在: {}", next_id)))?;
-        state
-            .player
-            .lock()
-            .unwrap()
+        lock_player(&state.player)?
             .advance_and_play(false, &track, &app)
     })
     .await
@@ -199,22 +226,16 @@ pub async fn player_next(app: AppHandle) -> AppResult<()> {
 pub async fn player_previous(app: AppHandle) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        let prev_id = state
-            .player
-            .lock()
-            .unwrap()
+        let prev_id = lock_player(&state.player)?
             .peek_previous_id()
             .ok_or_else(|| AppError::Player("队列为空".into()))?;
         let track = state
             .library
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_track(&prev_id)
             .ok_or_else(|| AppError::Player(format!("曲目不存在: {}", prev_id)))?;
-        state
-            .player
-            .lock()
-            .unwrap()
+        lock_player(&state.player)?
             .advance_and_play(true, &track, &app)
     })
     .await
@@ -226,7 +247,7 @@ pub async fn player_previous(app: AppHandle) -> AppResult<()> {
 pub async fn player_seek(app: AppHandle, position_ms: u64) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).seek(position_ms)
+        lock_player(&state.player)?.seek(position_ms)
     })
     .await
     .map_err(|e| AppError::Player(format!("跳转任务执行失败: {e}")))?
@@ -242,7 +263,7 @@ pub async fn player_seek(app: AppHandle, position_ms: u64) -> AppResult<()> {
 pub async fn player_set_volume(app: AppHandle, volume: f32) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_volume(volume, &app)
+        lock_player(&state.player)?.set_volume(volume, &app)
     })
     .await
     .map_err(|e| AppError::Player(format!("设置音量任务执行失败: {e}")))?
@@ -252,7 +273,7 @@ pub async fn player_set_volume(app: AppHandle, volume: f32) -> AppResult<()> {
 pub async fn player_set_muted(app: AppHandle, muted: bool) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_muted(muted, &app)
+        lock_player(&state.player)?.set_muted(muted, &app)
     })
     .await
     .map_err(|e| AppError::Player(format!("设置静音任务执行失败: {e}")))?
@@ -263,7 +284,7 @@ pub async fn player_set_muted(app: AppHandle, muted: bool) -> AppResult<()> {
 pub async fn player_set_mode(app: AppHandle, mode: PlayMode) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_mode(mode, &app)
+        lock_player(&state.player)?.set_mode(mode, &app)
     })
     .await
     .map_err(|e| AppError::Player(format!("设置播放模式任务执行失败: {e}")))?
@@ -274,7 +295,7 @@ pub async fn player_set_mode(app: AppHandle, mode: PlayMode) -> AppResult<()> {
 pub async fn player_dispose(app: AppHandle) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).dispose()
+        lock_player(&state.player)?.dispose()
     })
     .await
     .map_err(|e| AppError::Player(format!("释放播放器任务执行失败: {e}")))?
@@ -304,7 +325,7 @@ pub async fn player_set_crossfade(
             config.save(&state.config_path)?;
             code
         };
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_crossfade(enabled, duration_ms, curve_code)
+        lock_player(&state.player)?.set_crossfade(enabled, duration_ms, curve_code)
     })
     .await
     .map_err(|e| AppError::Player(format!("设置交叉淡化任务执行失败: {e}")))?
@@ -333,7 +354,7 @@ pub async fn player_set_replaygain(
             config.save(&state.config_path)?;
             target
         };
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_replaygain(enabled, target);
+        lock_player(&state.player)?.set_replaygain(enabled, target);
         Ok(())
     })
     .await
@@ -345,7 +366,7 @@ pub async fn player_set_replaygain(
 pub async fn player_set_rate(app: AppHandle, rate: f32) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_rate(rate, &app)
+        lock_player(&state.player)?.set_rate(rate, &app)
     })
     .await
     .map_err(|e| AppError::Player(format!("设置倍速任务执行失败: {e}")))?
@@ -365,10 +386,7 @@ pub async fn player_set_ab_loop(
     };
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state
-            .player
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock_player(&state.player)?
             .set_ab_loop(range, &app)
     })
     .await
@@ -385,11 +403,12 @@ pub async fn player_set_eq(
     output_gain_db: f32,
     bypass: Option<bool>,
     crossfeed: Option<crate::player::engine::CrossfeedConfig>,
+    auto_eq: Option<crate::player::auto_eq::AutoEqConfig>,
 ) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
         let bypass = bypass.unwrap_or(false);
-        let crossfeed = {
+        let (crossfeed, auto_eq) = {
             let mut config = state.config.lock().unwrap_or_else(|e| e.into_inner());
             config.eq.enabled = enabled;
             config.eq.bands = bands.clone();
@@ -398,16 +417,21 @@ pub async fn player_set_eq(
             if let Some(cf) = crossfeed {
                 config.eq.crossfeed = cf;
             }
+            if let Some(ae) = auto_eq {
+                config.eq.auto_eq = ae;
+            }
             let cf = config.eq.crossfeed.clone();
+            let ae = config.eq.auto_eq.clone();
             config.save(&state.config_path)?;
-            cf
+            (cf, ae)
         };
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_eq(EqConfig {
+        lock_player(&state.player)?.set_eq(EqConfig {
             enabled,
             bands,
             output_gain_db,
             bypass,
             crossfeed,
+            auto_eq,
         });
         Ok(())
     })
@@ -426,6 +450,31 @@ pub async fn player_get_eq(app: AppHandle) -> AppResult<EqConfig> {
     .map_err(|e| AppError::Player(format!("读取均衡器任务执行失败: {e}")))?
 }
 
+/// 只更新自动 EQ 参数（步长 / 阶数 / 目标曲线 / 强度），运行中无缝生效。
+///
+/// 与 `player_set_eq` 不同：这里不触碰用户手动 EQ 曲线、开关与输出增益，
+/// 只替换 `EqConfig.auto_eq` 后复用既有 `SetEq` 引擎命令下发，因此不会重建播放链，
+/// Biquad 系数仍走 1024 样本斜坡，音频流不中断。
+#[tauri::command]
+pub async fn player_set_auto_eq(
+    app: AppHandle,
+    config: crate::player::auto_eq::AutoEqConfig,
+) -> AppResult<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>().inner();
+        let eq = {
+            let mut guard = state.config.lock().unwrap_or_else(|e| e.into_inner());
+            guard.eq.auto_eq = config.normalized();
+            guard.save(&state.config_path)?;
+            guard.eq.clone()
+        };
+        lock_player(&state.player)?.set_eq(eq);
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Player(format!("设置自动 EQ 任务执行失败: {e}")))?
+}
+
 /// 设置本次自动连播是否走无间隙（由前端按同专辑连续曲目判定，不持久化）。
 ///
 /// 必须 `async + spawn_blocking`：本命令在切歌/断点续播时由前端 watch 触发，
@@ -436,10 +485,7 @@ pub async fn player_get_eq(app: AppHandle) -> AppResult<EqConfig> {
 pub async fn player_set_gapless(app: AppHandle, enabled: bool) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state
-            .player
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock_player(&state.player)?
             .set_gapless(enabled)
     })
     .await
@@ -466,7 +512,7 @@ pub async fn player_set_limiter(
             config.limiter = cfg.clone();
             config.save(&state.config_path)?;
         }
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).set_limiter(cfg);
+        lock_player(&state.player)?.set_limiter(cfg);
         Ok(())
     })
     .await
@@ -493,10 +539,7 @@ pub async fn player_set_sleep_timer(
 ) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state
-            .player
-            .lock()
-            .unwrap()
+        lock_player(&state.player)?
             .set_sleep_timer(delay_ms, wait_track_end, &app);
         Ok(())
     })
@@ -509,7 +552,7 @@ pub async fn player_set_sleep_timer(
 pub async fn player_cancel_sleep_timer(app: AppHandle) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).cancel_sleep_timer(&app);
+        lock_player(&state.player)?.cancel_sleep_timer(&app);
         Ok(())
     })
     .await
@@ -521,7 +564,7 @@ pub async fn player_cancel_sleep_timer(app: AppHandle) -> AppResult<()> {
 pub async fn player_sleep_timer_status(app: AppHandle) -> AppResult<SleepTimerStatus> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        Ok(state.player.lock().unwrap_or_else(|e| e.into_inner()).sleep_timer_status())
+        Ok(lock_player(&state.player)?.sleep_timer_status())
     })
     .await
     .map_err(|e| AppError::Player(format!("查询睡眠定时器任务执行失败: {e}")))?
@@ -532,7 +575,7 @@ pub async fn player_sleep_timer_status(app: AppHandle) -> AppResult<SleepTimerSt
 pub async fn player_remove_from_queue(app: AppHandle, index: usize) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).remove_from_queue(index, &app)
+        lock_player(&state.player)?.remove_from_queue(index, &app)
     })
     .await
     .map_err(|e| AppError::Player(format!("移除队列项任务执行失败: {e}")))?
@@ -543,7 +586,7 @@ pub async fn player_remove_from_queue(app: AppHandle, index: usize) -> AppResult
 pub async fn player_move_in_queue(app: AppHandle, from: usize, to: usize) -> AppResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        state.player.lock().unwrap_or_else(|e| e.into_inner()).move_in_queue(from, to, &app)
+        lock_player(&state.player)?.move_in_queue(from, to, &app)
     })
     .await
     .map_err(|e| AppError::Player(format!("队列排序任务执行失败: {e}")))?
@@ -588,7 +631,7 @@ pub async fn player_set_output_mode(app: AppHandle, mode: OutputMode) -> AppResu
         let state = app_switch.state::<AppState>().inner();
         // 先取当前曲目与状态，再取采样率：不嵌套持锁（播放路径是「先库后 player」）。
         let (track_id, idle) = {
-            let player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            let player = lock_player(&state.player)?;
             (
                 player.snapshot.track_id.clone(),
                 matches!(
@@ -613,7 +656,7 @@ pub async fn player_set_output_mode(app: AppHandle, mode: OutputMode) -> AppResu
             0
         };
         {
-            let mut player = state.player.lock().unwrap_or_else(|e| e.into_inner());
+            let mut player = lock_player(&state.player)?;
             player.set_output_mode(applied)?;
         }
         // 空闲切到独占：后台预热，下次起播直接接管，避免再从零初始化 WASAPI。
@@ -692,9 +735,13 @@ pub async fn player_set_dsd_mode(app: AppHandle, dsd_mode: DsdMode) -> AppResult
             let mut config = PlayerConfig::load(&state.player_config_path);
             config.dsd_mode = dsd_mode;
             config.save(&state.player_config_path)?;
-            Ok(config
+            let effective = config
                 .dsd_mode
-                .effective(crate::player::platform_backend::dop_supported()))
+                .effective(crate::player::platform_backend::dop_supported());
+            let mut player = lock_player(&state.player)?;
+            player.set_dsd_mode(effective);
+            drop(player);
+            Ok(effective)
         })
         .await
         .map_err(|e| AppError::Player(format!("设置 DSD 输出模式任务执行失败: {e}")))?
@@ -702,4 +749,40 @@ pub async fn player_set_dsd_mode(app: AppHandle, dsd_mode: DsdMode) -> AppResult
     };
 
     Ok(effective)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 锁被长任务持有时，UI 命令必须在有界时间内拿到 PLAYER_BUSY 错误返回，
+    /// 而不是无界 `lock()` 那样让 WebView 一直 await（表现为程序未响应）。
+    #[test]
+    fn lock_player_times_out_instead_of_blocking_forever() {
+        let mutex = Mutex::new(0u32);
+        let guard = mutex.lock().unwrap();
+        let start = Instant::now();
+        let result = lock_player(&mutex);
+        let elapsed = start.elapsed();
+        assert!(result.is_err(), "锁被占用时必须返回错误而非拿到锁");
+        assert!(
+            matches!(&result, Err(AppError::Player(code)) if code == "PLAYER_BUSY"),
+            "必须返回稳定的 PLAYER_BUSY 错误码，实际: {result:?}"
+        );
+        assert!(
+            elapsed >= PLAYER_LOCK_WAIT && elapsed < PLAYER_LOCK_WAIT + Duration::from_secs(1),
+            "等待应有界且接近上限，实际: {elapsed:?}"
+        );
+        drop(guard);
+        // 释放后立即可再次获取，证明没有把锁永久占住或毒化
+        assert!(lock_player(&mutex).is_ok());
+    }
+
+    /// 锁被正常释放后（未被持有），lock_player 应立即成功。
+    #[test]
+    fn lock_player_succeeds_when_free() {
+        let mutex = Mutex::new(42u32);
+        let guard = lock_player(&mutex).unwrap();
+        assert_eq!(*guard, 42);
+    }
 }

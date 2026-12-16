@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::task::JoinHandle;
 
 use crate::error::{AppError, AppResult};
@@ -305,6 +305,33 @@ fn unicast_targets(peers: &PeerMap, known: &[SocketAddr], port: u16) -> Vec<Sock
     targets
 }
 
+/// 从持久化的 `sync_peers` 动态读取已配对设备的最新记忆地址。
+///
+/// 发现循环启动时传入的 `known` 是一次性快照；若设备换了 IP / 换了 WiFi，
+/// 旧地址探测永远不通。每轮 tick 重新读库，实现「设备靠近即自动重新发现」
+/// （配合 reconnect 循环自动建链），无需用户手动重连。
+fn refresh_known_targets(app: &Option<AppHandle>, port: u16) -> Vec<SocketAddr> {
+    let Some(app) = app else {
+        return Vec::new();
+    };
+    let state = app.state::<crate::AppState>();
+    let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+    let records = match library.sync_peers() {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("[sync] 读取记忆设备失败: {e}");
+            return Vec::new();
+        }
+    };
+    records
+        .into_iter()
+        .filter_map(|record| {
+            let ip: std::net::IpAddr = record.address.parse().ok()?;
+            Some(SocketAddr::new(ip, port))
+        })
+        .collect()
+}
+
 /// 启动发现循环；返回的 JoinHandle 被 abort 或 cancel 置位即停止。
 ///
 /// `known` 是持久化的记忆地址（上次会话对端可达 IP）：除每 3 秒广播外，
@@ -359,7 +386,12 @@ pub fn start(
                     }
                     // 主动单播探测：广播到不了的网络里，靠记忆地址与
                     // 发现表地址直发 announce，对端回 ack 即刷新发现。
-                    for target in unicast_targets(&peers, &known, port) {
+                    // 每轮重新读取已配对设备地址，设备换 IP / 靠近后能自动重新发现。
+                    let mut current_known = known.clone();
+                    current_known.extend(refresh_known_targets(&app, port));
+                    current_known.sort();
+                    current_known.dedup();
+                    for target in unicast_targets(&peers, &current_known, port) {
                         let _ = socket.send_to(&bytes, target).await;
                     }
                 }

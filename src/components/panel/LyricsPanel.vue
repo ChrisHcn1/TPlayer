@@ -41,7 +41,7 @@ const lastActiveIndex = ref(-1)
 
 const track = computed(() => libraryStore.getTrack(snapshot.value.trackId))
 const activeIndex = computed(() =>
-  lyrics.value?.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1,
+  lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs),
 )
 
 /**

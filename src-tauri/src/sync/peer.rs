@@ -118,8 +118,13 @@ const STARTUP_PROMPT_WINDOW_MS: i64 = 120_000;
 
 /// 错过启动窗口后，同一配对再次推送「可接管」轻提示的最小间隔。
 ///
-/// 发送端每 2s 推一次快照，没有冷却会在对端连续切歌时把轻提示刷成噪音。
+/// 现运行期默认静默同步（不再逐首提示），本常量仅保留供历史行为/手动接管入口
+/// 参考；`decide_offer_prompt` 在启动窗口外一律返回 Silent，不产生轻提示。
 const OFFER_QUIET_COOLDOWN_MS: i64 = 60_000;
+
+/// 静默合并对端播放统计的最小间隔：快照每 2s 到达，但统计合并写库按 10 分钟
+/// 节流（对应「每 10 分钟静默同步一次播放进度统计」）。首次收到快照立即合并。
+const SILENT_STATS_SYNC_INTERVAL_MS: i64 = 10 * 60_000;
 
 /// 模态询问「是否在这台设备继续播放」（启动窗口内，一次启动最多打断一次）。
 pub const RESUME_OFFER_EVENT: &str = "sync://resume-offer";
@@ -162,12 +167,13 @@ fn decide_offer_prompt(flags: &OfferPromptFlags) -> OfferPrompt {
     if !flags.remote_playing {
         return OfferPrompt::Silent;
     }
+    // 唯一的用户可见接管入口：启动后 2 分钟窗口内弹一次模态框。
     if flags.in_startup_window && !flags.duplicate {
         return OfferPrompt::Modal;
     }
-    if !flags.quiet_recent {
-        return OfferPrompt::Quiet;
-    }
+    // 运行期（含启动窗口内重复曲目、窗口外）一律静默：快照继续 2s 推送用于
+    // 快速互斥（暂停本机），但不再逐首轻提示。可接管提议仍静默写入 offers，
+    // 用户可从实验室面板主动接管（见 pending_offers / sync_resume_accept）。
     OfferPrompt::Silent
 }
 
@@ -205,6 +211,8 @@ struct SyncInner {
     last_sent: HashMap<String, i64>,
     /// 启动提示截止时刻（毫秒）：仅在应用启动后短暂窗口内询问「是否续播」。
     startup_prompt_until: i64,
+    /// 最近一次静默合并对端播放统计的时刻（毫秒），按 SILENT_STATS_SYNC_INTERVAL_MS 节流。
+    last_silent_stats_sync: i64,
     app: AppHandle,
     local_device_id: String,
 }
@@ -231,6 +239,7 @@ impl SyncInner {
             last_sent: HashMap::new(),
             startup_prompt_until: chrono::Utc::now().timestamp_millis()
                 + STARTUP_PROMPT_WINDOW_MS,
+            last_silent_stats_sync: 0,
             app,
             local_device_id,
         }
@@ -312,6 +321,43 @@ fn pause_local_for_peer(app: &AppHandle) -> bool {
         return true;
     }
     false
+}
+
+/// 静默合并对端快照携带的播放统计到本机曲库（每 10 分钟一次节流）。
+///
+/// 目的：即使本机从不主动点「接管」，两端播放次数/已播放集合也能长期对齐，
+/// 避免续播队列停留在初始曲目、同一批曲目来回重播。只写库、不碰播放器、
+/// 不弹任何提示；排序键的刷新留到用户主动接管（apply_handoff）时进行。
+fn silent_merge_peer_stats(app: &AppHandle, offer: &ResumeOfferDto) {
+    use crate::library::playback_stats::PlaybackStats;
+
+    let mut remote: Vec<PlaybackStats> = Vec::with_capacity(1 + offer.upcoming.len());
+    if let Some(s) = &offer.stats {
+        remote.push(PlaybackStats {
+            canonical_id: offer.canonical_id.clone(),
+            played_count: s.played_count,
+            skip_count: s.skip_count,
+            updated_at: s.updated_at,
+        });
+    }
+    for item in &offer.upcoming {
+        if let Some(s) = &item.stats {
+            remote.push(PlaybackStats {
+                canonical_id: item.canonical_id.clone(),
+                played_count: s.played_count,
+                skip_count: s.skip_count,
+                updated_at: s.updated_at,
+            });
+        }
+    }
+    if remote.is_empty() {
+        return;
+    }
+    let state = app.state::<crate::AppState>();
+    let mut library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(err) = library.merge_playback_stats(&remote) {
+        crate::player::trace::log(format!("[sync] 静默合并对端播放统计失败: {err}"));
+    }
 }
 
 /// 会话建立时把对端可达地址写进 `sync_peers`（含 `address` 列），
@@ -549,7 +595,7 @@ impl SyncManager {
             let state = app.state::<crate::AppState>();
             let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
             library
-                .sync_peers()
+                .sync_peers()?
                 .into_iter()
                 .filter_map(|record| {
                     let ip: std::net::IpAddr = record.address.parse().ok()?;
@@ -1372,8 +1418,18 @@ async fn run_session(
                             }
                             OfferPrompt::Silent => {}
                         }
+                        // 静默统计合并：每 10 分钟一次（首次立即）。无论是否弹提示，
+                        // 都让两端播放次数/已播放集合长期对齐，避免队列停在初始曲目。
+                        let should_merge_stats = now.saturating_sub(guard.last_silent_stats_sync)
+                            >= SILENT_STATS_SYNC_INTERVAL_MS;
+                        if should_merge_stats {
+                            guard.last_silent_stats_sync = now;
+                        }
                         let app = guard.app.clone();
                         drop(guard);
+                        if should_merge_stats {
+                            silent_merge_peer_stats(&app, &offer);
+                        }
                         match prompt {
                             OfferPrompt::Modal => {
                                 let _ = app.emit(RESUME_OFFER_EVENT, offer);
@@ -1458,17 +1514,17 @@ mod tests {
         };
         assert_eq!(
             decide_offer_prompt(&duplicate),
-            OfferPrompt::Quiet,
-            "同一曲目已弹过模态框后改走轻提示，不再重复打断"
+            OfferPrompt::Silent,
+            "启动窗口内同一曲目重复快照静默，不再逐首提示"
         );
     }
 
     #[test]
-    fn outside_startup_window_still_offers_takeover() {
-        // 此前窗口外一律静默：用户只能重启应用才看到续播弹窗（表现为「同步没反应」）。
+    fn outside_startup_window_is_silent() {
+        // 运行期对端切歌不再逐首提示：快照用于静默互斥，接管入口在实验室面板。
         assert_eq!(
             decide_offer_prompt(&flags(true, false)),
-            OfferPrompt::Quiet
+            OfferPrompt::Silent
         );
         let repeated = OfferPromptFlags {
             quiet_recent: true,

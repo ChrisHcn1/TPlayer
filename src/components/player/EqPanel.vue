@@ -22,6 +22,8 @@ import {
   setBandFilter,
   setBandGain,
   setBandQ,
+  setAutoEq,
+  setAutoEqEnabled,
   setEqBypass,
   setEqEnabled,
   setOutputGain,
@@ -76,6 +78,48 @@ const dspList = computed(() =>
 )
 const activeDspId = computed(() => currentDspPresetId())
 const ab = abState()
+
+/** 自动 EQ（LMS）配置：后端缺省字段在本地回落为默认参数 */
+const autoEq = computed(() => config.value.autoEq ?? {
+  enabled: false,
+  stepSize: 0.02,
+  filterOrder: 4,
+  leak: 0.0005,
+  strength: 0.6,
+  maxGainDb: 6,
+  minGainDb: -6,
+  adaptIntervalMs: 100,
+  targetCurveDb: [],
+})
+
+const AUTO_TARGETS = {
+  flat: [] as number[],
+  warmth: [4, 3, 2, 1, 0, 0, -1, -2, -2, -2],
+  clarity: [-2, -1, 0, 1, 2, 3, 4, 4, 3, 2],
+}
+
+const autoTargetId = computed(() => {
+  const curve = autoEq.value.targetCurveDb
+  for (const [id, preset] of Object.entries(AUTO_TARGETS)) {
+    if (preset.length === curve.length && preset.every((v, i) => Math.abs(v - curve[i]) < 0.01)) {
+      return id
+    }
+  }
+  return 'custom'
+})
+
+function onAutoToggle(event: Event): void {
+  void setAutoEqEnabled((event.target as HTMLInputElement).checked)
+}
+
+function onAutoNumber(key: 'stepSize' | 'filterOrder' | 'strength' | 'adaptIntervalMs', event: Event): void {
+  void setAutoEq({ [key]: Number((event.target as HTMLInputElement).value) })
+}
+
+function onAutoTarget(event: Event): void {
+  const id = (event.target as HTMLSelectElement).value as keyof typeof AUTO_TARGETS
+  if (AUTO_TARGETS[id]) void setAutoEq({ targetCurveDb: [...AUTO_TARGETS[id]] })
+}
 
 /** 自定义预设保存输入 */
 const customName = ref('')
@@ -294,6 +338,75 @@ function bandUsesGain(filter: EqFilterType): boolean {
           />
           <span class="eq__output-value">{{ config.outputGainDb.toFixed(1) }} dB</span>
         </div>
+      </div>
+
+      <!-- 自动 EQ：LMS 自适应跟踪，参数运行中热更新 -->
+      <div class="eq__auto">
+        <div class="eq__section-title">{{ t('player.eqAutoTitle') }}</div>
+        <label class="eq__switch">
+          <input type="checkbox" :checked="autoEq.enabled" @change="onAutoToggle" />
+          <span class="eq__switch-track"><span class="eq__switch-thumb" /></span>
+          <span class="eq__switch-label">{{ t('player.eqAutoEnable') }}</span>
+        </label>
+        <div v-if="autoEq.enabled" class="eq__auto-grid">
+          <label class="eq__auto-row">
+            <span>{{ t('player.eqAutoTarget') }}</span>
+            <select :value="autoTargetId" @change="onAutoTarget">
+              <option value="flat">{{ t('player.eqAutoTargetFlat') }}</option>
+              <option value="warmth">{{ t('player.eqAutoTargetWarmth') }}</option>
+              <option value="clarity">{{ t('player.eqAutoTargetClarity') }}</option>
+              <option v-if="autoTargetId === 'custom'" value="custom">
+                {{ t('player.eqAutoTargetCustom') }}
+              </option>
+            </select>
+          </label>
+          <label class="eq__auto-row">
+            <span>{{ t('player.eqAutoStrength') }}</span>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              :value="autoEq.strength"
+              @input="onAutoNumber('strength', $event)"
+            />
+            <span class="eq__auto-value">{{ autoEq.strength.toFixed(2) }}</span>
+          </label>
+          <label class="eq__auto-row">
+            <span>{{ t('player.eqAutoStep') }}</span>
+            <input
+              type="number"
+              min="0.0005"
+              max="0.25"
+              step="0.005"
+              :value="autoEq.stepSize"
+              @change="onAutoNumber('stepSize', $event)"
+            />
+          </label>
+          <label class="eq__auto-row">
+            <span>{{ t('player.eqAutoOrder') }}</span>
+            <input
+              type="number"
+              min="1"
+              max="16"
+              step="1"
+              :value="autoEq.filterOrder"
+              @change="onAutoNumber('filterOrder', $event)"
+            />
+          </label>
+          <label class="eq__auto-row">
+            <span>{{ t('player.eqAutoInterval') }}</span>
+            <input
+              type="number"
+              min="20"
+              max="1000"
+              step="10"
+              :value="autoEq.adaptIntervalMs"
+              @change="onAutoNumber('adaptIntervalMs', $event)"
+            />
+          </label>
+        </div>
+        <p class="eq__auto-hint">{{ t('player.eqAutoHint') }}</p>
       </div>
 
       <!-- 响应曲线 -->
@@ -926,5 +1039,49 @@ function bandUsesGain(filter: EqFilterType): boolean {
 }
 .eq__clip--ok {
   color: var(--color-success, #22c55e);
+}
+
+/* 自动 EQ（LMS）：紧凑参数网格，控件沿用现有表单变量 */
+.eq__auto {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+.eq__auto-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.eq__auto-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}
+.eq__auto-row input[type='number'],
+.eq__auto-row select {
+  width: 92px;
+  padding: 4px 6px;
+  color: var(--color-text-primary);
+  background-color: var(--color-bg);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+}
+.eq__auto-row input[type='range'] {
+  flex: 1;
+  min-width: 60px;
+}
+.eq__auto-value {
+  min-width: 32px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.eq__auto-hint {
+  margin: var(--space-2) 0 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  color: var(--color-text-tertiary);
 }
 </style>

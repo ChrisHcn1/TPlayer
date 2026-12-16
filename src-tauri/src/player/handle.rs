@@ -1,11 +1,11 @@
-//! 播放状态机：管理当前播放状态、队列上下文、自动连播、事件推送
+﻿//! 播放状态机：管理当前播放状态、队列上下文、自动连播、事件推送
 //! 位置追踪由本状态机负责（引擎线程不回传位置），通过 Instant 计时。
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tauri::{AppHandle, Emitter, Manager};
@@ -21,12 +21,53 @@ use super::persist::{self, PersistedPlayback};
 use super::shuffle::{
     build_round_order_deferred, build_round_order_deferred_avoiding,
     build_round_order_deferred_avoiding_with_stats, build_round_order_deferred_with_stats,
-    CooldownMark, PlaybackMark,
+    next_skippable_index, CooldownMark, PlaybackMark,
 };
 use super::state::{
     PlayContext, PlayMode, PlaybackEvent, PlaybackSnapshot, PlaybackStatus, SleepTimerStatus,
 };
 use crate::library::history::CooldownScope;
+
+/// 单个进度时钟 tick 内预加载最多探测的候选数。
+///
+/// 探测在持有 player 锁的线程上进行，`path.exists()` 对掉线 NAS 的 SMB stat
+/// 可达数十秒；限制每 tick 深度，避免一次 tick 把整队列坏曲全探测一遍而长期
+/// 持锁（表现为界面"未响应"）。剩余候选由后续 tick 继续，最终仍会跳过。
+const PRELOAD_MAX_PROBE_PER_TICK: usize = 5;
+
+/// 本次 tick 的预加载探测预算 = min(队列长度, 上限)，至少 1。
+fn preload_probe_budget(queue_len: usize) -> usize {
+    queue_len.max(1).min(PRELOAD_MAX_PROBE_PER_TICK)
+}
+
+/// 预加载坏曲标记的 TTL：本地文件不存在等结果可能是暂时性的（SAF 授权延迟、
+/// 临时 IO 抖动）——Android 上尤其常见，整会话不失效会误拉黑好曲、破坏连续
+/// 播放。到期自动恢复候选资格；真坏曲到期后会被重新探测并重新写入，不会
+/// 被每 tick 反复尝试（每次探测仍受每 tick 预算与 preload_attempted 门控）。
+const PRELOAD_FAILED_TTL: Duration = Duration::from_secs(120);
+
+/// 曲末硬上限的安全边界：有效播放位置超过「有效时长 + 30s」仍未结束才强制
+/// 判定曲末。口径必须用倍速折算后的位置 —— 旧口径用墙钟时长，0.5x 时会
+/// 在音频只播到一半时误切，2x 时真实位置早已越过却迟迟不切。
+const HARD_END_GRACE_MS: u64 = 30_000;
+
+/// 起播后的墙钟硬上限：dur=0、曲库时长=0、探测又失败时，三个曲末条件
+/// （有效时长 / 时长到达 / sink 排空）可能同时失效，导致曲目永久不切歌。
+/// 15 分钟足够长，不会误切正常曲目，又能兜住坏数据导致的自动续播卡死。
+const WALL_CLOCK_END_CAP_MS: u128 = 15 * 60 * 1000;
+
+/// sink 排空探询节流：进度时钟每 50ms 持锁调用，探询若走引擎命令通道
+/// （同步回执）必然放大持锁时长。250ms（约 5 个 tick 一次）足够及时，
+/// 又把引擎通道压力降到 1/5；曲末硬上限仍每 tick 判定，不受此节流影响。
+const SINK_ENDED_POLL_INTERVAL_MS: u128 = 250;
+
+fn preload_failed_blocked(at: Option<Instant>, now: Instant, ttl: Duration) -> bool {
+    at.is_some_and(|failed_at| now.duration_since(failed_at) < ttl)
+}
+
+fn hard_deadline_reached(pos: u64, effective_dur: u64) -> bool {
+    effective_dur > 0 && pos >= effective_dur.saturating_add(HARD_END_GRACE_MS)
+}
 
 /// 播放中持久化节流的间隔（毫秒）：最多丢失 5s 进度
 const STATE_SAVE_INTERVAL_MS: u64 = 5000;
@@ -88,8 +129,32 @@ const ACTIVE_CLOCK_INTERVAL_MS: u64 = 50;
 /// 一次播放操作中连续跳过无法播放曲目的上限（避免全队列不可播时长时间静默尝试）
 const MAX_AUTO_SKIP: usize = 20;
 
+/// 自动连播重试链在持 player 锁的 tick 内执行时，单曲起播的引擎回执短超时。
+/// 引擎线程一旦卡死，20s×20 首=400s 持锁会让界面彻底无响应（实测持锁 300s+）。
+/// 3s 足够健康引擎完成起播（正常回执仅毫秒级），卡死时则快速失败跳过。
+const AUTOPLAY_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 自动连播重试链的**总时间预算**：即便逐首用短超时，也要给整条链设硬上限，
+/// 防止极端情况下（大量坏曲 + 慢盘）累计持锁仍过长。超预算立即停止连播。
+const AUTOPLAY_RETRY_BUDGET: Duration = Duration::from_secs(12);
+
+/// 时长探测的持锁安全包装。
+///
+/// 本函数调用点全部在持 player 锁的进度时钟 / 播放命令 / 换曲路径上。ffmpeg
+/// libavformat 的 `stimeout` 只对网络协议生效，对本地文件与 Android SAF 镜像的
+/// 真实路径完全无效——一次病态文件的 avformat open 能阻塞数分钟，冻结整个界面
+/// （实测日志曾因此持锁 7 分钟）。因此这里**一律不碰 ffmpeg**：时长只信任曲库
+/// scan 阶段已解析的元数据；返回 None 表示"用曲库值"，进度与续播另有墙钟兜底和
+/// sink 排空判定，不依赖这里的探测。
+fn probe_duration_for_playback(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
 /// 连续"异常秒切"多少首后判定解码链路不可用并停止（解码器缺失/批量损坏时避免无声快进）
 const ABRUPT_END_LIMIT: usize = 8;
+/// 缺少 ReplayGain 峰值标签时的保守峰值（-1 dBFS）。播放侧已不再按 1/peak 硬压增益，
+/// 这里只保证返回结构完整，避免有增益无峰值的曲目被整体跳过归一化。
+const DEFAULT_REPLAYGAIN_PEAK: f32 = 0.891_250_9;
 
 /// 后台 ReplayGain 响度分析的最大并发数：限制同时运行的 ffmpeg 全文件读取进程，
 /// 避免快速连播未分析曲目时瞬间 fan-out 数十个 ffmpeg 拖垮整机。
@@ -154,6 +219,69 @@ pub fn set_replaygain_album_mode(album: bool) {
     REPLAYGAIN_ALBUM_MODE.store(album, Ordering::Relaxed);
 }
 
+/// 兜底增益（dB，`f32` 位模式存原子）：曲目既无内嵌标签、也无分析结果时使用。
+///
+/// 取值来源 = **曲库已分析曲目增益中位数**（见 `LibraryStore::replaygain_median_db`），
+/// 曲库暂无任何数据时为 0dB（等价于不调整）。这样冷启动期（绝大多数曲目还没分析）
+/// 也不会整库打回 1.0 增益——那是「部分曲目几乎听不到、部分曲目炸响」的另一半原因。
+/// 用原子而非每次查询曲库：起播/恢复/seek/预加载都在持播放锁的热路径上，
+/// 不能再叠加曲库锁（会引入锁序倒置风险）。分析写回后由
+/// [`refresh_loudness_fallback`] 刷新，下次播放即用真实值。
+static LOUDNESS_FALLBACK_DB_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+
+/// 当前兜底增益（dB）。
+pub fn loudness_fallback_db() -> f32 {
+    f32::from_bits(LOUDNESS_FALLBACK_DB_BITS.load(Ordering::Relaxed))
+}
+
+/// 用曲库已分析曲目增益中位数刷新兜底增益。曲库无数据 → 回落 0dB。
+///
+/// 调用时机：启动装载曲库后、扫描提交后、批量/单曲响度分析写回后。
+pub fn refresh_loudness_fallback(library: &crate::library::store::LibraryStore) {
+    let db = library.replaygain_median_db().unwrap_or(0.0);
+    let db = if db.is_finite() { db } else { 0.0 };
+    LOUDNESS_FALLBACK_DB_BITS.store(db.to_bits(), Ordering::Relaxed);
+}
+
+/// 把一次播放收口统计写入曲库；成功时返回最新统计供内存副本对齐。
+/// 只允许在已拿到 library 锁的调用方内使用，函数本身不再获取任何锁。
+fn persist_playback_stat(
+    library: &crate::library::store::LibraryStore,
+    canonical_id: &str,
+    completed: bool,
+) -> Option<PlaybackStats> {
+    let current = library.playback_stats(canonical_id);
+    let stats = bump(
+        current.as_ref(),
+        canonical_id,
+        completed,
+        now_epoch_ms() as i64,
+    );
+    library.save_playback_stats(&stats).ok()?;
+    Some(stats)
+}
+
+/// 分析并发槽位（RAII）：离开作用域自动归还 `RG_SEM`。
+///
+/// 供 `library_analyze_loudness_missing` 等**命令层**批量分析共享同一并发上限——
+/// 播放期后台分析与一键全库分析合计不超过 `MAX_RG_CONCURRENT` 个解码任务，
+/// 避免车机 / 低配机被全库解码打满 CPU。
+pub struct LoudnessAnalysisSlot {
+    _private: (),
+}
+
+impl Drop for LoudnessAnalysisSlot {
+    fn drop(&mut self) {
+        RG_SEM.release();
+    }
+}
+
+/// 阻塞获取一个分析槽位（应在 `spawn_blocking` 线程内调用，勿占用异步线程）。
+pub fn acquire_loudness_slot() -> LoudnessAnalysisSlot {
+    RG_SEM.acquire();
+    LoudnessAnalysisSlot { _private: () }
+}
+
 pub struct PlayerHandle {
     engine: EngineHandle,
     pub snapshot: PlaybackSnapshot,
@@ -171,6 +299,12 @@ pub struct PlayerHandle {
     /// 最近一次拖动的时刻。独占输出 seek 需要重建解码源，起播瞬间 sink 可能短暂
     /// 报告"已排空"，若不设宽限会被误判为播完而跳到下一首。
     last_seek_at: Option<Instant>,
+    /// sink 排空探询的上次时刻与最近结果（tick 内节流复用，见
+    /// SINK_ENDED_POLL_INTERVAL_MS）。切歌时重置，避免旧曲目结果误判新曲目。
+    last_sink_poll_at: Option<Instant>,
+    last_sink_ended: bool,
+    /// Android：上次尝试重建停摆输出流（防抖，避免每个 tick 重复 reopen_stream）。
+    last_stream_recover: Option<Instant>,
     is_paused: bool,
     /// 播放状态持久化文件路径（playback_state.json）
     persist_path: Option<PathBuf>,
@@ -195,6 +329,10 @@ pub struct PlayerHandle {
     preloaded_track_id: Option<String>,
     /// 最近一次尝试预加载的曲目 id（成功/失败都记录，避免时钟重复尝试）
     preload_attempted: Option<String>,
+    /// 预加载已确认无法播放的曲目（id → 失败时刻，TTL 见 PRELOAD_FAILED_TTL）。
+    /// peek_next_track_id / next_index 会自动跳过 TTL 内的坏曲，避免在曲末才卡住；
+    /// 超时后自动恢复候选资格（Android SAF 首访误判 / 临时 IO 抖动不被整会话拉黑）。
+    preload_failed_ids: HashMap<String, Instant>,
     /// 交叉淡化开关：自动连播时按淡出时长提前换曲，与手动切歌体验一致
     crossfade_enabled: bool,
     /// 交叉淡化时长（ms）
@@ -235,6 +373,9 @@ impl PlayerHandle {
             position_offset_ms: 0,
             play_started_at: None,
             last_seek_at: None,
+            last_sink_poll_at: None,
+            last_sink_ended: false,
+            last_stream_recover: None,
             is_paused: false,
             persist_path: None,
             positions_path: None,
@@ -247,6 +388,7 @@ impl PlayerHandle {
             abrupt_end_streak: 0,
             preloaded_track_id: None,
             preload_attempted: None,
+            preload_failed_ids: HashMap::new(),
             // 与前端设置默认值一致（设置 → 播放 → 交叉淡化：启用、1s）
             crossfade_enabled: true,
             crossfade_ms: 1000,
@@ -369,21 +511,35 @@ impl PlayerHandle {
         let Some(state) = app.try_state::<crate::AppState>() else {
             return;
         };
-        let Ok(library) = state.library.lock() else {
-            return;
+
+        // 本方法在持 player 锁的 tick / skip 路径上调用。若 library 此刻被别的任务
+        // 持有（并等待 player），同步 `lock()` 就是 AB-BA 死锁。这里只做非阻塞
+        // try_lock；拿不到就把落库投递到独立后台任务，绝不持 player 锁等待 library。
+        let saved_stats = match state.library.try_lock() {
+            Ok(library) => persist_playback_stat(&library, &canonical_id, completed),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                persist_playback_stat(&poisoned.into_inner(), &canonical_id, completed)
+            }
+            Err(TryLockError::WouldBlock) => {
+                let app_bg = app.clone();
+                let id_bg = canonical_id.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let Some(state) = app_bg.try_state::<crate::AppState>() else {
+                        return;
+                    };
+                    let library = match state.library.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    let _ = persist_playback_stat(&library, &id_bg, completed);
+                });
+                None
+            }
         };
-        let current = library.playback_stats(&canonical_id);
-        let stats = bump(
-            current.as_ref(),
-            &canonical_id,
-            completed,
-            now_epoch_ms() as i64,
-        );
-        if library.save_playback_stats(&stats).is_err() {
-            return;
+        if let Some(stats) = saved_stats {
+            // 同步路径拿到了最新统计，内存副本立即对齐；异步落库失败不影响播放。
+            self.playback_stats.insert(canonical_id, stats);
         }
-        drop(library);
-        self.playback_stats.insert(canonical_id, stats);
         self.shuffle_order.clear();
     }
 
@@ -398,23 +554,27 @@ impl PlayerHandle {
         }
         let mut out = Vec::with_capacity(limit.min(n));
         // 随机模式按已生成的洗牌排列取后续；未生成时退回队列顺序。
-        let order: Vec<usize> = if self.snapshot.mode == PlayMode::Shuffle
+        let start = if self.snapshot.mode == PlayMode::Shuffle
             && self.shuffle_order.len() == n
         {
-            let start = self
-                .shuffle_order
+            self.shuffle_order
                 .iter()
                 .position(|&x| x == self.index)
-                .unwrap_or(0);
-            (0..n)
-                .map(|step| self.shuffle_order[(start + 1 + step) % n])
-                .collect()
+                .unwrap_or(0)
         } else {
-            (0..n).map(|step| (self.index + 1 + step) % n).collect()
+            self.index
         };
+        // 关键：绝不取模回绕到队列开头。跨设备交接窗口若把已播过的头部曲目
+        // 重新塞进 upcoming，对端接管后会再播一遍，形成「几首歌在两台设备间
+        // 来回播」的小循环。宁可窗口短（甚至为空），也不回绕。
+        let order = linear_window_indices(start, n);
+        let mut seen = std::collections::HashSet::new();
         for idx in order.into_iter().take(limit) {
             if let Some(id) = ctx.track_ids.get(idx) {
-                out.push(id.clone());
+                // 交接窗口内也去重：同一首歌的多个本地副本只带一首。
+                if seen.insert(id) {
+                    out.push(id.clone());
+                }
             }
         }
         out
@@ -430,7 +590,8 @@ impl PlayerHandle {
         app: &AppHandle,
     ) -> AppResult<()> {
         // resume_memory = false：以对端进度为准，不复用本机对这首歌的历史记忆
-        self.play_once(track, Some(context), app, false, false)?;
+        // 同步接管为用户主动操作（非 tick 持锁路径），用完整引擎超时。
+        self.play_once(track, Some(context), app, false, false, Duration::from_secs(20))?;
         if position_ms > 0 {
             if let Err(err) = self.seek(position_ms) {
                 crate::player::trace::log(format!(
@@ -504,6 +665,14 @@ impl PlayerHandle {
         }
         for track in upserts {
             self.track_map.insert(track.id.clone(), track.clone());
+        }
+    }
+
+    /// 响度分析写回后同步播放器内曲目缓存，避免下一次播放仍用旧的 ReplayGain 值。
+    pub fn update_track_replaygain(&mut self, track_id: &str, gain_db: f32, peak: f32) {
+        if let Some(track) = self.track_map.get_mut(track_id) {
+            track.replaygain_db = Some(gain_db);
+            track.replaygain_peak = Some(peak);
         }
     }
 
@@ -737,7 +906,9 @@ impl PlayerHandle {
         context: Option<PlayContext>,
         app: &AppHandle,
     ) -> AppResult<()> {
-        self.play_or_skip(track, context, app, true)
+        // 用户主动播放：在命令层的 spawn_blocking 线程执行（不占 tick 锁），
+        // 用完整引擎超时与较宽的跳过预算，保证慢速但正常的起播不被误判。
+        self.play_or_skip(track, context, app, true, Duration::from_secs(20), Duration::from_secs(60))
     }
 
     /// 切歌前把上一曲的播放位置写入续播记忆（"切换曲目"捕获点）。
@@ -774,6 +945,7 @@ impl PlayerHandle {
         app: &AppHandle,
         quiet: bool,
         resume_memory: bool,
+        ack_timeout: Duration,
     ) -> AppResult<()> {
         // 任何主动播放都会改变"下一曲"计划：使既有预加载失效
         // （引擎 play() 会按路径匹配自动复用同曲预加载链路，其余情况丢弃）
@@ -821,11 +993,10 @@ impl PlayerHandle {
                     }
                 }
             }
-            self.index = ctx
-                .track_ids
-                .iter()
-                .position(|id| id == &track.id)
-                .unwrap_or(0);
+            self.index = ctx.resolve_start_index(&track.id);
+            // startIndex 仅本次起播定位用：落盘前清掉，避免断点恢复时再次误用旧下标
+            let mut ctx = ctx;
+            ctx.start_index = None;
             self.context = Some(ctx);
             // 队列（上下文）既定：按模式同步洗牌排列（随机模式以当前曲目为起点重建）
             self.sync_shuffle_after_context_change();
@@ -837,6 +1008,7 @@ impl PlayerHandle {
                 track_ids: ids,
                 remote_only: Vec::new(),
                 played: Vec::new(),
+                start_index: None,
             });
             self.index = self
                 .context
@@ -846,6 +1018,14 @@ impl PlayerHandle {
                 .iter()
                 .position(|id| id == &track.id)
                 .unwrap_or(0);
+        } else if let Some(idx) = self
+            .context
+            .as_ref()
+            .and_then(|c| c.track_ids.iter().position(|id| id == &track.id))
+        {
+            // 无新上下文但已有队列（如前端单曲播放未带 context）：按曲目重定位，
+            // 避免 self.index 停留在旧曲目导致“下一首”跳出当前队列语义。
+            self.index = idx;
         }
 
         self.snapshot.status = PlaybackStatus::Loading;
@@ -880,16 +1060,44 @@ impl PlayerHandle {
         } else {
             None
         };
+
+        // ——— 网络路径 preflight 预检 ———
+        // 放在 engine.play() 之前：engine 线程 File::open 卡在 SMB 挂载点时
+        // recv_engine_ack 有 20s 超时，但超时前 player 锁一直被 play_once 持有，
+        // UI 命令排队。preflight 用带超时的 TCP 探测（最多 ~1.6s），失败即拉黑，
+        // 绝不阻塞 player 锁。不可达共享后续曲目零等待跳过。
+        // 本地路径完全不走 preflight（is_network_path 返回 false）。
+        if crate::player::net_guard::is_network_path(&track.file_path) {
+            if let Err(reason) = crate::player::net_guard::preflight(&track.file_path) {
+                let err = crate::error::AppError::NetworkUnreachable(reason);
+                crate::player::trace::log(format!(
+                    "[play] 预检未通过（网络共享不可达），跳过: {} (id={})",
+                    track.file_path, track.id
+                ));
+                // 静默跳过：不进 Error 态、不写 error/error_code、不 emit。
+                // 中间失败由 play_or_skip 立即尝试下一首；全部失败时它统一静默停播。
+                // 若这里写 Error，即使下一首正常播放，前端 watch 也会闪一次错误态。
+                self.play_started_at = None;
+                return Err(err);
+            }
+        }
+
         let play_result = if resume_ms > 0 {
-            self.engine.play_at(
+            self.engine.play_at_timeout(
                 std::path::PathBuf::from(&track.file_path),
                 resume_ms,
                 gain,
                 cue_range,
+                ack_timeout,
             )
         } else {
-            self.engine
-                .play(std::path::PathBuf::from(&track.file_path), gain, cue_range, sacd_idx)
+            self.engine.play_timeout(
+                std::path::PathBuf::from(&track.file_path),
+                gain,
+                cue_range,
+                sacd_idx,
+                ack_timeout,
+            )
         };
         match play_result {
             Ok(_) => {
@@ -898,25 +1106,17 @@ impl PlayerHandle {
                 // 时长兜底：曲库中时长为 0（lofty 无法解析的旧数据）时用 ffprobe 探测，
                 // 否则进度条不推进、自动连播失效
                 if self.snapshot.duration_ms == 0 {
-                    // 先用 loptr 探测；失败（APE / DTS / DSD 等 symphonia 不支持的
-                    // 容器）再回退到 ffmpeg 进程内探测，避免进度条恒为 0 不动
-                    let mut probed: Option<u64> = super::engine::probe_duration(
-                        std::path::Path::new(&track.file_path),
-                    )
-                    .map(|s| (s * 1000.0) as u64);
-                    #[cfg(all(target_os = "android", feature = "ffmpeg-decode"))]
-                    if probed.is_none() {
-                        probed = crate::player::ffmpeg_decoder::FfmpegSource::probe_duration(
-                            std::path::Path::new(&track.file_path),
-                        );
-                    }
-                    if let Some(d) = probed {
+                    // 网络路径跳过 ffmpeg 探测（UNC 的 file 协议无 stimeout，掉线时
+                    // 会无界阻塞并持锁冻结界面），时长信任曲库元数据。
+                    if let Some(d) = probe_duration_for_playback(std::path::Path::new(&track.file_path)) {
                         self.snapshot.duration_ms = d;
                     }
                 }
                 self.position_offset_ms = resume_ms;
                 self.snapshot.position_ms = resume_ms;
                 self.play_started_at = Some(Instant::now());
+                self.last_sink_poll_at = None;
+                self.last_sink_ended = false;
                 self.is_paused = false;
                 // ReplayGain 兜底：曲目无内嵌/已算增益时，后台用 ffmpeg ebur128
                 // 分析响度并写回曲库（本次播放仍按 1.0 增益；此后播放即生效）
@@ -939,23 +1139,60 @@ impl PlayerHandle {
                 }
             }
             Err(e) => {
+                crate::player::trace::log(format!(
+                    "[play] engine 播放失败: {} (id={} resume_ms={resume_ms}) err={e}",
+                    track.file_path, track.id
+                ));
                 // 回收半初始化的播放链路，避免残留 sink 影响下一次尝试
                 let _ = self.engine.stop();
-                self.snapshot.status = PlaybackStatus::Error;
-                self.snapshot.error = Some(e.to_string());
-                // 错误码随快照下发：前端据此判断是否弹出「安装解码组件」引导
-                // （如 DEPENDENCY_MISSING），而不是靠文案匹配。
-                self.snapshot.error_code = Some(e.code().to_string());
-                self.play_started_at = None;
-                self.is_paused = true;
-                if !quiet {
-                    emit(
-                        app,
-                        PlaybackEvent::Error {
-                            message: e.to_string(),
-                            track_id: Some(track.id.clone()),
-                        },
+
+                // ——— 网络路径 engine 失败 → 静默跳过 ———
+                // preflight 刚通过但 engine 内部 File::open / 解码仍失败，
+                // 说明共享在 preflight 之后瞬间掉线（少见但可能）。此时把
+                // 错误转为 NetworkUnreachable 并拉黑，后续曲目零等待跳过。
+                // 对网络路径不 emit Error 事件，避免打扰用户。
+                let is_net = crate::player::net_guard::is_network_path(&track.file_path);
+                let e = if is_net {
+                    crate::player::net_guard::blacklist(
+                        &track.file_path,
+                        &format!("engine 播放失败：{}", e),
                     );
+                    let net_err = crate::error::AppError::NetworkUnreachable(
+                        "网络共享不可达（engine 打开失败）".to_string(),
+                    );
+                    crate::player::trace::log(format!(
+                        "[play] engine 打开网络路径失败，已拉黑: {} (id={})",
+                        track.file_path, track.id
+                    ));
+                    net_err
+                } else {
+                    e
+                };
+
+                self.play_started_at = None;
+                if is_net {
+                    // 网络共享打开失败：静默跳过，不写 Error 态 / error / error_code、
+                    // 不 emit。play_or_skip 会立即尝试下一首，全部失败时静默停播。
+                    crate::player::trace::log(format!(
+                        "[play] 网络路径引擎失败，静默跳过: {} (id={})",
+                        track.file_path, track.id
+                    ));
+                } else {
+                    // 本地曲目错误按既有错误态播报；错误码随快照下发，前端据此
+                    // 判断是否弹出「安装解码组件」引导（如 DEPENDENCY_MISSING）。
+                    self.snapshot.status = PlaybackStatus::Error;
+                    self.snapshot.error = Some(e.to_string());
+                    self.snapshot.error_code = Some(e.code().to_string());
+                    self.is_paused = true;
+                    if !quiet {
+                        emit(
+                            app,
+                            PlaybackEvent::Error {
+                                message: e.to_string(),
+                                track_id: Some(track.id.clone()),
+                            },
+                        );
+                    }
                 }
                 return Err(e);
             }
@@ -974,11 +1211,9 @@ impl PlayerHandle {
         // 切歌前记录上一曲位置（与原生播放路径同规则）
         self.note_prev_position_before_switch(&track.id);
         if let Some(ctx) = context {
-            self.index = ctx
-                .track_ids
-                .iter()
-                .position(|id| id == &track.id)
-                .unwrap_or(0);
+            self.index = ctx.resolve_start_index(&track.id);
+            let mut ctx = ctx;
+            ctx.start_index = None;
             self.context = Some(ctx);
             // 队列（上下文）既定：按模式同步洗牌排列（随机模式以当前曲目为起点重建）
             self.sync_shuffle_after_context_change();
@@ -990,6 +1225,7 @@ impl PlayerHandle {
                 track_ids: ids,
                 remote_only: Vec::new(),
                 played: Vec::new(),
+                start_index: None,
             });
             self.index = self
                 .context
@@ -1021,8 +1257,9 @@ impl PlayerHandle {
         self.snapshot.error = None;
         self.needs_engine_load = false;
         // 时长探测：供 UI 先行展示（前端兜底接管后会以 loadedmetadata 真值覆盖）
-        if let Some(secs) = super::engine::probe_duration(std::path::Path::new(&track.file_path)) {
-            self.snapshot.duration_ms = (secs * 1000.0) as u64;
+        // 网络路径跳过无界 ffmpeg open，时长信任曲库元数据。
+        if let Some(ms) = probe_duration_for_playback(std::path::Path::new(&track.file_path)) {
+            self.snapshot.duration_ms = ms;
         }
         emit(
             app,
@@ -1040,7 +1277,8 @@ impl PlayerHandle {
         self.save_state();
     }
 
-    /// 播放；失败时自动按队列顺序跳过无法播放的曲目（忽略单曲循环/随机模式）。
+    /// 播放；失败时自动跳过无法播放的曲目。
+    /// 顺序模式按物理队列向后找；随机模式沿当前 shuffle 排列向后找（不再回绕到队首）。
     /// 最多尝试 MAX_AUTO_SKIP 首，全部失败时只播报一次最终错误。
     /// `resume_memory=false`（自动连播）时不读取按曲目续播记忆。
     fn play_or_skip(
@@ -1049,6 +1287,8 @@ impl PlayerHandle {
         context: Option<PlayContext>,
         app: &AppHandle,
         resume_memory: bool,
+        ack_timeout: Duration,
+        retry_budget: Duration,
     ) -> AppResult<()> {
         // 兜底解码曲目：不进原生引擎（必败触发 skip 会错误跳曲），
         // 占位同步状态后交由前端 compat 层接管（含自动连播路径）
@@ -1062,10 +1302,35 @@ impl PlayerHandle {
         #[allow(unused_assignments)]
         let mut last_err: Option<AppError> = None;
         let mut skipped = 0usize;
+        // 重试链总时间预算：即使逐首短超时，也要给整条链设硬上限，
+        // 防止引擎卡死时累计持锁过长（持锁 tick 路径传 AUTOPLAY_RETRY_BUDGET）。
+        let deadline = Instant::now() + retry_budget;
 
         loop {
+            // 超时预算耗尽：停止重试，避免持锁 tick 长时间不返回。
+            if skipped > 0 && Instant::now() >= deadline {
+                crate::player::trace::log(format!(
+                    "[play_or_skip] 重试总预算 {:?}ms 耗尽，停止连播（已跳过 {skipped} 首）",
+                    retry_budget.as_millis()
+                ));
+                let _ = self.engine.stop();
+                self.play_started_at = None;
+                let message = last_err
+                    .as_ref()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "无法播放".to_string());
+                self.snapshot.status = PlaybackStatus::Error;
+                self.snapshot.error = Some(message.clone());
+                emit(app, PlaybackEvent::Error {
+                    message: format!("{message}（连续 {skipped} 首曲目无法播放，已停止）"),
+                    track_id: Some(current.id.clone()),
+                });
+                return Err(last_err.unwrap_or_else(|| {
+                    AppError::Player("没有可播放的曲目".to_string())
+                }));
+            }
             tried.insert(current.id.clone());
-            match self.play_once(&current, pending_ctx.take(), app, true, resume_memory) {
+            match self.play_once(&current, pending_ctx.take(), app, true, resume_memory, ack_timeout) {
                 Ok(()) => {
                     // 成功：统一播报最终曲目（跳过计数仅供内部调试，不刷控制台）
                     let _ = skipped;
@@ -1081,10 +1346,29 @@ impl PlayerHandle {
                     return Ok(());
                 }
                 Err(e) => {
-                    last_err = Some(e);
+                    // 网络路径不可达 → 静默跳过，不向前端 emit Error 事件。
+                    // 用户不应被掉线的共享反复打扰；net_guard 已拉黑该共享，
+                    // 后续同一共享的曲目零等待跳过。只有非网络错误才记录
+                    // last_err 并在候选耗尽时播报。
+                    let is_silent_skip = matches!(
+                        &e,
+                        crate::error::AppError::NetworkUnreachable(_)
+                    );
+                    if !is_silent_skip {
+                        last_err = Some(e);
+                    } else {
+                        crate::player::trace::log(format!(
+                            "[play_or_skip] 网络路径不可达，静默跳过: {} (id={})",
+                            current.file_path, current.id
+                        ));
+                        last_err = Some(e); // 仍赋值，候选耗尽时据此判断是否静默停播
+                    }
                     skipped += 1;
                     match self.next_skippable_id(&tried, skipped) {
-                        Some(next_id) => {
+                        Some((next_idx, next_id)) => {
+                            // 跳过的曲目成为新的当前位置：否则下一次 next_index()
+                            // 仍从失败的旧位置计算，随机模式下会回绕到队首/重播旧曲。
+                            self.index = next_idx;
                             // 队列引用了已从曲库移除的 id：不计入尝试配额（根本没解码），
                             // 直接跳过继续向后找，避免 MAX_AUTO_SKIP 被无效 id 耗尽
                             match self.track_map.get(&next_id).cloned() {
@@ -1096,22 +1380,40 @@ impl PlayerHandle {
                             }
                         }
                         None => {
-                            // 候选耗尽：错误态只播报一次
                             let message = last_err
                                 .as_ref()
                                 .map(|e| e.to_string())
                                 .unwrap_or_else(|| "无法播放".to_string());
-                            self.snapshot.status = PlaybackStatus::Error;
-                            self.snapshot.error = Some(message.clone());
-                            emit(
-                                app,
-                                PlaybackEvent::Error {
-                                    message: format!(
-                                        "{message}（连续 {skipped} 首曲目无法播放，已停止）"
-                                    ),
-                                    track_id: Some(current.id.clone()),
-                                },
-                            );
+                            let all_network = last_err.as_ref().is_some_and(|e| {
+                                matches!(e, crate::error::AppError::NetworkUnreachable(_))
+                            });
+                            if all_network {
+                                // 全部候选都是网络路径不可达（网络盘掉线）：
+                                // 完全静默停播——不进 Error 态、不写 error、不 emit。
+                                // 队列/track_map 原样保留，用户换个位置重新挂上网络盘后，
+                                // net_guard 黑名单到期 + 重试看门狗解除，这些曲目即恢复可播。
+                                let _ = self.engine.stop();
+                                self.play_started_at = None;
+                                self.snapshot.status = PlaybackStatus::Stopped;
+                                self.snapshot.error = None;
+                                emit(app, PlaybackEvent::Status { status: PlaybackStatus::Stopped });
+                                crate::player::trace::log(format!(
+                                    "[play_or_skip] 所有候选均为网络路径不可达，静默停播（跳过 {skipped} 首，队列已保留）"
+                                ));
+                            } else {
+                                // 非网络错误（解码器缺失 / 文件损坏）仍按既有错误态播报一次
+                                self.snapshot.status = PlaybackStatus::Error;
+                                self.snapshot.error = Some(message.clone());
+                                emit(
+                                    app,
+                                    PlaybackEvent::Error {
+                                        message: format!(
+                                            "{message}（连续 {skipped} 首曲目无法播放，已停止）"
+                                        ),
+                                        track_id: Some(current.id.clone()),
+                                    },
+                                );
+                            }
                             return Err(last_err.unwrap_or_else(|| {
                                 AppError::Player("没有可播放的曲目".to_string())
                             }));
@@ -1199,38 +1501,68 @@ impl PlayerHandle {
             .ok_or_else(|| AppError::Player(format!("曲目不存在: {}", track_id)))?;
         // context 已由 apply_pending_restore 恢复，传 None 沿用；
         // 目标即当前断点曲目（同曲重播规则下从头尝试，不读续播记忆）
-        self.play_or_skip(&track, None, app, true)
+        self.play_or_skip(&track, None, app, true, Duration::from_secs(20), Duration::from_secs(60))
     }
 
-    /// 自动跳过专用：始终按队列顺序向后取未尝试过的下一首索引
+    /// 自动跳过专用：取未尝试过的下一首（返回物理下标 + id）。
+    ///
+    /// 随机模式沿当前 shuffle 排列推进，顺序/全部循环按物理队列推进；
+    ///  any bad id 由 tried 集合排除，避免死循环与重复失败。
     fn next_skippable_id(
-        &self,
+        &mut self,
         tried: &HashSet<String>,
         skipped: usize,
-    ) -> Option<String> {
+    ) -> Option<(usize, String)> {
         if skipped >= MAX_AUTO_SKIP {
             return None;
         }
-        let ctx = self.context.as_ref()?;
-        let n = ctx.track_ids.len();
+        let (track_ids, shuffle, current) = {
+            let ctx = self.context.as_ref()?;
+            (
+                ctx.track_ids.clone(),
+                matches!(self.snapshot.mode, PlayMode::Shuffle) && ctx.track_ids.len() > 1,
+                self.index,
+            )
+        };
+        let n = track_ids.len();
         if n == 0 {
             return None;
         }
-        for step in 1..=n {
-            let idx = (self.index + step) % n;
-            let id = ctx.track_ids.get(idx)?;
-            if !tried.contains(id) {
-                return Some(id.clone());
-            }
-        }
-        None
+        let order = if shuffle {
+            self.ensure_shuffle_order(n);
+            self.shuffle_order.clone()
+        } else {
+            Vec::new()
+        };
+        let idx = next_skippable_index(shuffle, current, n, &order, |i| {
+            track_ids.get(i).map_or(true, |id| {
+                tried.contains(id) || self.id_is_unavailable(id)
+            })
+        })?;
+        Some((idx, track_ids[idx].clone()))
     }
 
     /// 音频输出设备变化后重建输出流并从当前位置恢复（Android 耳机 / 蓝牙切换）。
     /// 不改状态机状态，也不发事件：进度条与 UI 保持连续。
     pub fn reopen_output(&mut self) -> AppResult<()> {
         let position = self.current_position();
-        self.engine.reopen_stream(position)
+        // reopen_stream 会 halt 预加载的 next sink 并清 next_path；若不同步清
+        // handle 侧标记，曲末 swap_to_next 仍以为已有预加载 → 必失败（虽有回退，
+        // 但每次设备切换都走慢路径）。清掉后下一 tick 会重新预加载。
+        self.preloaded_track_id = None;
+        self.preload_attempted = None;
+        crate::player::trace::log(format!(
+            "[handle] reopen_output 开始 pos={}ms path={:?} status={:?}",
+            position,
+            self.snapshot.track_id,
+            self.snapshot.status
+        ));
+        let r = self.engine.reopen_stream(position);
+        match &r {
+            Ok(()) => crate::player::trace::log("[handle] reopen_output 成功"),
+            Err(e) => crate::player::trace::log(format!("[handle] reopen_output 失败: {e}")),
+        }
+        r
     }
 
     /// 切换输出设备（桌面用户选择）。返回实际生效的设备名。
@@ -1248,6 +1580,11 @@ impl PlayerHandle {
         // 不能像共享端那样提前一个淡出时长换曲，否则每首都会丢掉末尾一段）。
         self.output_mode = mode;
         self.engine.set_output_mode(mode, position)
+    }
+
+    /// 下发 DSD 输出模式；DoP 从下一条 DSD 起播生效，不打断当前播放。
+    pub fn set_dsd_mode(&mut self, mode: crate::player::DsdMode) {
+        self.engine.set_dsd_mode(mode);
     }
 
     pub fn pause(&mut self, app: &AppHandle) -> AppResult<()> {
@@ -1297,6 +1634,8 @@ impl PlayerHandle {
             self.engine.resume()?;
         }
         self.play_started_at = Some(Instant::now());
+                self.last_sink_poll_at = None;
+                self.last_sink_ended = false;
         self.is_paused = false;
         self.snapshot.status = PlaybackStatus::Playing;
         emit(app, PlaybackEvent::Status { status: PlaybackStatus::Playing });
@@ -1365,6 +1704,8 @@ impl PlayerHandle {
         self.position_offset_ms = position_ms;
         if !self.is_paused {
             self.play_started_at = Some(Instant::now());
+                self.last_sink_poll_at = None;
+                self.last_sink_ended = false;
         }
         self.snapshot.position_ms = position_ms;
         self.save_state();
@@ -1529,17 +1870,26 @@ impl PlayerHandle {
     /// 取曲目的 ReplayGain 数据：专辑模式优先用专辑级增益（整专辑不忽大忽小），
     /// 缺失则回退单曲级。标签/已算增益都持久化在曲库，两者齐备才下发。
     fn replaygain_of(&self, track: &Track) -> Option<(f32, f32)> {
+        // 专辑模式优先用专辑级增益（整专辑不忽大忽小），缺失则回退单曲级。
+        // 峰值标签缺失不再让整首曲目放弃归一化：用保守峰值补齐即可，
+        // 实际削波保护由 LoudnessGainSource 的逐样本限幅负责。
         if REPLAYGAIN_ALBUM_MODE.load(Ordering::Relaxed) {
-            if let (Some(db), Some(peak)) =
-                (track.replaygain_album_db, track.replaygain_album_peak)
-            {
-                return Some((db, peak));
+            if let Some(db) = track.replaygain_album_db {
+                return Some((
+                    db,
+                    track
+                        .replaygain_album_peak
+                        .unwrap_or(DEFAULT_REPLAYGAIN_PEAK),
+                ));
             }
         }
-        match (track.replaygain_db, track.replaygain_peak) {
-            (Some(db), Some(peak)) => Some((db, peak)),
-            _ => None,
+        if let Some(db) = track.replaygain_db {
+            return Some((db, track.replaygain_peak.unwrap_or(DEFAULT_REPLAYGAIN_PEAK)));
         }
+        // 既无内嵌标签、也无分析结果 → 用曲库已分析曲目的增益中位数兜底
+        // （曲库无任何数据时为 0dB，等价于不调整）。分析写回后 track.replaygain_db
+        // 有值，下次播放自然走上面的真实值分支，兜底只是冷启动期的过渡。
+        Some((loudness_fallback_db(), DEFAULT_REPLAYGAIN_PEAK))
     }
 
     /// 无标签曲目后台分析响度并写回曲库（仅开关开启时执行；写库+内存缓存双更新，
@@ -1599,12 +1949,12 @@ impl PlayerHandle {
             if let Some(state) = app.try_state::<crate::AppState>() {
                 if let Ok(mut library) = state.library.lock() {
                     let _ = library.update_replaygain(&track_id, Some(gain_db), Some(peak));
+                    // 曲库中位数随分析写回而变化：同步刷新兜底增益，
+                    // 让后续「无数据曲目」的临时增益越来越贴近真实分布。
+                    refresh_loudness_fallback(&library);
                 }
                 if let Ok(mut player) = state.player.lock() {
-                    if let Some(t) = player.track_map.get_mut(&track_id) {
-                        t.replaygain_db = Some(gain_db);
-                        t.replaygain_peak = Some(peak);
-                    }
+                    player.update_track_replaygain(&track_id, gain_db, peak);
                 }
             }
         });
@@ -1615,6 +1965,31 @@ impl PlayerHandle {
         if self.snapshot.status == PlaybackStatus::Playing {
             let pos = self.current_position();
             self.snapshot.position_ms = pos;
+            // Android：输出流停摆自愈（见 engine::ENGINE_STREAM_STALLED）。
+            // Oboe/AAudio 流断开后 cpal/rodio 不会重建，所有曲目都会"进度照走但无声"。
+            // 引擎线程检测到音频回调停摆后置位，这里按当前位置重建整条输出链路。
+            // （该原子量仅在 Android 分支被置位，其它平台恒为 false。）
+            if self.engine.is_stream_stalled() {
+                let due = self
+                    .last_stream_recover
+                    .map(|t| t.elapsed().as_millis() >= 3000)
+                    .unwrap_or(true);
+                if due {
+                    self.last_stream_recover = Some(Instant::now());
+                    let recover_pos = self.current_position();
+                    self.preloaded_track_id = None;
+                    self.preload_attempted = None;
+                    crate::player::trace::log(format!(
+                        "[tick] 检测到音频输出流停摆，重建输出链路 pos={recover_pos}ms"
+                    ));
+                    match self.engine.reopen_stream(recover_pos) {
+                        Ok(()) => crate::player::trace::log("[tick] 输出链路重建成功"),
+                        Err(e) => {
+                            crate::player::trace::log(format!("[tick] 输出链路重建失败: {e}"))
+                        }
+                    }
+                }
+            }
             // 位置每次 tick 都更新（换曲判定需要精确值），只在节流窗口到期时广播。
             // 前台 4Hz 保证进度条平滑；后台 / 失焦降到 1Hz，避免持续唤醒 WebView / 车机。
             let throttled = APP_BACKGROUNDED.load(Ordering::Relaxed)
@@ -1701,14 +2076,49 @@ impl PlayerHandle {
             } else {
                 0
             };
+            // 时长兜底：dur=0（probe 失败）时用曲库元数据时长（track.duration * 1000，
+            // lofty / symphonia 在扫描时已解析过），防止 Android 连播断点。
+            let fallback_dur_ms = self.track_map.get(
+                self.snapshot.track_id.as_deref().unwrap_or(""),
+            ).map(|t| (t.duration * 1000.0) as u64).unwrap_or(0);
+            let effective_dur = if dur > 0 { dur } else { fallback_dur_ms };
+            // 曲末硬上限兜底（Android AAudio 的 sink.empty() 可能永不排空）：
+            // 用倍速折算后的播放位置 pos 与「有效时长 + 30s 安全边界」比较。
+            // 不能用墙钟时长 —— play_started_at 会被 seek / resume / 倍速切换
+            // 重置，且 0.5x 时墙钟恒为音频位置的 2 倍（旧口径必然提前误切），
+            // 2x 时又迟迟不切。pos 已含 position_offset_ms + 墙钟×倍速
+            // （见 current_position），seek 后从新偏移继续累加，口径自然正确。
+            // 最终兜底：起播后墙钟超过 15 分钟仍未切换即强制判曲末，避免时长
+            // 未知（dur=0 且曲库时长=0 且探测失败）时三个条件全灭、永不切歌。
+            let wall_cap_reached = self
+                .play_started_at
+                .map(|t| t.elapsed().as_millis() >= WALL_CLOCK_END_CAP_MS)
+                .unwrap_or(false);
+            let hard_deadline_reached =
+                hard_deadline_reached(pos, effective_dur) || wall_cap_reached;
+
             let reached_duration = dur > 0 && pos >= dur.saturating_sub(crossfade_ms);
             // 兜底：时长未知（0）或解码器中途退出（如 ffmpeg 缺失/秒退）时，
             // sink 已排空即视为结束。600ms 宽限避免起流瞬间误判。
+            // 探询走引擎命令通道（同步回执），每 50ms 持锁调用会放大压力：
+            // 节流到每 SINK_ENDED_POLL_INTERVAL_MS 一次，结果缓存复用。
+            // 引擎忙到回执超时（is_current_ended 内部短超时）时返回 false，
+            // 本轮不误判、下一轮重试；曲末还有硬上限兜底，不会无限拖延。
             let grace_passed = self
                 .play_started_at
                 .map(|t| t.elapsed().as_millis() > 600)
                 .unwrap_or(false);
-            let sink_drained = grace_passed && self.engine.is_current_ended();
+            let poll_due = self
+                .last_sink_poll_at
+                .map(|t| t.elapsed().as_millis() >= SINK_ENDED_POLL_INTERVAL_MS)
+                .unwrap_or(true);
+            let sink_drained = if grace_passed && poll_due {
+                self.last_sink_poll_at = Some(Instant::now());
+                self.last_sink_ended = self.engine.is_current_ended();
+                self.last_sink_ended
+            } else {
+                self.last_sink_ended
+            };
 
             // 刚拖动过进度：独占输出 seek 会重建解码源（并重新打开独占客户端），
             // 起播瞬间位置推算与排空判定都不可信，1.5s 内不触发换曲。
@@ -1720,31 +2130,44 @@ impl PlayerHandle {
             if seek_grace {
                 // 保持当前曲目，等待新链路真正出声
             } else if reached_duration {
-                // 正常播完
+                // 正常播完（时长已知 + 墙钟追上 dur）
+                crate::player::trace::log(format!(
+                    "[tick] reached_duration：pos={}ms dur={}ms crossfade={}ms preloaded={}",
+                    pos,
+                    dur,
+                    crossfade_ms,
+                    self.preloaded_track_id.is_some()
+                ));
+                self.abrupt_end_streak = 0;
+                self.on_track_ended(app);
+            } else if hard_deadline_reached {
+                // 墙钟硬上限兜底：dur=0 或 sink.empty() 在 Android AAudio 上失效时
+                // 播到 fallback_dur + 30s 强制触发。计为正常播完（非 abrupt）。
+                crate::player::trace::log(format!(
+                    "[tick] 曲末硬上限触发：pos={}ms effective_dur={}ms dur={} sink_drained={}",
+                    pos, effective_dur, dur, sink_drained,
+                ));
                 self.abrupt_end_streak = 0;
                 self.on_track_ended(app);
             } else if sink_drained {
-                // 提前排空：解码器缺失/文件损坏的典型表现。连续多首即停止，
-                // 避免整张专辑被无声快速跳过
+                // 提前排空：解码器缺失/文件损坏，也可能是 Android AAudio 上
+                // sink.empty() 提前/频繁为 true（预加载的暂停 sink、解码秒退）。
+                // 旧逻辑连续 8 首即把 status 置 Error 永久关闭自动连播，误判时
+                // 表现为"播完几首后彻底不动"。这里降级为仅记录一次诊断并继续
+                // 推进下一首——on_track_ended 会真正前移 index，不会原地打转。
+                crate::player::trace::log(format!(
+                    "[tick] sink_drained：pos={}ms dur={}ms effective_dur={}ms",
+                    pos, dur, effective_dur
+                ));
                 self.abrupt_end_streak += 1;
                 if self.abrupt_end_streak >= ABRUPT_END_LIMIT {
-                    let _ = self.engine.stop();
-                    self.play_started_at = None;
-                    self.snapshot.status = PlaybackStatus::Error;
-                    let message = format!(
-                        "连续 {ABRUPT_END_LIMIT} 首曲目无法播放（解码器缺失或文件损坏），已停止自动连播"
-                    );
-                    self.snapshot.error = Some(message.clone());
-                    emit(
-                        app,
-                        PlaybackEvent::Error {
-                            message,
-                            track_id: self.snapshot.track_id.clone(),
-                        },
-                    );
-                } else {
-                    self.on_track_ended(app);
+                    crate::player::trace::log(format!(
+                        "[tick] 连续 {} 首疑似异常提前排空（pos={}ms），仅记录并继续自动连播",
+                        self.abrupt_end_streak, pos,
+                    ));
+                    self.abrupt_end_streak = 0;
                 }
+                self.on_track_ended(app);
             }
 
             // 稳定播放超过 5s 视为解码链路健康，清除异常计数
@@ -1756,6 +2179,10 @@ impl PlayerHandle {
 
     fn on_track_ended(&mut self, app: &AppHandle) {
         let track_id = self.snapshot.track_id.clone().unwrap_or_default();
+        crate::player::trace::log(format!(
+            "[track-end] 曲目结束 id={} preloaded={:?} crossfade={}ms gapless={}",
+            track_id, self.preloaded_track_id, self.crossfade_ms, self.gapless_active
+        ));
         // 自然播完收口：played_count +1。与主动跳过严格分开，不放在 next_index()
         // 里，否则预加载 peek_next_track_id() 会额外计数。
         self.record_playback_stat(app, &track_id, true);
@@ -1764,6 +2191,7 @@ impl PlayerHandle {
         // 睡眠定时器"播完当前曲目"已到期：停止而不连播
         if let Some(st) = &self.sleep_timer {
             if st.fired && st.wait_track_end {
+                crate::player::trace::log("[track-end] 睡眠定时器到期，停止连播");
                 self.sleep_timer = None;
                 let _ = self.engine.stop();
                 self.preloaded_track_id = None;
@@ -1780,6 +2208,7 @@ impl PlayerHandle {
         }
 
         // P2 无缝衔接：已预加载下一曲时直接接管（无 Loading 窗口、解码已在后台完成）
+        let mut preloaded_track: Option<Track> = None;
         if let Some(preloaded_id) = self.preloaded_track_id.take() {
             // 把 index 定位到预加载曲目（Order/RepeatAll 与 peek 一致；Shuffle 以预加载时选定的为准）
             if let Some(idx) = self
@@ -1789,29 +2218,38 @@ impl PlayerHandle {
             {
                 self.index = idx;
             }
+            preloaded_track = self.track_map.get(&preloaded_id).cloned();
             if let Some(track) = self.track_map.get(&preloaded_id).cloned() {
                 // 同专辑连续曲目走 gapless：引擎下一 tick 直接拉满增益，不产生淡变/静音段。
                 self.engine.set_gapless(self.gapless_active);
-                let swapped = self.engine.swap_to_next().is_ok();
-                if !swapped {
+                // 2s 有界超时：避免引擎卡住时把 player 锁（由 tick 线程持有）长期占用，
+                // 导致 UI 命令全部 PLAYER_BUSY / 界面无响应。失败已有回退普通播放路径。
+                let swap_result = self.engine.swap_to_next_timeout(Duration::from_secs(2));
+                if let Err(e) = &swap_result {
+                    crate::player::trace::log(format!(
+                        "[track-end] swap_to_next 失败，回退普通播放: id={preloaded_id} err={e}"
+                    ));
                     // 接管失败时不能残留 gapless 标记污染下一次手动切歌
                     self.engine.set_gapless(false);
                 }
-                if swapped {
+                if swap_result.is_ok() {
+                    crate::player::trace::log(format!(
+                        "[track-end] swap_to_next 成功: id={preloaded_id}"
+                    ));
                     // 接管成功：直接进入 playing（跳过 Loading，避免切歌闪烁）
                     self.snapshot.status = PlaybackStatus::Playing;
                     self.snapshot.track_id = Some(track.id.clone());
                     self.snapshot.position_ms = 0;
                     self.snapshot.duration_ms = (track.duration * 1000.0) as u64;
                     if self.snapshot.duration_ms == 0 {
-                        if let Some(secs) =
-                            super::engine::probe_duration(std::path::Path::new(&track.file_path))
-                        {
-                            self.snapshot.duration_ms = (secs * 1000.0) as u64;
+                        if let Some(ms) = probe_duration_for_playback(std::path::Path::new(&track.file_path)) {
+                            self.snapshot.duration_ms = ms;
                         }
                     }
                     self.position_offset_ms = 0;
                     self.play_started_at = Some(Instant::now());
+                    self.last_sink_poll_at = None;
+                    self.last_sink_ended = false;
                     self.is_paused = false;
                     self.snapshot.error = None;
                     self.needs_engine_load = false;
@@ -1830,14 +2268,56 @@ impl PlayerHandle {
             }
             // 接管失败或曲目已不存在：清空尝试记录，回退普通播放路径
             self.preload_attempted = None;
+            // 接管失败时 index 已校正到预加载曲目 —— 若再走 next_track_id()
+            // 会整首跳过（表现为连续播放时无故漏一首）。直接用普通路径
+            // 播放预加载曲目本身；曲目已不存在才走 next_track_id 兜底。
+            if let Some(track) = preloaded_track {
+                crate::player::trace::log(format!(
+                    "[track-end] 预加载接管不可用，普通播放预加载曲目: {} ({})",
+                    track.id, track.file_path
+                ));
+                if let Err(e) = self.play_or_skip(
+                    &track, None, app, false, AUTOPLAY_ACK_TIMEOUT, AUTOPLAY_RETRY_BUDGET,
+                ) {
+                    crate::player::trace::log(format!(
+                        "[track-end] 普通播放预加载曲目失败: {} err={e}",
+                        track.id
+                    ));
+                }
+                return;
+            }
         }
 
         if let Some(next_id) = self.next_track_id() {
             if let Some(track) = self.track_map.get(&next_id).cloned() {
-                // 自动连播：不读取续播记忆，一律从头播放
-                let _ = self.play_or_skip(&track, None, app, false);
+                crate::player::trace::log(format!(
+                    "[track-end] 无预加载，普通连播下一首: {} ({})",
+                    track.id, track.file_path
+                ));
+                // 自动连播：不读取续播记忆，一律从头播放。
+                // 持 player 锁的 tick 线程执行，用短超时 + 总预算，防止引擎卡死时
+                // 「20s × 20 首 = 400s 持锁」令 UI 全卡（playback.log 实测持锁 300s+）。
+                if let Err(e) = self.play_or_skip(
+                    &track, None, app, false, AUTOPLAY_ACK_TIMEOUT, AUTOPLAY_RETRY_BUDGET,
+                ) {
+                    crate::player::trace::log(format!(
+                        "[track-end] 普通连播失败: {} err={e}",
+                        track.id
+                    ));
+                }
+            } else {
+                crate::player::trace::log(format!(
+                    "[track-end] 下一首 {next_id} 不在 track_map，停止"
+                ));
+                let _ = self.engine.stop();
+                self.snapshot.status = PlaybackStatus::Stopped;
+                self.position_offset_ms = 0;
+                self.play_started_at = None;
+                self.is_paused = false;
+                emit(app, PlaybackEvent::Status { status: PlaybackStatus::Stopped });
             }
         } else {
+            crate::player::trace::log("[track-end] 队列无下一首，停止");
             let _ = self.engine.stop();
             self.snapshot.status = PlaybackStatus::Stopped;
             self.position_offset_ms = 0;
@@ -1851,64 +2331,259 @@ impl PlayerHandle {
     /// 预加载是内部优化（无缝衔接），不向前端推送任何事件。
     /// preload_attempted 记录最近一次尝试（含失败），避免时钟重复尝试同一曲目。
     fn maybe_preload_next(&mut self) {
-        let Some(next_id) = self.peek_next_track_id() else {
-            return;
-        };
-        if self.preload_attempted.as_deref() == Some(next_id.as_str()) {
+        // RepeatOne 要重播本曲，预加载别的曲只会污染语义（还白占解码资源）。
+        if self.snapshot.mode == PlayMode::RepeatOne {
             return;
         }
-        let Some(track) = self.track_map.get(&next_id).cloned() else {
-            self.preload_attempted = Some(next_id);
-            return;
+        // 用循环方式探测可播放的下一首：遇到坏曲（文件不存在/不可打开/预加载失败）
+        // 立即标记并继续下一首，直到找到候选或耗尽
+        // 每个 tick 只探测有限个候选：整段逻辑在持有 player 锁的进度时钟线程上
+        // 执行，而 path.exists() 对 \\NAS\... 走的是真实 SMB stat——共享掉线时单次
+        // 可达数十秒。若不设上限，一整队列坏曲会在**一次 tick 内**持续持锁，所有
+        // UI 命令（snapshot/play/seek）在 spawn_blocking 里排队 → 界面"未响应"。
+        // 下一 tick 会接着探测被标记的坏曲之后的候选，因此限制深度不影响最终跳过。
+        let total = self
+            .context
+            .as_ref()
+            .map(|c| c.track_ids.len())
+            .unwrap_or(5);
+        let budget = preload_probe_budget(total);
+        let mut probed = 0;
+        // next_index 只在循环外调用一次：它带轮末重洗牌副作用（2433-2434 口径，
+        // 见 next_index Shuffle 分支），每次探测都调会污染洗牌序并可能
+        // 选到刚播完的曲目当下一曲。候选序列的起点固定为本次调用时的
+        // next_index，具体 id 由 peek 沿该序列扫描得到。
+        let start_idx = match self.next_index() {
+            Some(idx) => idx,
+            None => return,
         };
-        if track.file_path.is_empty() {
-            self.preload_attempted = Some(next_id);
-            return;
+        while probed < budget {
+            probed += 1;
+            let Some(next_id) = self.peek_next_track_id(Some(start_idx)) else {
+                return;
+            };
+            if self.preload_attempted.as_deref() == Some(next_id.as_str()) {
+                return; // 当前候选已尝试过，等下次 tick 再试
+            }
+            let Some(track) = self.track_map.get(&next_id).cloned() else {
+                self.preload_attempted = Some(next_id.clone());
+                self.mark_preload_failed(&next_id);
+                continue; // track_map 里没有也标记坏曲，继续找
+            };
+            if track.file_path.is_empty() {
+                self.preload_attempted = Some(next_id.clone());
+                self.mark_preload_failed(&next_id);
+                continue;
+            }
+            // 兜底解码曲目不进原生预加载链路（解码必败，且 swap_to_next 可能误接管）
+            if self.track_needs_compat(&next_id) {
+                self.preload_attempted = Some(next_id);
+                return; // compat 曲目交给前端，不标记坏
+            }
+
+            // ——— 第一级：快速可达性检查 ———
+            // 网络路径走 net_guard::preflight：带硬超时的 TCP 连通性探测（而非
+            //  SMB stat），断网时最多等一个 TCP 超时（~700ms），绝不卡在
+            // `path.exists()` 的 SMB 系统调用上。失败即拉黑，后续曲目零等待跳过。
+            // 本地路径继续用 path.exists()（磁盘 stat 零成本）。
+            let path = std::path::Path::new(&track.file_path);
+            let is_net = crate::player::net_guard::is_network_path(&track.file_path);
+            let stage = std::time::Instant::now();
+            let exists = if is_net {
+                // preflight 内部：黑名单快速返回 / tcp_probe 带超时 / 失败即拉黑
+                crate::player::net_guard::preflight(&track.file_path).is_ok()
+            } else {
+                path.exists()
+            };
+            let exists_ms = stage.elapsed().as_millis();
+            if exists_ms >= 500 {
+                crate::player::trace::log(format!(
+                    "[preload] 可达性检查耗时 {exists_ms}ms（持 player 锁，疑似 NAS 卡顿）: {}",
+                    track.file_path
+                ));
+            }
+            if !exists {
+                self.preload_attempted = Some(next_id.clone());
+                // 网络共享不可达是**暂时**状态（net_guard 黑名单有 TTL + 60s 重试
+                // 看门狗），不能像坏文件那样永久写进 preload_failed_ids——否则用户
+                // 换个位置重新挂上盘后，这些曲目仍被当成坏曲永久跳过。暂时性失败
+                // 只由黑名单门控，恢复后下一轮 tick 自然重新尝试。
+                // 本地文件不存在才是永久性坏曲，写入集合。
+                if !is_net {
+                    self.mark_preload_failed(&next_id);
+                }
+                crate::player::trace::log(format!(
+                    "[preload] 跳过不存在/不可达的文件{}: {} (id={})",
+                    if is_net {
+                        "（网络共享不可达，暂不标记坏曲）"
+                    } else {
+                        ""
+                    },
+                    track.file_path,
+                    next_id
+                ));
+                continue;
+            }
+
+            // ——— 第二级：轻量探测（时长 / 容器可打开）———
+            // 网络路径跳过 ffprobe：preflight 已确认主机可达，ffprobe 进程内
+            // `File::open` 仍会卡在 SMB 挂载点的首次 stat（Windows 上可达主机
+            // 但挂载点 stat 仍可阻塞数十秒）。预加载的时长探测只是 UI 先行展示，
+            // 播放阶段 engine 会自行探测并以 loadedmetadata 真值覆盖。
+            let probe_ok = if is_net {
+                // 网络路径信任 preflight 结果，跳过 ffprobe
+                true
+            } else {
+                // 持 player 锁的路径上绝不调用 ffmpeg probe_duration：它对本地 /
+                // SAF 镜像路径无有效超时（AVIO 的 stimeout 只对网络协议生效），
+                // 一次病态文件的 avformat open 能阻塞数分钟并冻结整个界面。
+                // path.exists() 已确认文件存在；容器能否真正打开交给下一级
+                // engine.preload 验证——它走独立引擎线程且有 1.5s 短超时，失败
+                // 会走既有 mark_preload_failed，不会误伤 duration 未知的曲目。
+                true
+            };
+            if !probe_ok {
+                self.preload_attempted = Some(next_id.clone());
+                self.mark_preload_failed(&next_id);
+                crate::player::trace::log(format!(
+                    "[preload] 容器探测失败，标记坏曲: {} (id={})",
+                    track.file_path, next_id
+                ));
+                continue;
+            }
+
+            // ——— 第三级：完整预加载（构建解码链路）———
+            self.preload_attempted = Some(next_id.clone());
+            let cue_range = if track.is_cue {
+                Some((track.cue_offset.unwrap_or(0.0), track.duration))
+            } else {
+                None
+            };
+            let sacd_idx = if track.is_sacd {
+                Some(track.sacd_track_index)
+            } else {
+                None
+            };
+            let stage = std::time::Instant::now();
+            let preload_result = self.engine.preload(
+                path.to_path_buf(),
+                self.replaygain_of(&track),
+                cue_range,
+                sacd_idx,
+            );
+            let preload_ms = stage.elapsed().as_millis();
+            if preload_ms >= 500 {
+                crate::player::trace::log(format!(
+                    "[preload] 链路预加载耗时 {preload_ms}ms（持 player 锁）: {}",
+                    track.file_path
+                ));
+            }
+            match preload_result {
+                Ok(()) => {
+                    self.preloaded_track_id = Some(next_id);
+                    // 预加载成功：清除之前可能的坏曲标记
+                    self.preload_failed_ids.remove(self.preloaded_track_id.as_deref().unwrap_or(""));
+                    return;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    // 预加载回执 1.5s 超时不代表解码失败：引擎侧可能仍在后台完成
+                    // 本次预加载（随后 play() 会命中 next_path 直接接管）。此前一律
+                    // mark_preload_failed + continue，会把健康曲目拉黑并在同一 tick 内
+                    // 叠加阻塞（每个候选再等 1.5s，全程持 player 锁 → 界面未响应）。
+                    if msg.contains("超时") {
+                        crate::player::trace::log(format!(
+                            "[preload] 引擎回执超时（{}ms），不标记坏曲、留待曲末 play 接管: {} (id={}): {msg}",
+                            preload_ms, track.file_path, next_id
+                        ));
+                        return;
+                    }
+                    self.mark_preload_failed(&next_id);
+                    crate::player::trace::log(format!(
+                        "[preload] 链路预加载失败（{}ms），标记坏曲: {} (id={}): {msg}",
+                        preload_ms, track.file_path, next_id
+                    ));
+                    continue; // 继续探测下一首
+                }
+            }
         }
-        // 兜底解码曲目不进原生预加载链路（解码必败，且 swap_to_next 可能误接管）
-        if self.track_needs_compat(&next_id) {
-            self.preload_attempted = Some(next_id);
-            return;
-        }
-        self.preload_attempted = Some(next_id.clone());
-        // 与 play 保持一致：CUE 分轨每轨都带 (起点, 时长) 区间（首轨起点为 0 也带时长），
-        // 使预加载/无缝衔接同样走 ffmpeg 输入 seek，避免 rodio try_seek 竞态导致从头播。
-        let cue_range = if track.is_cue {
-            Some((track.cue_offset.unwrap_or(0.0), track.duration))
-        } else {
-            None
-        };
-        let sacd_idx = if track.is_sacd {
-            Some(track.sacd_track_index)
-        } else {
-            None
-        };
-        match self.engine.preload(
-            std::path::PathBuf::from(&track.file_path),
-            self.replaygain_of(&track),
-            cue_range,
-            sacd_idx,
+        // 队列中所有候选均已尝试：曲末 on_track_ended 会自然遇到 None → 走 play_or_skip 兜底
+        crate::player::trace::log(format!(
+            "[preload] 已探测 {} 首候选，无可用预加载目标", probed
+        ));
+    }
+
+    /// 标记一首预加载失败曲目（记录失败时刻，供 TTL 判定用）。
+    fn mark_preload_failed(&mut self, id: &str) {
+        self.preload_failed_ids.insert(id.to_string(), Instant::now());
+    }
+
+    /// 曲目当前是否不可播：预加载失败标记仍在 TTL 内，或其网络共享正处于
+    /// 不可达黑名单期。
+    ///
+    /// 网络不可达是**暂时**状态，不能写进 `preload_failed_ids`（否则恢复后永不重播），
+    /// 改由 net_guard 黑名单动态判定：黑名单到期 + 重试看门狗解除后，曲目自动恢复
+    /// 候选资格。本地坏曲写入 preload_failed_ids，但同样有 TTL（见
+    /// PRELOAD_FAILED_TTL）：真坏曲到期后会被重新探测并重新拉黑，不会被
+    /// 每 tick 反复尝试；暂时性失败（SAF 授权延迟、临时 IO 抖动）到期自动恢复。
+    fn id_is_unavailable(&self, id: &str) -> bool {
+        if preload_failed_blocked(
+            self.preload_failed_ids.get(id).copied(),
+            Instant::now(),
+            PRELOAD_FAILED_TTL,
         ) {
-            Ok(()) => {
-                // 预加载成功即进入待命链路；不向前端推送事件——
-                // 预加载是内部优化，无需在界面上提示「正在准备下一首」
-                self.preloaded_track_id = Some(next_id);
-            }
-            Err(_) => {
-                // 预加载失败：切歌时走普通 play（play_or_skip 会处理跳过）。
-                // 预加载是内部优化，失败不影响播放，静默即可
-            }
+            return true;
         }
+        self.track_map.get(id).is_some_and(|t| {
+            crate::player::net_guard::is_network_path(&t.file_path)
+                && crate::player::net_guard::is_blacklisted(&t.file_path)
+        })
     }
 
     /// 取下一曲 id（不推进 index）。Shuffle 下预加载时随机选定，
     /// on_track_ended 以 preloaded_track_id 为准定位 index，保证两者一致。
-    /// 需 `&mut self`：Shuffle 模式会按需重建洗牌排列。
-    fn peek_next_track_id(&mut self) -> Option<String> {
-        let idx = self.next_index()?;
-        self.context
-            .as_ref()
-            .and_then(|c| c.track_ids.get(idx).cloned())
+    /// 需 `&mut self`：Shuffle 模式会按需重建洗牌排列（含轮末重洗牌副作用）。
+    ///
+    /// **自动跳过预加载标记为坏曲的曲目**：沿当前模式的播放序列向后找首个
+    /// 可用曲目（Order 停在队尾、RepeatAll 回绕、Shuffle 沿洗牌序；RepeatOne
+    /// 不在此路径——预加载只在正常连播时触发，RepeatOne 由 tick 对当前曲目
+    /// 重播处理）。扫描整段序列（每 tick 的实际探测深度仍受
+    /// preload_probe_budget 限制），坏曲标记只决定跳过、不消耗探测预算。
+    fn peek_next_track_id(&mut self, start_idx: Option<usize>) -> Option<String> {
+        let start_idx = start_idx?;
+        let (track_ids, shuffle) = {
+            let ctx = self.context.as_ref()?;
+            (ctx.track_ids.clone(), self.snapshot.mode == PlayMode::Shuffle)
+        };
+        let n = track_ids.len();
+        if n == 0 {
+            return None;
+        }
+        // 构造播放序列：当前模式下的物理序 / 洗牌序（与 next_index 同口径）。
+        let order: Vec<usize> = if shuffle && n > 1 {
+            self.ensure_shuffle_order(n);
+            self.shuffle_order.clone()
+        } else {
+            (0..n).collect()
+        };
+        let Some(start_pos) = order.iter().position(|&x| x == start_idx) else {
+            return None;
+        };
+        // 沿播放序列向后扫描（含回绕）首个可用曲目，不限跳过个数（整队列全坏
+        // 时返回 None 交上层停播）。注意 start_pos 可能映射到队尾之后：
+        // 顺序模式下 next_index=None 已在外层挡回；此处保留回绕口径与
+        // play_or_skip 的跳过语义一致。
+        for step in 1..=n {
+            let idx = order[(start_pos + step) % n];
+            if idx == self.index {
+                continue;
+            }
+            let id = &track_ids[idx];
+            if !self.id_is_unavailable(id) {
+                return Some(id.clone());
+            }
+        }
+        None
     }
 
     /// Fisher-Yates 洗牌 `0..n`，并把 `start` 旋到最前：
@@ -2193,7 +2868,9 @@ impl PlayerHandle {
                 }
             }
         }
-        self.play_once(track, None, app, false, false)
+        // 统一走 play_or_skip：手动下一曲/上一曲切到不可达网络曲目时，与批量播放、
+        // 顺序切换、自动续播一致地静默跳过，不把 NetworkUnreachable 冒泡成前端错误。
+        self.play_or_skip(track, None, app, false, Duration::from_secs(20), Duration::from_secs(60))
     }
 
     pub fn dispose(&mut self) -> AppResult<()> {
@@ -2224,10 +2901,16 @@ pub fn spawn_progress_clock(
         // 最近播放，异常退出后的回退点也最多落后 5 分钟。
         let mut last_snapshot = std::time::Instant::now();
         loop {
-            let playing = handle
-                .lock()
-                .map(|h| h.snapshot.status == PlaybackStatus::Playing)
-                .unwrap_or(false);
+            // 只读状态用 try_lock：拿不到就假定非播放（空闲档），本轮不做快照。
+            // 进度时钟绝不排队等锁——它一旦参与锁竞争，就会和持锁的 UI 命令互相
+            // 拖住，正是"任何操作都不行"的放大器。
+            let playing = match handle.try_lock() {
+                Ok(h) => h.snapshot.status == PlaybackStatus::Playing,
+                Err(TryLockError::Poisoned(p)) => {
+                    p.into_inner().snapshot.status == PlaybackStatus::Playing
+                }
+                Err(TryLockError::WouldBlock) => false,
+            };
             let interval = if playing {
                 ACTIVE_CLOCK_INTERVAL_MS
             } else {
@@ -2235,8 +2918,34 @@ pub fn spawn_progress_clock(
             };
             std::thread::sleep(std::time::Duration::from_millis(interval));
             {
-                if let Ok(mut h) = handle.lock() {
+                // 关键：时钟只用 try_lock。若 UI 命令（play/seek/切歌）正持锁，
+                // 直接跳过本 tick 而不是排队——这样即使某条 UI 命令本身较慢，
+                // 时钟也不会排在它后面把 player 锁越攒越长。上一版用阻塞 lock()
+                // 且 tick 内做 20s 引擎回执等待，曾把锁累积持有 7 分钟，界面全卡。
+                let mut h = match handle.try_lock() {
+                    Ok(h) => h,
+                    Err(TryLockError::Poisoned(p)) => p.into_inner(),
+                    Err(TryLockError::WouldBlock) => continue,
+                };
+                // 看门狗据此识别"谁在持锁"：tick 内仍含预加载探测 / 时长探测，
+                // 任一处卡住都会让所有 UI 命令停摆；超时上限见各子系统。
+                let _op = crate::player::trace::OpGuard::begin(
+                    "progress-clock.tick(预加载/时长探测)",
+                );
+                // tick 内 panic 若逃出会毒化 player 锁，令所有 UI 命令与后续 tick
+                // 永久失效。就地兜住并记录，保持锁与时钟干净。
+                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     h.tick(&app);
+                })) {
+                    let detail = p
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "<non-string panic>".to_string());
+                    crate::player::trace::log(format!(
+                        "progress-clock tick panicked: {}",
+                        detail
+                    ));
                 }
             }
             // 只在播放态做 5 分钟快照心跳：整夜待机时不再周期性唤醒 CPU 与闪存写盘。
@@ -2255,4 +2964,99 @@ pub fn spawn_progress_clock(
 
 fn emit(app: &AppHandle, event: PlaybackEvent) {
     let _ = app.emit("playback://event", &event);
+}
+
+/// 交接窗口的索引序列：从 `start` 之后线性取到 `n`，到尾即停，绝不回绕到开头。
+/// 回绕会把已播曲目重新塞进跨设备 upcoming，造成两设备间来回重播同一批。
+fn linear_window_indices(start: usize, n: usize) -> Vec<usize> {
+    if start.saturating_add(1) >= n {
+        Vec::new()
+    } else {
+        ((start + 1)..n).collect()
+    }
+}
+
+#[cfg(test)]
+mod sync_window_tests {
+    use super::{
+        hard_deadline_reached, linear_window_indices, preload_failed_blocked,
+        preload_probe_budget, HARD_END_GRACE_MS, PRELOAD_FAILED_TTL,
+        PRELOAD_MAX_PROBE_PER_TICK, WALL_CLOCK_END_CAP_MS,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn linear_window_never_wraps_to_beginning() {
+        // 当前在第 3 首（共 5 首）：只带后面的第 4、5 首，不回到第 1 首。
+        assert_eq!(linear_window_indices(2, 5), vec![3, 4]);
+        // 当前在最后一首：窗口为空，绝不回绕到开头重播。
+        assert!(linear_window_indices(4, 5).is_empty());
+        // 单曲队列：空窗口。
+        assert!(linear_window_indices(0, 1).is_empty());
+    }
+
+    #[test]
+    fn linear_window_at_start_takes_all_following() {
+        assert_eq!(linear_window_indices(0, 4), vec![1, 2, 3]);
+    }
+
+    /// 预加载每 tick 探测预算必须有上界：整队列坏曲不得在一次持锁 tick 内
+    /// 全部探测完（对掉线 NAS 的 path.exists 会累积成数十秒的界面卡死）。
+    #[test]
+    fn preload_budget_is_bounded_even_for_huge_queue() {
+        assert_eq!(preload_probe_budget(0), 1, "空队列也至少探测 1 次后退出");
+        assert_eq!(preload_probe_budget(3), 3, "小队列按实际长度");
+        assert_eq!(preload_probe_budget(5), 5);
+        assert_eq!(preload_probe_budget(5000), PRELOAD_MAX_PROBE_PER_TICK);
+        assert!(preload_probe_budget(usize::MAX) <= 5);
+    }
+
+    /// 预加载坏曲标记必须在 TTL 后失效（Android SAF 首访误判 / 临时 IO 抖动
+    /// 不能被整会话拉黑），TTL 内仍阻断候选。
+    #[test]
+    fn preload_failed_mark_expires_after_ttl() {
+        let start = Instant::now();
+        let ttl = Duration::from_millis(50);
+        assert!(!preload_failed_blocked(None, start, ttl), "无标记不阻断");
+        assert!(
+            preload_failed_blocked(Some(start), start + Duration::from_millis(10), ttl),
+            "TTL 内仍阻断"
+        );
+        assert!(
+            !preload_failed_blocked(Some(start), start + Duration::from_millis(60), ttl),
+            "TTL 后自动恢复候选资格"
+        );
+        assert!(!preload_failed_blocked(Some(start), start + PRELOAD_FAILED_TTL, PRELOAD_FAILED_TTL));
+        assert!(PRELOAD_FAILED_TTL >= Duration::from_secs(60));
+    }
+
+    /// 曲末硬上限必须用倍速折算后的播放位置：0.5x 时墙钟恒为音频位置的 2 倍，
+    /// 旧墙钟口径必然在中途误切；2x 时旧口径又迟迟不切。新口径下：音频位置
+    /// 未到「时长 + 30s」前不触发，到达即触发；时长未知（0）时永不误触发。
+    #[test]
+    fn hard_deadline_uses_position_not_wall_clock() {
+        let dur = 60_000;
+        assert!(!hard_deadline_reached(0, dur));
+        assert!(!hard_deadline_reached(dur - 1, dur));
+        // 音频只播到一半（0.5x 时墙钟已达 60s）——不得误切
+        assert!(!hard_deadline_reached(30_000, dur));
+        assert!(!hard_deadline_reached(dur + HARD_END_GRACE_MS - 1, dur));
+        assert!(hard_deadline_reached(dur + HARD_END_GRACE_MS, dur));
+        assert!(hard_deadline_reached(dur + HARD_END_GRACE_MS + 1, dur));
+        assert!(!hard_deadline_reached(u64::MAX, 0), "时长未知永不触发硬上限");
+    }
+
+    /// 墙钟兜底放在 tick 层，本函数对"时长未知"必须保持 false 原语义，
+    /// 否则探测失败/0.5x 时会在曲中途误切。真正的兜底是 tick 内的
+    /// WALL_CLOCK_END_CAP_MS（15 分钟）：足够长不误切正常曲，又能防止
+    /// dur=0 且曲库时长=0 且探测失败时三个结束条件全灭、永久不切歌。
+    #[test]
+    fn hard_deadline_stays_false_when_duration_unknown() {
+        assert!(!hard_deadline_reached(0, 0));
+        assert!(!hard_deadline_reached(HARD_END_GRACE_MS, 0));
+        assert!(!hard_deadline_reached(10 * 60 * 1000, 0));
+        assert!(!hard_deadline_reached(u64::MAX, 0));
+        assert_eq!(WALL_CLOCK_END_CAP_MS, 15 * 60 * 1000);
+        assert!(WALL_CLOCK_END_CAP_MS > u128::from(HARD_END_GRACE_MS));
+    }
 }

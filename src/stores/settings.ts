@@ -25,6 +25,9 @@ import { playerService } from '../services/player'
 import { libraryService } from '../services/library'
 import type { CrossfadeCurve, OnlineModuleConfig } from '../types'
 
+/** 设置页视图模式：simple=常规（隐藏低频高级项）/ advanced=高级（全部可见） */
+export type SettingsMode = 'simple' | 'advanced'
+
 /** 持久化结构（与 localStorage / 未来的 config.json 一一对应；不含 theme） */
 export interface PersistedSettings {
   locale: string
@@ -43,8 +46,15 @@ export interface PersistedSettings {
   quitOnClose: boolean
   /** 是否在曲目列表显示音质等级徽章（HQ/SQ/HR/Hi-Res/DSD）；关闭则隐藏 */
   showAudioQuality: boolean
+  /** 是否在曲目列表行显示封面缩略图；关闭则隐藏（默认显示，兼容旧配置缺省） */
+  showTrackCover?: boolean
   /** 曲库导航视觉皮肤：classic=经典胶囊 / vinyl=黑胶封套；默认 classic */
   skin: 'classic' | 'vinyl'
+  /**
+   * 设置页视图模式：simple=常规（只留高频项）/ advanced=高级（全部可见）。
+   * 仅控制可见性，不改任何设置项本体。
+   */
+  settingsMode?: SettingsMode
   /** 自动更新相关状态（每日节流 / 跳过版本 / 安装记录） */
   updater: {
     autoCheck: boolean
@@ -82,8 +92,12 @@ export const useSettingsStore = defineStore('settings', () => {
   const quitOnClose = ref(false)
   // 是否在曲目列表显示音质等级徽章（默认开启）
   const showAudioQuality = ref(true)
+  // 是否在曲目列表行显示封面缩略图（默认开启；关闭可提升长列表滚动性能并节省空间）
+  const showTrackCover = ref(true)
   // 曲库导航视觉皮肤（默认经典，用户可选黑胶封套）
   const skin = ref<'classic' | 'vinyl'>('classic')
+  // 设置页视图模式（默认常规：车机上先把低频高级项收起来）
+  const settingsMode = ref<SettingsMode>('simple')
   // 自动更新相关状态（每日节流 / 跳过版本 / 安装记录）
   const updaterAutoCheck = ref(true)
   const lastUpdateCheckMs = ref(0)
@@ -105,7 +119,9 @@ export const useSettingsStore = defineStore('settings', () => {
       audio: { outputDevice: outputDevice.value },
       quitOnClose: quitOnClose.value,
       showAudioQuality: showAudioQuality.value,
+      showTrackCover: showTrackCover.value,
       skin: skin.value,
+      settingsMode: settingsMode.value,
       updater: {
         autoCheck: updaterAutoCheck.value,
         lastCheckMs: lastUpdateCheckMs.value,
@@ -192,9 +208,16 @@ export const useSettingsStore = defineStore('settings', () => {
     if (typeof persisted.showAudioQuality === 'boolean') {
       showAudioQuality.value = persisted.showAudioQuality
     }
+    if (typeof persisted.showTrackCover === 'boolean') {
+      showTrackCover.value = persisted.showTrackCover
+    }
     // 导航皮肤：仅接受受支持值，脏数据回落默认 classic
     if (persisted.skin === 'classic' || persisted.skin === 'vinyl') {
       skin.value = persisted.skin
+    }
+    // 设置页视图模式：仅接受受支持值，缺省/脏数据回落常规模式
+    if (persisted.settingsMode === 'advanced' || persisted.settingsMode === 'simple') {
+      settingsMode.value = persisted.settingsMode
     }
     // 自动更新状态：旧配置可能缺 updater 段，缺省回落默认（开启 / 从未检查 / 无跳过）
     const updater = persisted.updater
@@ -404,9 +427,26 @@ export const useSettingsStore = defineStore('settings', () => {
     persist()
   }
 
+  /** 设置是否在曲目列表行显示封面缩略图 */
+  async function setShowTrackCover(next: boolean): Promise<void> {
+    showTrackCover.value = next
+    persist()
+  }
+
   /** 切换曲库导航视觉皮肤（classic=经典 / vinyl=黑胶封套） */
   async function setSkin(next: 'classic' | 'vinyl'): Promise<void> {
     skin.value = next
+    persist()
+  }
+
+  /**
+   * 切换设置页视图模式（simple=常规 / advanced=高级）。
+   * 只影响设置项可见性，不触碰任何设置项本体。
+   */
+  async function setSettingsMode(next: SettingsMode): Promise<void> {
+    const mode: SettingsMode = next === 'advanced' ? 'advanced' : 'simple'
+    if (settingsMode.value === mode) return
+    settingsMode.value = mode
     persist()
   }
 
@@ -447,7 +487,9 @@ export const useSettingsStore = defineStore('settings', () => {
     replaygain.value = { enabled: true, targetLufs: -14, mode: 'track' }
     watch.value = { enabled: true }
     quitOnClose.value = false
+    showTrackCover.value = true
     skin.value = 'classic'
+    settingsMode.value = 'simple'
     updaterAutoCheck.value = true
     lastUpdateCheckMs.value = 0
     skippedUpdateVersion.value = null
@@ -470,6 +512,7 @@ export const useSettingsStore = defineStore('settings', () => {
     outputDevice,
     quitOnClose,
     showAudioQuality,
+    showTrackCover,
     updaterAutoCheck,
     lastUpdateCheckMs,
     skippedUpdateVersion,
@@ -498,7 +541,10 @@ export const useSettingsStore = defineStore('settings', () => {
     setOutputDevice,
     setQuitOnClose,
     setShowAudioQuality,
+    setShowTrackCover,
     setSkin,
+    settingsMode,
+    setSettingsMode,
     setUpdaterAutoCheck,
     skin,
     markUpdateChecked,

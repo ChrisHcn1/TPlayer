@@ -67,7 +67,7 @@ watch(
 const activeLyricIndex = computed(() => {
   const lines = lyricsStore.lyrics?.lines ?? []
   if (lines.length === 0) return -1
-  return lyricsStore.activeLineIndexAt(snapshot.value.positionMs)
+  return lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs)
 })
 
 type LyricTrio = { prev: string | null; current: string | null; next: string | null }

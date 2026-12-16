@@ -83,6 +83,7 @@
     "theme-to-light": "浅色",
     "theme-to-dark": "深色",
     "collapse": "折叠",
+    "moreBrowse": "更多浏览",
     "expand": "展开",
     "collapse-hint": "收起侧栏（Ctrl+B）",
     "expand-hint": "展开侧栏（Ctrl+B）",
@@ -155,6 +156,8 @@
     "favoriteHint": "收藏（F）",
     "unfavoriteHint": "取消收藏（F）",
     "sleepTimer": "睡眠定时器",
+    "moreMenu": "更多播放选项",
+    "moreMenuHint": "睡眠定时、倍速、均衡器、信号链",
     "sleepAfterTrack": "播完当前曲目后停止",
     "sleepRemaining": "剩余 {minutes}:{seconds} 后暂停",
     "sleepRemainingSec": "剩余 {seconds} 秒后暂停",
@@ -210,6 +213,18 @@
       "car": "车载"
     },
     "eqBypass": "A/B 旁通",
+    "eqAutoTitle": "自动 EQ（LMS 自适应）",
+    "eqAutoEnable": "启用自动跟踪",
+    "eqAutoTarget": "目标曲线",
+    "eqAutoTargetFlat": "平直",
+    "eqAutoTargetWarmth": "温暖",
+    "eqAutoTargetClarity": "清晰",
+    "eqAutoTargetCustom": "自定义",
+    "eqAutoStrength": "目标强度",
+    "eqAutoStep": "收敛步长",
+    "eqAutoOrder": "滤波器阶数",
+    "eqAutoInterval": "更新周期（毫秒）",
+    "eqAutoHint": "按实时频段能量用 LMS 跟踪目标曲线；参数运行中热更新，不中断播放。",
     "eqFilter": {
       "peaking": "峰值",
       "lowShelf": "低频架",
@@ -249,6 +264,23 @@
     "lyricsLater": "歌词延后 0.5 秒"
   },
   "settings": {
+    "modeLabel": "设置模式",
+    "modeSimple": "常规",
+    "modeAdvanced": "高级",
+    "modeSimpleHint": "只显示日常播放与曲库管理需要的选项，专业项收进高级。",
+    "modeAdvancedHint": "展开全部设置，包含排障、实验室与专业音频选项。",
+    "loudnessCoverageLabel": "响度分析覆盖",
+    "loudnessCoverage": "已分析 {analyzed}/{total} 首；未分析曲目先按内嵌标签或曲库中位数增益播放",
+    "loudnessAnalyze": "分析缺失曲目",
+    "loudnessAnalyzeRunning": "分析中…",
+    "loudnessAnalyzeDone": "已分析 {count} 首，下次播放生效",
+    "loudnessAnalyzeEmpty": "暂无需要分析的曲目",
+    "loudnessAnalyzeFailed": "响度分析失败，请稍后重试",
+    "loudnessReanalyzeHint": "「重新分析全部」会用自算 EBU R128 结果覆盖曲目内嵌的 ReplayGain 标签值，让库内增益统一来源；耗时较长，建议空闲时执行",
+    "loudnessReanalyze": "重新分析全部（覆盖标签值）",
+    "loudnessReanalyzeRunning": "重新分析中…",
+    "loudnessReanalyzeDone": "已重新分析 {count} 首，内嵌标签值已被自算结果覆盖",
+    "loudnessReanalyzeEmpty": "暂无需要重新分析的曲目",
     "navLabel": "设置页签",
     "group": {
       "preferences": "偏好",
@@ -310,6 +342,7 @@
     "lyrics": "歌词",
     "tools": "工具",
     "lab": "实验室",
+    "advanced": "高级功能",
     "diagnostics": "诊断与基准",
     "update": "更新",
     "about": "关于",
@@ -548,7 +581,7 @@
     "outputModeAsioExperimental": "ASIO 为实验性输出：按公开接口直接驱动 ASIO，请先用普通曲目试听确认。",
     "dsdModeTitle": "DSD 原生输出（DoP）",
     "dsdModeDesc": "对 .dsf / .dff 直接输出 DoP，绕过 PCM 转换（需 WASAPI 独占或 ASIO，并关闭 EQ / 交叉馈送）。",
-    "dsdModeHint": "条件不满足时自动回退 PCM 解码并在状态中说明原因；DoP 是 1-bit 位流，音量必须为 100% 且未静音。",
+    "dsdModeHint": "设备无法承载 DoP 时自动回退 PCM 解码并在状态中说明原因；DoP 是 1-bit 位流，会绕过应用音量和 DSP，请用 DAC 或播放器硬件调节音量。",
     "dsdModeOn": "已开启 DSD DoP 输出",
     "dsdModeOff": "已关闭 DSD 原生输出",
     "dsdModeFailed": "切换 DSD 输出失败",
@@ -561,7 +594,11 @@
     "outputStatusNotBitPerfect": "非 Bit-Perfect",
     "outputStatusIdle": "尚未开始播放",
     "outputStatusFrames": "已输出 {frames} 帧",
-    "workspace": "工作台"
+    "workspace": "工作台",
+    "trackCoverTitle": "曲目封面",
+    "trackCoverDesc": "在曲目列表每一行标题前显示该曲目的封面缩略图（矩形圆角）。关闭后列表更紧凑，长列表滚动也更轻。",
+    "trackCoverEnable": "显示曲目封面",
+    "trackCoverEnableHint": "关闭后，曲目列表行不再显示封面缩略图；播放条与车机大封面不受影响"
   },
   "empty": {
     "playlists": "还没有歌单，创建一个开始整理你的音乐吧。",
@@ -685,7 +722,10 @@
     "filterPlaceholder": "搜索标题 / 艺术家 / 专辑",
     "emptyTitle": "搜索曲库",
     "emptyDescription": "在上方输入曲目、艺术家或专辑名称；也可以随时按 Ctrl+K 全局直达",
-    "noMatchDescription": "换个关键词试试，或在命令浮层（Ctrl+K）中查看专辑与艺术家"
+    "noMatchDescription": "换个关键词试试，或在命令浮层（Ctrl+K）中查看专辑与艺术家",
+    "matchModeLabel": "匹配模式",
+    "modeFuzzy": "模糊",
+    "modeExact": "精确"
   },
   "converter": {
     "title": "音频转换",
@@ -868,7 +908,7 @@
     }
   },
   "lab": {
-    "intro": "实验室模式：更多功能正在酝酿中，敬请期待。实验室功能默认关闭、与现有功能隔离，开启后即可体验；成熟后并入正式版。",
+    "intro": "高级功能：低频与专业能力收纳于此，按分类查找。其中的实验功能默认关闭、与现有功能隔离，开启后即可体验；成熟后并入正式版。",
     "custom": "自定义",
     "devSuffix": "（开发中）",
     "feature": {
@@ -927,6 +967,10 @@
       "penpotUi": {
         "name": "清新界面",
         "description": "4 套品牌配色（新芽绿 / 天蓝 / 珊瑚橙 / 莫兰迪紫）× 明暗 = 8 套主题的设计系统：统一色板、圆角与阴影层级，全界面换肤；关闭开关即恢复原界面"
+      },
+      "proUi": {
+        "name": "现代界面",
+        "description": "大封面沉浸式布局、品牌色传输控件与圆润卡片层级；与琥珀金 / 清新并列的独立界面主题，切换其它主题即恢复原界面"
       },
       "cdCoverflow": {
         "name": "CD 封面流",
@@ -1122,6 +1166,16 @@
     "metaVerifyIdle": "空闲",
     "metaVerifyDesc": "只补全缺失信息，不会覆盖你已标注的内容；识别有误可右键「识别元数据」单曲纠正。",
     "wip": "功能开发中，敬请期待。",
+    "section": {
+      "aria": "高级功能分类",
+      "output": "音频输出",
+      "sync": "多设备同步",
+      "network": "网络与在线",
+      "library": "曲库维护",
+      "ui": "界面与模式",
+      "system": "系统与性能",
+      "empty": "当前平台在此分类下暂无可用功能"
+    },
     "workspace": {
       "title": "模块化工作台",
       "experimental": "实验功能",
@@ -1574,7 +1628,9 @@
     "trackNumber": "音轨",
     "lyrics": "歌词",
     "noLyricsFound": "未找到歌词",
-    "columnIndex": "序号"
+    "columnIndex": "序号",
+    "columnsMenu": "列显示",
+    "cover": "封面"
   },
   "quality": {
     "label": {
@@ -1609,7 +1665,10 @@
     "play": "播放 {title}"
   },
   "emptyState": {
-    "defaultTitle": "暂无内容"
+    "defaultTitle": "暂无内容",
+    "loading": "加载中…",
+    "error": "加载失败",
+    "retry": "重试"
   },
   "searchBox": {
     "placeholder": "搜索曲目 / 专辑 / 歌手"
@@ -1678,7 +1737,7 @@
     "dLibrary": "打开媒体库设置页签",
     "cLyrics": "歌词设置",
     "dLyrics": "打开歌词设置页签",
-    "cLab": "实验室",
+    "cLab": "高级功能",
     "dLab": "打开实验室页签",
     "cUpdate": "更新设置",
     "dUpdate": "打开更新设置页签",

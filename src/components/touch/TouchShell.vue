@@ -203,7 +203,7 @@ const currentLyricLine = computed(() => {
   const data = shellLyrics.value
   const lines = data?.lines ?? []
   if (lines.length === 0) return ''
-  const index = data?.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1
+  const index = lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs)
   return lines[index >= 0 ? index : 0]?.text ?? ''
 })
 
@@ -890,9 +890,9 @@ function onMiniTouchEnd(event: TouchEvent): void {
 .touch-shell__panel {
   position: fixed;
   inset: 0;
-  /* 必须高于全屏播放页与功能抽屉（--z-dropdown=100），否则从播放页点
-     「歌词 / 队列 / 曲目信息」时面板会被播放页盖住；仍低于全局模态框。 */
-  z-index: calc(var(--z-dropdown, 100) + 10);
+  /* 必须高于全屏播放页与功能抽屉（--z-shell-overlay=100），否则从播放页点
+     「歌词 / 队列 / 曲目信息」时面板会被播放页盖住；仍低于全屏接管与全局模态框。 */
+  z-index: calc(var(--z-shell-overlay, 100) + 10);
   padding-top: var(--app-inset-top, 0px);
   padding-left: var(--app-inset-left, 0px);
   padding-right: var(--app-inset-right, 0px);
@@ -990,8 +990,9 @@ function onMiniTouchEnd(event: TouchEvent): void {
   }
 }
 
-/* 横屏手机：压缩页头与导航高度，把纵向空间还给内容 */
-@media (max-width: 719px) and (orientation: landscape) and (max-height: 520px) {
+/* 横屏低高度（手机横屏 / 800×480 车机）：压缩页头与导航，把纵向空间还给内容。
+   不设 max-width 上限——800×480 这类宽横屏车机同样属于低高度场景，必须覆盖。 */
+@media (orientation: landscape) and (max-height: 520px) {
   .touch-shell__header {
     min-height: 44px;
   }
@@ -1014,6 +1015,140 @@ function onMiniTouchEnd(event: TouchEvent): void {
 
   .touch-shell__mini {
     height: 52px;
+  }
+
+  /* 低高度下分类快捷条占据一整行却只承载次要入口；隐藏它，让核心内容区
+     首屏即可见（分类仍可从「更多」抽屉进入）。 */
+  .touch-shell__quick {
+    display: none;
+  }
+
+  /* 列表工具条改为单行紧凑排布：压缩上下内边距与换行间距，避免搜索/筛选
+     两行叠加把空状态与曲目列表挤出仅剩的内容区。 */
+  .touch-shell__content :deep(.list-toolbar) {
+    padding-top: var(--space-1);
+    padding-bottom: var(--space-1);
+    row-gap: var(--space-1);
+    min-height: 0;
+  }
+}
+
+/* ---- 窄屏 / 低分辨率屏（≤480px）：缩小按钮与间距，避免遮挡内容 ---- */
+@media (max-width: 480px) {
+  .touch-shell__header {
+    min-height: 48px;
+    padding: var(--space-1) var(--space-2);
+    gap: var(--space-1);
+  }
+
+  .touch-shell__title {
+    font-size: 17px;
+  }
+
+  .touch-shell__header-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  .touch-shell__quick {
+    gap: var(--space-1);
+    padding: var(--space-1) var(--space-2);
+  }
+
+  .touch-shell__quick-item {
+    min-height: 40px;
+    padding: 0 var(--space-2);
+    font-size: 11px;
+  }
+
+  .touch-shell__pad {
+    padding: var(--space-2);
+  }
+
+  .touch-shell__pad--mini {
+    padding-bottom: calc(var(--space-4) + 64px);
+  }
+
+  .touch-shell__mini {
+    height: 56px;
+    padding: 0 var(--space-1);
+    gap: var(--space-1);
+  }
+
+  .touch-shell__mini-cover {
+    width: 40px;
+    height: 40px;
+  }
+
+  .touch-shell__mini-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  .touch-shell__nav {
+    min-height: 56px;
+    padding: var(--space-1);
+  }
+
+  .touch-shell__nav-item {
+    min-height: 48px;
+    gap: 1px;
+    font-size: 10px;
+  }
+
+  .touch-shell__nav-fab {
+    width: 46px;
+    height: 46px;
+  }
+}
+
+/* ---- 超窄屏（≤360px）：进一步收紧 ---- */
+@media (max-width: 360px) {
+  .touch-shell__header {
+    min-height: 44px;
+  }
+
+  .touch-shell__title {
+    font-size: 15px;
+  }
+
+  .touch-shell__header-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .touch-shell__quick-item {
+    min-height: 36px;
+    padding: 0 var(--space-1);
+    font-size: 10px;
+  }
+
+  .touch-shell__mini {
+    height: 50px;
+  }
+
+  .touch-shell__mini-cover {
+    width: 36px;
+    height: 36px;
+  }
+
+  .touch-shell__mini-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .touch-shell__nav {
+    min-height: 52px;
+  }
+
+  .touch-shell__nav-item {
+    min-height: 44px;
+    font-size: 9px;
+  }
+
+  .touch-shell__nav-fab {
+    width: 42px;
+    height: 42px;
   }
 }
 

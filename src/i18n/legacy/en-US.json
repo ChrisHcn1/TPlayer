@@ -82,6 +82,7 @@
     "theme-to-light": "Light",
     "theme-to-dark": "Dark",
     "collapse": "Collapse",
+    "moreBrowse": "More browsing",
     "expand": "Expand",
     "collapse-hint": "Collapse sidebar (Ctrl+B)",
     "expand-hint": "Expand sidebar (Ctrl+B)",
@@ -155,6 +156,8 @@
     "favoriteHint": "Favorite (F)",
     "unfavoriteHint": "Unfavorite (F)",
     "sleepTimer": "Sleep timer",
+    "moreMenu": "More playback options",
+    "moreMenuHint": "Sleep timer, speed, equalizer, signal chain",
     "sleepAfterTrack": "Stop after current track",
     "sleepRemaining": "Remaining {minutes}:{seconds}",
     "sleepRemainingSec": "Remaining {seconds} seconds",
@@ -210,6 +213,18 @@
       "car": "Car Audio"
     },
     "eqBypass": "A/B bypass",
+    "eqAutoTitle": "Auto EQ (LMS adaptive)",
+    "eqAutoEnable": "Enable adaptive tracking",
+    "eqAutoTarget": "Target curve",
+    "eqAutoTargetFlat": "Flat",
+    "eqAutoTargetWarmth": "Warmth",
+    "eqAutoTargetClarity": "Clarity",
+    "eqAutoTargetCustom": "Custom",
+    "eqAutoStrength": "Target strength",
+    "eqAutoStep": "Step size",
+    "eqAutoOrder": "Filter order",
+    "eqAutoInterval": "Update interval (ms)",
+    "eqAutoHint": "Tracks the target curve from live band energy with LMS; parameters hot-reload without interrupting playback.",
     "eqFilter": {
       "peaking": "Peaking",
       "lowShelf": "Low shelf",
@@ -249,6 +264,23 @@
     "lyricsLater": "Lyrics 0.5s later"
   },
   "settings": {
+    "modeLabel": "Settings mode",
+    "modeSimple": "Standard",
+    "modeAdvanced": "Advanced",
+    "modeSimpleHint": "Show only everyday playback and library options; specialist items live under Advanced.",
+    "modeAdvancedHint": "Show everything, including diagnostics, lab and pro-audio options.",
+    "loudnessCoverageLabel": "Loudness analysis coverage",
+    "loudnessCoverage": "{analyzed}/{total} tracks analysed; unanalysed tracks play with tag gain or the library median",
+    "loudnessAnalyze": "Analyse missing tracks",
+    "loudnessAnalyzeRunning": "Analysing…",
+    "loudnessAnalyzeDone": "Analysed {count} tracks, effective from the next playback",
+    "loudnessAnalyzeEmpty": "Nothing left to analyse",
+    "loudnessAnalyzeFailed": "Loudness analysis failed, please retry later",
+    "loudnessReanalyzeHint": "\"Re-analyse all\" overwrites embedded ReplayGain tags with our own EBU R128 result so every track uses one gain source; it re-decodes the whole library, so run it while idle",
+    "loudnessReanalyze": "Re-analyse all (overwrite tags)",
+    "loudnessReanalyzeRunning": "Re-analysing…",
+    "loudnessReanalyzeDone": "Re-analysed {count} tracks, embedded tags overwritten",
+    "loudnessReanalyzeEmpty": "Nothing to re-analyse",
     "navLabel": "Settings tabs",
     "group": {
       "preferences": "Preferences",
@@ -310,6 +342,7 @@
     "lyrics": "Lyrics",
     "tools": "Tools",
     "lab": "Lab",
+    "advanced": "Advanced",
     "update": "Updates",
     "about": "About",
     "language": "Language",
@@ -532,6 +565,10 @@
     "outputDeviceFallback": "Selected device unavailable, fell back to: {name}",
     "outputDeviceFailed": "Failed to switch output device",
     "workspace": "Workspace",
+    "trackCoverTitle": "Track Cover",
+    "trackCoverDesc": "Show a cover thumbnail (rounded rectangle) before each track title in track lists. Turning it off makes lists more compact and scrolling lighter.",
+    "trackCoverEnable": "Show track cover",
+    "trackCoverEnableHint": "When off, track rows hide their cover thumbnails; the player bar and car big cover are unaffected",
     "diagnostics": "Diagnostics",
     "outputModeTitle": "Exclusive output (Bit-Perfect)",
     "outputModeDesc": "Bypasses the OS mixer and streams directly to the audio device, avoiding system resampling and mixing. Windows WASAPI only.",
@@ -685,7 +722,10 @@
     "filterPlaceholder": "Search title / artist / album",
     "emptyTitle": "Search the Library",
     "emptyDescription": "Enter a track, artist or album name above, or press Ctrl+K for global search",
-    "noMatchDescription": "Try another keyword, or browse albums and artists in the command palette (Ctrl+K)"
+    "noMatchDescription": "Try another keyword, or browse albums and artists in the command palette (Ctrl+K)",
+    "matchModeLabel": "Match mode",
+    "modeFuzzy": "Fuzzy",
+    "modeExact": "Exact"
   },
   "converter": {
     "title": "Audio Converter",
@@ -868,7 +908,7 @@
     }
   },
   "lab": {
-    "intro": "Lab mode: more features are in the works — stay tuned. Lab features are off by default and isolated from existing ones; turn them on to try them out, and they will be merged into the stable release once mature.",
+    "intro": "Advanced: low-frequency and professional features are organized here by category. Experimental features are off by default and isolated from existing ones; turn them on to try them out, and they will be merged into the stable release once mature.",
     "custom": "Custom",
     "devSuffix": " (in development)",
     "feature": {
@@ -931,6 +971,10 @@
       "penpotUi": {
         "name": "Multi-Theme UI (new look)",
         "description": "A design system of 8 themes from 4 brand palettes (Mint / Sky / Coral / Lavender) × light & dark: unified colors, radii and shadow levels across the whole UI. Turn the switch off to restore the original UI"
+      },
+      "proUi": {
+        "name": "Modern UI",
+        "description": "Immersive large-cover layout, brand-colored transport controls and rounded card depth. An interface theme alongside Amber and Fresh; switching to another theme restores the original UI"
       },
       "cdCoverflow": {
         "name": "CD Cover Flow",
@@ -1122,6 +1166,16 @@
     "metaVerifyIdle": "Idle",
     "metaVerifyDesc": "Only fills in missing info without overwriting your edits; if a match is wrong, right-click \"Recognize Metadata\" on the track to fix it.",
     "wip": "Feature in development — stay tuned.",
+    "section": {
+      "aria": "Advanced feature categories",
+      "output": "Audio output",
+      "sync": "Multi-device sync",
+      "network": "Network & online",
+      "library": "Library maintenance",
+      "ui": "Interface & modes",
+      "system": "System & performance",
+      "empty": "No features in this category on this platform"
+    },
     "workspace": {
       "title": "Modular Workspace",
       "experimental": "Experimental",
@@ -1574,7 +1628,9 @@
     "trackNumber": "Track",
     "lyrics": "Lyrics",
     "noLyricsFound": "No lyrics found",
-    "columnIndex": "#"
+    "columnIndex": "#",
+    "columnsMenu": "Columns",
+    "cover": "Cover"
   },
   "quality": {
     "label": {
@@ -1609,7 +1665,10 @@
     "play": "Play {title}"
   },
   "emptyState": {
-    "defaultTitle": "Nothing here"
+    "defaultTitle": "Nothing here",
+    "loading": "Loading…",
+    "error": "Failed to load",
+    "retry": "Retry"
   },
   "searchBox": {
     "placeholder": "Search tracks / albums / artists"
@@ -1678,7 +1737,7 @@
     "dLibrary": "Open media library settings",
     "cLyrics": "Lyrics settings",
     "dLyrics": "Open lyrics settings",
-    "cLab": "Lab",
+    "cLab": "Advanced",
     "dLab": "Open the Lab tab",
     "cUpdate": "Update settings",
     "dUpdate": "Open the update settings tab",

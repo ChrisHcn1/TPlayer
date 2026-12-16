@@ -1,0 +1,324 @@
+/* ==========================================================================
+   ui-pro —— TPlayer 现代 UI 重构方案（独立文件，不覆盖现有 theme.css）
+   定位：作为现有设计令牌的“视觉覆写层”，新增 modern 配色、毛玻璃、
+   圆润封套、动态强调色与大封面沉浸式布局。
+   使用方式：在 <html> 上加 data-ui="pro" 即生效；移除属性立即回落。
+   ========================================================================== */
+
+html[data-ui='pro'] {
+  /* ---- 现代色系：比暗色主题更深、更有层次 ---- */
+  --pro-bg-base: #0a0b0f;
+  --pro-bg-surface: #13151b;
+  --pro-bg-elevated: #1a1d25;
+  --pro-bg-sidebar: #0f1116;
+  --pro-bg-hover: rgba(255, 255, 255, 0.05);
+  --pro-bg-active: rgba(255, 255, 255, 0.09);
+  --pro-bg-selected: rgba(99, 102, 241, 0.14);
+
+  --pro-border: rgba(255, 255, 255, 0.06);
+  --pro-border-hover: rgba(255, 255, 255, 0.12);
+  --pro-border-active: rgba(99, 102, 241, 0.35);
+
+  --pro-text-primary: #f3f4f6;
+  --pro-text-secondary: #a1a1aa;
+  --pro-text-tertiary: #71717a;
+  --pro-text-disabled: #52525b;
+  --pro-text-on-brand: #ffffff;
+
+  --pro-brand: #8b5cf6;      /* 紫罗兰，比原蓝更具音乐感 */
+  --pro-brand-solid: #7c3aed;
+  --pro-brand-hover: #a78bfa;
+  --pro-brand-active: #6d28d9;
+  --pro-brand-subtle: rgba(139, 92, 246, 0.16);
+
+  --pro-focus-ring: #8b5cf6;
+
+  /* ---- 圆角：更圆润，更像现代播放器 ---- */
+  --pro-radius-sm: 10px;
+  --pro-radius-md: 14px;
+  --pro-radius-lg: 20px;
+  --pro-radius-xl: 28px;
+  --pro-radius-full: 999px;
+
+  /* ---- 阴影：柔和环境光，代替生硬分割线 ---- */
+  --pro-shadow-1: 0 1px 3px rgba(0, 0, 0, 0.3);
+  --pro-shadow-2: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --pro-shadow-3: 0 10px 30px rgba(0, 0, 0, 0.4);
+  --pro-shadow-glow: 0 0 24px rgba(139, 92, 246, 0.15);
+
+  /* ---- 动效 ---- */
+  --pro-duration: 160ms cubic-bezier(0.2, 0, 0, 1);
+  --pro-duration-spring: 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  /* ---- 尺寸：封面更大，行高更呼吸 ---- */
+  --pro-cover-placeholder: linear-gradient(135deg, #232830 0%, #191c22 100%);
+  --pro-cover-md: 64px;
+  --pro-cover-lg: 200px;
+  --pro-hero-cover: 320px;
+  --pro-row-h: 56px;
+  --pro-playerbar-h: 92px;
+
+  /* ---- 控件高度 token：统一按钮热区（车机触控友好） ---- */
+  --pro-btn-h-sm: 36px;   /* 标题栏 / 工具栏图标按钮（桌面） */
+  --pro-btn-h-md: 44px;   /* 常用操作按钮（传输/模式/侧栏） */
+  --pro-btn-h-lg: 52px;   /* 主操作按钮（播放/暂停大按钮） */
+  --pro-btn-h-touch: 48px; /* 移动端触控按钮 */
+  --pro-btn-h-touch-lg: 60px; /* 移动端主播放按钮 */
+}
+
+html[data-ui='pro'][data-theme='light'] {
+  --pro-bg-base: #fafafa;
+  --pro-bg-surface: #ffffff;
+  --pro-bg-elevated: #f3f4f6;
+  --pro-bg-sidebar: #f3f4f6;
+  --pro-bg-hover: rgba(0, 0, 0, 0.04);
+  --pro-bg-active: rgba(0, 0, 0, 0.08);
+  --pro-bg-selected: rgba(99, 102, 241, 0.1);
+
+  --pro-border: rgba(0, 0, 0, 0.06);
+  --pro-border-hover: rgba(0, 0, 0, 0.1);
+  --pro-border-active: rgba(99, 102, 241, 0.3);
+
+  --pro-text-primary: #18181b;
+  --pro-text-secondary: #52525b;
+  --pro-text-tertiary: #71717a;
+  --pro-text-disabled: #a1a1aa;
+  --pro-text-on-brand: #ffffff;
+
+  --pro-cover-placeholder: linear-gradient(135deg, #e6e8ec 0%, #d9dce2 100%);
+}
+
+/* ==========================================================================
+   公共原子类（ui-pro 前缀，绝不与现有类冲突）
+   ========================================================================== */
+.u-pro-card {
+  background: var(--pro-bg-surface);
+  border: 1px solid var(--pro-border);
+  border-radius: var(--pro-radius-lg);
+  box-shadow: var(--pro-shadow-1);
+}
+
+.u-pro-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--pro-btn-h-md, 44px);
+  padding: 0 var(--space-4);
+  font-size: var(--font-size-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--pro-text-primary);
+  background: var(--pro-bg-elevated);
+  border: 1px solid var(--pro-border);
+  border-radius: var(--pro-radius-full);
+  cursor: pointer;
+  transition: var(--pro-duration);
+}
+
+.u-pro-btn:hover {
+  background: var(--pro-bg-active);
+  border-color: var(--pro-border-hover);
+  color: var(--pro-text-primary);
+}
+
+.u-pro-btn--primary {
+  background: var(--pro-brand);
+  color: var(--pro-text-on-brand);
+  border-color: var(--pro-brand);
+}
+
+.u-pro-btn--primary:hover {
+  background: var(--pro-brand-hover);
+  border-color: var(--pro-brand-hover);
+  box-shadow: var(--pro-shadow-glow);
+}
+
+.u-pro-btn--icon {
+  width: var(--pro-btn-h-sm, 40px);
+  height: var(--pro-btn-h-sm, 40px);
+  padding: 0;
+  border-radius: var(--pro-radius-md);
+}
+
+.u-pro-btn--icon:hover {
+  background: var(--pro-bg-hover);
+  border-color: var(--pro-border-hover);
+}
+
+.u-pro-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 var(--space-4);
+  font-size: var(--font-size-sm);
+  color: var(--pro-text-primary);
+  background: var(--pro-bg-elevated);
+  border: 1px solid var(--pro-border);
+  border-radius: var(--pro-radius-md);
+  outline: none;
+  transition: var(--pro-duration);
+}
+
+.u-pro-input:focus {
+  border-color: var(--pro-focus-ring);
+  box-shadow: 0 0 0 3px var(--pro-brand-subtle);
+}
+
+.u-pro-input::placeholder {
+  color: var(--pro-text-tertiary);
+}
+
+.u-pro-list-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--pro-row-h);
+  padding: 0 var(--space-4);
+  font-size: var(--font-size-sm);
+  color: var(--pro-text-secondary);
+  cursor: pointer;
+  border-radius: var(--pro-radius-md);
+  transition: var(--pro-duration);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.u-pro-list-row:hover {
+  background: var(--pro-bg-hover);
+  color: var(--pro-text-primary);
+}
+
+.u-pro-list-row--active {
+  background: var(--pro-bg-selected);
+  color: var(--pro-text-primary);
+  border-color: var(--pro-border-active);
+}
+
+.u-pro-list-row--active .u-pro-list-row__cover {
+  box-shadow: var(--pro-shadow-glow);
+}
+
+.u-pro-cover {
+  width: var(--pro-cover-md);
+  height: var(--pro-cover-md);
+  border-radius: var(--pro-radius-md);
+  object-fit: cover;
+  background: var(--pro-cover-placeholder, linear-gradient(135deg, #232830 0%, #191c22 100%));
+  flex: 0 0 auto;
+}
+
+.u-pro-cover--hero {
+  width: var(--pro-hero-cover);
+  height: var(--pro-hero-cover);
+  border-radius: var(--pro-radius-xl);
+}
+
+.u-pro-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  font-size: var(--font-size-2xs);
+  font-weight: var(--font-weight-semibold);
+  color: var(--pro-text-on-brand);
+  background: var(--pro-brand);
+  border-radius: var(--pro-radius-full);
+}
+
+.u-pro-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 var(--space-2);
+  font-size: var(--font-size-xs);
+  color: var(--pro-text-tertiary);
+  background: var(--pro-bg-elevated);
+  border: 1px solid var(--pro-border);
+  border-radius: var(--pro-radius-full);
+}
+
+.u-pro-divider {
+  height: 1px;
+  background: var(--pro-border);
+  border: none;
+  margin: var(--space-4) 0;
+}
+
+.u-pro-gradient-text {
+  background: linear-gradient(135deg, #fbbf24, #8b5cf6);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+/* 毛玻璃面板（Android 车机 / 浮层使用） */
+.u-pro-glass {
+  background: color-mix(in srgb, var(--pro-bg-surface) 85%, transparent);
+  backdrop-filter: blur(16px) saturate(1.2);
+  -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  border: 1px solid color-mix(in srgb, var(--pro-border) 60%, transparent);
+}
+
+/* 浮层遮罩 */
+.u-pro-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 11, 15, 0.6);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  z-index: var(--z-modal-backdrop, 600);
+}
+
+/* ==========================================================================
+   车机横屏断点（Android 车载系统高度通常 ≤ 520px）
+   触控优先：所有按钮最小 44×44px，播放键 56px+，封面放大到填满甲板
+   ========================================================================== */
+@media (orientation: landscape) and (max-height: 520px) {
+  html[data-ui='pro'] {
+    --pro-btn-h-sm: 40px;
+    --pro-btn-h-md: 48px;
+    --pro-btn-h-lg: 56px;
+    --pro-cover-md: 80px;
+    --pro-playerbar-h: 100px;
+  }
+
+  /* 毛玻璃在车机 WebView 上可能有性能问题 → 降级为实底 */
+  .u-pro-glass {
+    background: var(--pro-bg-surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* 矮屏车机 / 仪表台横屏（≤ 400px 高）—— 进一步压缩布局 */
+@media (orientation: landscape) and (max-height: 400px) {
+  html[data-ui='pro'] {
+    --pro-btn-h-sm: 36px;
+    --pro-btn-h-md: 44px;
+    --pro-btn-h-lg: 52px;
+    --pro-cover-md: 72px;
+    --pro-playerbar-h: 88px;
+  }
+}
+
+/* ---- 减弱动效 ---- */
+@media (prefers-reduced-motion: reduce) {
+  html[data-ui='pro'] {
+    --pro-duration: 1ms;
+    --pro-duration-spring: 1ms;
+  }
+  .u-pro-btn--primary:hover {
+    box-shadow: none;
+  }
+}
+
+/* ---- 高对比度模式 ---- */
+@media (prefers-contrast: more) {
+  html[data-ui='pro'] {
+    --pro-border: rgba(255, 255, 255, 0.2);
+    --pro-border-hover: rgba(255, 255, 255, 0.35);
+  }
+  .u-pro-glass {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--pro-bg-surface);
+  }
+}

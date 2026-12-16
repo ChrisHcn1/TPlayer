@@ -22,6 +22,14 @@ const libraryStore = useLibraryStore()
 
 const keyword = ref(String(route.query.q ?? ''))
 
+/** 匹配模式：localStorage 持久化，默认 fuzzy（FTS5 trigram） */
+const STORAGE_KEY = 'tplayer:searchMatchMode'
+type MatchMode = 'fuzzy' | 'exact'
+const matchMode = ref<MatchMode>(
+  (localStorage.getItem(STORAGE_KEY) as MatchMode | null) ?? 'fuzzy',
+)
+watch(matchMode, (v) => localStorage.setItem(STORAGE_KEY, v))
+
 watch(
   () => route.query.q,
   (q) => {
@@ -35,7 +43,7 @@ function onKeywordSubmit(value: string): void {
   router.replace({ name: 'search', query: trimmed ? { q: trimmed } : {} })
 }
 
-/** 后端 FTS5 搜索结果（异步）；失败时保留本地过滤兜底 */
+/** 后端搜索结果（异步）；失败时保留本地过滤兜底 */
 const ftsResults = ref<Track[] | null>(null)
 let searchSeq = 0
 
@@ -46,7 +54,7 @@ async function runFtsSearch(q: string): Promise<void> {
     return
   }
   try {
-    const results = await libraryService.search(q, 500)
+    const results = await libraryService.search(q, 500, matchMode.value)
     if (seq === searchSeq) ftsResults.value = results
   } catch {
     // 后端不可用（旧版客户端 / Web 降级）：回退本地过滤
@@ -54,7 +62,9 @@ async function runFtsSearch(q: string): Promise<void> {
   }
 }
 
+// 关键词或匹配模式变化都触发重新搜索
 watch(keyword, (v) => void runFtsSearch(v.trim()), { immediate: true })
+watch(matchMode, () => void runFtsSearch(keyword.value.trim()))
 
 const displayedTracks = computed<Track[]>(() => {
   const q = keyword.value.trim()
@@ -86,6 +96,24 @@ const { selectedIds, count, allFavorited, clear, play, favorite, remove, addToPl
       @submit-keyword="onKeywordSubmit"
       :filter-placeholder="t('search.filterPlaceholder')"
     />
+
+    <!-- 匹配模式切换：放在标题栏下方/侧栏内，不污染 ListToolbar 组件 -->
+    <div class="match-mode" role="group" :aria-label="t('search.matchModeLabel')">
+      <button
+        class="match-mode__btn"
+        :class="{ 'match-mode__btn--active': matchMode === 'fuzzy' }"
+        @click="matchMode = 'fuzzy'"
+      >
+        {{ t('search.modeFuzzy') }}
+      </button>
+      <button
+        class="match-mode__btn"
+        :class="{ 'match-mode__btn--active': matchMode === 'exact' }"
+        @click="matchMode = 'exact'"
+      >
+        {{ t('search.modeExact') }}
+      </button>
+    </div>
 
     <EmptyState
       v-if="!keyword.trim()"
@@ -126,6 +154,37 @@ const { selectedIds, count, allFavorited, clear, play, favorite, remove, addToPl
   color: var(--color-text-primary);
 }
 
+/* 匹配模式切换控件：与工具条保持视觉连续性，但作为独立层避免耦合 ListToolbar */
+.match-mode {
+  display: flex;
+  gap: 2px;
+  padding: 0 var(--space-4);
+  margin: 0 0 var(--space-2);
+  align-items: center;
+}
+
+.match-mode__btn {
+  font-size: var(--font-size-xs);
+  padding: 2px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-subtle);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  transition: var(--transition-colors);
+}
+
+.match-mode__btn:hover {
+  color: var(--color-text-secondary);
+  border-color: var(--color-border);
+}
+
+.match-mode__btn--active {
+  color: var(--color-text-primary);
+  background: var(--color-bg-input);
+  border-color: var(--color-border);
+}
+
 /* —— 移动端 / 窄屏（TouchShell 复用本视图）：仅样式层适配，桌面布局零改动 —— */
 @media (max-width: 640px) {
   /* 触屏外壳页头已显示同名标题：隐藏工具条大标题，把行宽让给关键词副标题 */
@@ -146,6 +205,17 @@ const { selectedIds, count, allFavorited, clear, play, favorite, remove, addToPl
   /* 多选浮条按钮桌面端偏小，触屏放大 */
   .view :deep(.selection-bar__btn) {
     min-height: var(--size-control-h-lg);
+  }
+
+  /* 窄屏时匹配模式切换右对齐、字体放大以便触摸 */
+  .match-mode {
+    justify-content: flex-end;
+    padding: 0 var(--space-3);
+  }
+  .match-mode__btn {
+    font-size: var(--font-size-sm);
+    padding: 4px 14px;
+    min-height: var(--size-control-h);
   }
 }
 </style>

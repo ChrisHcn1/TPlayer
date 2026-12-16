@@ -22,6 +22,8 @@ export interface PersistedSettings {
   watch: { enabled: boolean }
   /** 音频输出设备（桌面）：null/缺省 = 系统默认设备 */
   audio?: { outputDevice: string | null }
+  /** 设置页视图模式：simple=常规 / advanced=高级；仅控制可见性，不改设置项本体 */
+  settingsMode?: 'simple' | 'advanced'
   /** 自动更新相关状态（每日节流 / 跳过版本 / 安装记录），与 Rust UpdaterConfig 对齐 */
   updater?: {
     autoCheck: boolean

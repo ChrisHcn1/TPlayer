@@ -41,7 +41,7 @@ watch(
 
 /** 激活行：仅含时间轴的歌词参与逐行高亮 */
 const activeIndex = computed(() =>
-  lyrics.value?.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1,
+  lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs),
 )
 
 const lineRefs = ref<HTMLElement[]>([])

@@ -26,7 +26,7 @@ use crate::library::persist;
 use crate::AppState;
 
 /// MusicBrainz 要求可联系的 User-Agent（应用名 / 版本 / 联系地址）
-const MB_USER_AGENT: &str = "TPlayer/2.0.6 ( https://tplayer.gleckes.cn )";
+const MB_USER_AGENT: &str = "TPlayer/2.0.7 ( https://tplayer.gleckes.cn )";
 /// 录音检索接口
 const MB_RECORDING_SEARCH: &str = "https://musicbrainz.org/ws/2/recording";
 /// 流派目录接口

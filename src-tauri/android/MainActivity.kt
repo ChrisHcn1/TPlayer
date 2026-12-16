@@ -14,7 +14,9 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.WindowManager
 import android.webkit.WebView
 import java.io.File
 import androidx.activity.enableEdgeToEdge
@@ -98,6 +100,7 @@ class MainActivity : TauriActivity() {
         trace(this, "super.onCreate:enter")
         super.onCreate(savedInstanceState)
         trace(this, "super.onCreate:done")
+        runCatching { reportScreenMetrics() }
         // 权限引导：安装后 / 新设备首次启动一次性完成「全局存储访问」授权，
         // 之后无论结果如何都不再自动弹出任何授权提示；已授予时完全静默无中断。
         runCatching { ensurePermissionsOnce() }
@@ -220,6 +223,8 @@ class MainActivity : TauriActivity() {
         // 该钩子抛异常会中断 WebView 创建，进程直接退出；媒体会话是可选项，必须兜底。
         runCatching {
             val session = controller ?: MediaSessionController(this, webView).also { controller = it }
+            // 控制器是单例，WebView 重建后必须重新挂接，否则线控指令会被静默丢弃
+            session.attachWebView(webView)
             mediaBridge = AndroidMediaBridge(session).also {
                 webView.addJavascriptInterface(it, "AndroidMediaBridge")
             }
@@ -230,6 +235,8 @@ class MainActivity : TauriActivity() {
         }
         // 原生悬浮歌词桥：前端经它把歌词 / 进度 / 样式推给系统级悬浮窗
         runCatching {
+            // 钩子重复触发时旧控制器仍挂着 WindowManager View，先释放再换新实例
+            floatingLyrics?.release()
             floatingLyrics = FloatingLyricsController(this, webView).also {
                 webView.addJavascriptInterface(it, "AndroidFloatingLyrics")
             }
@@ -445,6 +452,47 @@ class MainActivity : TauriActivity() {
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
+        }
+    }
+
+    /**
+     * 屏幕尺寸与设备形态诊断（启动时 logcat 输出一次）。
+     * 车机 / 平板 / 手机三种场景的布局断点差异极大，这条日志是后续精准布局调优的依据。
+     * 落盘到 crash/screen-metrics.txt（用户用文件管理即可打开），同时打 Log 方便 adb 取。
+     */
+    private fun reportScreenMetrics() {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getMetrics(dm)
+        val cfg = resources.configuration
+        val isLandscape = cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        val isCar = Build.MANUFACTURER.equals("Tesla", ignoreCase = true) ||
+                Build.MODEL.contains("Automotive") ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE))
+        val isTablet = cfg.screenLayout and android.content.res.Configuration.SCREENLAYOUT_SIZE_MASK >=
+                android.content.res.Configuration.SCREENLAYOUT_SIZE_LARGE
+        val densityClass = when {
+            dm.densityDpi <= DisplayMetrics.DENSITY_LOW -> "ldpi"
+            dm.densityDpi <= DisplayMetrics.DENSITY_MEDIUM -> "mdpi"
+            dm.densityDpi <= DisplayMetrics.DENSITY_HIGH -> "hdpi"
+            dm.densityDpi <= DisplayMetrics.DENSITY_XHIGH -> "xhdpi"
+            dm.densityDpi <= DisplayMetrics.DENSITY_XXHIGH -> "xxhdpi"
+            else -> "xxxhdpi"
+        }
+        val report = buildString {
+            appendLine("TPlayer screen metrics")
+            appendLine("device=${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("sdk=${Build.VERSION.SDK_INT} density=${dm.density} densityDpi=${dm.densityDpi} ($densityClass)")
+            appendLine("screenPx=${dm.widthPixels}x${dm.heightPixels} screenDp=${(dm.widthPixels / dm.density).toInt()}x${(dm.heightPixels / dm.density).toInt()}")
+            appendLine("orientation=${if (isLandscape) "landscape" else "portrait"} tablet=$isTablet car=$isCar")
+            appendLine("screenLayout=0x${Integer.toHexString(cfg.screenLayout)} smallestWidthDp=${cfg.smallestScreenWidthDp}")
+        }
+        Log.i(TAG, report.replace("\n", " | "))
+        runCatching {
+            val base = getExternalFilesDir(null) ?: filesDir
+            val dir = File(base, "crash").apply { mkdirs() }
+            File(dir, "screen-metrics.txt").writeText(report)
         }
     }
 }

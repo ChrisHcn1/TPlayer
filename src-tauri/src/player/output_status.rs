@@ -34,14 +34,14 @@ pub struct OutputStatus {
     /// 独占端已写入设备的帧数（诊断用：持续为 0 表示渲染线程没有真正输出）
     pub frames_written: u64,
     /// 当前平台的输出链路能否交付 DoP（设置页据此**禁用** DSD 开关并说明原因，
-    /// 而不是让用户点下去才发现不支持）。平台编译期常量，见 `platform_backend::dop_supported`。
+    /// 而不是让用户点下去才发现不支持）。由 `platform_backend::dop_supported()` 运行期探测。
     #[serde(rename = "dsdSupported")]
     pub dsd_supported: bool,
     /// 实际输出设备 / 驱动名（ASIO 驱动名；WASAPI / 共享输出为空）。
     pub device: String,
     /// 源 DSD 采样率（DSF/DFF 的 1-bit 速率，0 表示 PCM 源）。
     pub dsd_rate: u32,
-    /// 当前是否以 DoP 直通输出。渲染链路尚未接入 DoP 打包，恒为 false。
+    /// 当前是否以 DoP 直通输出（WASAPI 独占 24-bit 容器 / ASIO 直通）。
     pub dop: bool,
 }
 

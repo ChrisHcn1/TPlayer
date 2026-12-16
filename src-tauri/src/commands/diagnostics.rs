@@ -113,16 +113,25 @@ pub async fn player_diagnostics(app: tauri::AppHandle) -> AppResult<DiagnosticsR
         tauri::async_runtime::spawn_blocking(move || {
             use tauri::Manager;
             let state = app.state::<AppState>();
-            let (eq, limiter, replaygain, crossfade, track_count) = {
+            // 分别短作用域读取 config / library，绝不同时持有两把锁：
+            // library 侧存在 library→config 的加锁路径（歌词/收藏等），
+            // 这里若 config→library 同时持锁即形成 AB-BA 死锁。
+            let (eq, limiter, replaygain, crossfade) = {
                 let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
-                let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     config.eq.clone(),
                     config.limiter.clone(),
                     config.replaygain.clone(),
                     config.crossfade.clone(),
-                    library.tracks().len(),
                 )
+            };
+            let track_count = {
+                let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+                library.tracks().unwrap_or_else(|e| {
+                    eprintln!("[diag] 读取曲目失败: {e}");
+                    Vec::new()
+                })
+                .len()
             };
             let device = query_output_device();
             (eq, limiter, replaygain, crossfade, track_count, device)

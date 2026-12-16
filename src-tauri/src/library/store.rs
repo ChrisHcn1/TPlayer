@@ -1,4 +1,4 @@
-//! 曲库存储：SQLite 持久化（WAL），增量事务写入
+﻿//! 曲库存储：SQLite 持久化（WAL），增量事务写入
 //!
 //! 历史：M0/M1 使用 library.json 全量读写，收藏/播放记录等任何小改动都会整体
 //! 序列化重写；2.0 起迁移到 SQLite（rusqlite bundled），首次启动自动导入旧
@@ -446,7 +446,7 @@ impl LibraryStore {
     /// 前端「SACD 专辑页」的立体声/5.1 切换需要它们。普通列表（全部歌曲 /
     /// 艺术家 / 统计）的 5.1 去重分别在 SQL 侧（stats/artists/albums）与
     /// 前端 store（tracks 与 allTracks 分离）完成。
-    pub fn tracks(&self) -> Vec<Track> {
+    pub fn tracks(&self) -> AppResult<Vec<Track>> {
         // 过滤被 CUE 分轨引用的整碟大文件（同一张碟不重复展示）
         // 同一首歌（同主艺人+标题+专辑+格式）放在不同目录 → 只保留一条；格式不同则都保留
         let sql = format!(
@@ -459,51 +459,69 @@ impl LibraryStore {
             cue_cond_visible(),
             song_cond_visible()
         );
-        let mut stmt = self.conn.prepare(&sql).expect("prepare tracks");
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| AppError::Library(format!("准备曲目查询失败: {e}")))?;
         let rows = stmt
             .query_map([], row_to_track)
-            .expect("query tracks");
-        rows.flatten().collect()
+            .map_err(|e| AppError::Library(format!("查询曲目失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
-    /// 全文搜索（FTS5 trigram）：返回按相关度排序的曲目。
+    /// 全文搜索：返回按相关度排序的曲目。
     ///
-    /// trigram 把关键词按 3 字符切片匹配，天然支持中文子串与英文片段，
-    /// 无需用户分词。查询串整体加双引号作为短语，避免 `*` / `"` 等被当作
-    /// FTS 语法（转义内部双引号）。短于 3 字符时退化为 LIKE 前缀匹配
-    /// （trigram 不支持 <3 字符的 MATCH）。
-    pub fn search(&self, query: &str, limit: usize) -> Vec<Track> {
+    /// # 匹配模式
+    /// - `"fuzzy"`（默认）：FTS5 trigram，按 3 字符切片匹配，天然支持中文子串与英文片段，
+    ///   无需用户分词。查询串整体加双引号作为短语，避免 `*` / `"` 等被当作 FTS 语法
+    ///   （转义内部双引号）。短于 3 字符时退化为 LIKE 前缀匹配（trigram 不支持 <3 字符）。
+    /// - `"exact"`：精确子串，用 `LIKE '%q%' COLLATE NOCASE` 覆盖 title / album / artists_json，
+    ///   ORDER BY 让 title 命中排在前面、added_at 次优先，避免 FTS 的分词偏差。
+    ///
+    /// 全部用绑定参数传入查询串，绝不拼接进 SQL（防注入 / 防 FTS 语法误解析）。
+    pub fn search(&self, query: &str, limit: usize, mode: &str) -> Vec<Track> {
         let q = query.trim();
         if q.is_empty() {
             return Vec::new();
         }
         let limit = limit.clamp(1, 500);
-        if q.chars().count() >= 3 {
-            // 整体加双引号作为短语查询；内部双引号翻倍转义。
-            // 用绑定参数传入，绝不拼接进 SQL（防注入 / 防 FTS 语法误解析）。
-            let phrase = format!("\"{}\"", q.replace('"', "\"\""));
-            let mut stmt = match self.conn.prepare(
-                "SELECT t.* FROM tracks_fts f
-                 JOIN tracks t ON t.rowid = f.rowid
-                 WHERE tracks_fts MATCH ?1
-                 ORDER BY bm25(tracks_fts), t.added_at
-                 LIMIT ?2",
-            ) {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-            let rows = match stmt.query_map(rusqlite::params![phrase, limit], row_to_track) {
-                Ok(rows) => rows,
-                Err(_) => return Vec::new(),
-            };
-            return rows.flatten().collect();
+        let fuzzy = mode.ne("exact"); // 未知值一律走 fuzzy 兜底
+
+        if fuzzy {
+            if q.chars().count() >= 3 {
+                // 整体加双引号作为短语查询；内部双引号翻倍转义。
+                let phrase = format!("\"{}\"", q.replace('"', "\"\""));
+                let mut stmt = match self.conn.prepare(
+                    "SELECT t.* FROM tracks_fts f
+                     JOIN tracks t ON t.rowid = f.rowid
+                     WHERE tracks_fts MATCH ?1
+                     ORDER BY bm25(tracks_fts), t.added_at
+                     LIMIT ?2",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return Vec::new(),
+                };
+                let rows = match stmt.query_map(rusqlite::params![phrase, limit], row_to_track) {
+                    Ok(rows) => rows,
+                    Err(_) => return Vec::new(),
+                };
+                return rows.flatten().collect();
+            }
+            // 短词（<3 字符）trigram 无法 MATCH，用 LIKE 兜底。
         }
-        // 短词（<3 字符）trigram 无法 MATCH，用 LIKE 兜底。
+
+        // exact 模式（或 fuzzy 模式下短词兜底）→ LIKE COLLATE NOCASE
         let pattern = format!("%{q}%");
         let mut stmt = match self.conn.prepare(
             "SELECT * FROM tracks
-             WHERE title LIKE ?1 OR album LIKE ?1 OR artists_json LIKE ?1
-             ORDER BY added_at LIMIT ?2",
+             WHERE title LIKE ?1 COLLATE NOCASE
+                OR album LIKE ?1 COLLATE NOCASE
+                OR artists_json LIKE ?1 COLLATE NOCASE
+             ORDER BY
+                 CASE WHEN title LIKE ?1 COLLATE NOCASE THEN 0 ELSE 1 END,
+                 CASE WHEN album LIKE ?1 COLLATE NOCASE THEN 0 ELSE 1 END,
+                 added_at DESC
+             LIMIT ?2",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -556,22 +574,32 @@ impl LibraryStore {
 
     /// 两阶段懒加载：返回所有尚未解析元数据的占位轨道（metadata_pending = 1）。
     /// 供后台补解析（backfill）与「播放时按需解析」流程使用。
-    pub fn pending_tracks(&self) -> Vec<Track> {
+    pub fn pending_tracks(&self) -> AppResult<Vec<Track>> {
         let sql = "SELECT * FROM tracks WHERE metadata_pending = 1 ORDER BY added_at, id";
-        let mut stmt = self.conn.prepare(sql).expect("prepare pending_tracks");
-        let rows = stmt.query_map([], row_to_track).expect("query pending_tracks");
-        rows.flatten().collect()
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| AppError::Library(format!("准备占位曲目查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([], row_to_track)
+            .map_err(|e| AppError::Library(format!("查询占位曲目失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 库内全部 CUE 分轨（后台补解析用）。
     ///
     /// 用途：判断某张整碟镜像是否已经被 CUE 拆成分轨（已入库且 cue 未变更时
     /// 无需重复解析，只把整碟占位移除即可），避免每次扫描都重解析全部 CUE。
-    pub fn cue_tracks(&self) -> Vec<Track> {
+    pub fn cue_tracks(&self) -> AppResult<Vec<Track>> {
         let sql = "SELECT * FROM tracks WHERE is_cue = 1 ORDER BY added_at, id";
-        let mut stmt = self.conn.prepare(sql).expect("prepare cue_tracks");
-        let rows = stmt.query_map([], row_to_track).expect("query cue_tracks");
-        rows.flatten().collect()
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| AppError::Library(format!("准备 CUE 分轨查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([], row_to_track)
+            .map_err(|e| AppError::Library(format!("查询 CUE 分轨失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 供跨设备交接匹配使用的全量曲目。
@@ -579,16 +607,16 @@ impl LibraryStore {
     /// 与 [`Self::tracks`] 的区别：**不做** CUE 整碟镜像过滤，也**不做**「同一首歌」
     /// 去重 —— 匹配要尽可能看到所有可播放条目（CUE / SACD 分轨、本地副本），
     /// 否则跨设备时会误报「本机未找到对应曲目」。
-    pub fn tracks_for_matching(&self) -> Vec<Track> {
+    pub fn tracks_for_matching(&self) -> AppResult<Vec<Track>> {
         let sql = "SELECT * FROM tracks ORDER BY added_at, id";
         let mut stmt = self
             .conn
             .prepare(sql)
-            .expect("prepare tracks_for_matching");
+            .map_err(|e| AppError::Library(format!("准备交接匹配查询失败: {e}")))?;
         let rows = stmt
             .query_map([], row_to_track)
-            .expect("query tracks_for_matching");
-        rows.flatten().collect()
+            .map_err(|e| AppError::Library(format!("查询交接匹配曲目失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     // ——— 无网同步续播：曲目身份与指纹缓存（后台回填用） ———
@@ -732,14 +760,14 @@ impl LibraryStore {
 
     // ——— 无网同步续播：已配对设备 ———
 
-    pub fn sync_pairings(&self) -> Vec<SyncPairingRecord> {
-        let mut stmt = match self.conn.prepare(
-            "SELECT device_id, name, public_key, paired_at
+    pub fn sync_pairings(&self) -> AppResult<Vec<SyncPairingRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT device_id, name, public_key, paired_at
              FROM sync_pairings ORDER BY paired_at DESC",
-        ) {
-            Ok(stmt) => stmt,
-            Err(_) => return Vec::new(),
-        };
+            )
+            .map_err(|e| AppError::Library(format!("准备同步配对查询失败: {e}")))?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(SyncPairingRecord {
@@ -749,8 +777,8 @@ impl LibraryStore {
                     paired_at: row.get(3)?,
                 })
             })
-            .expect("query sync_pairings");
-        rows.flatten().collect()
+            .map_err(|e| AppError::Library(format!("查询同步配对失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     pub fn sync_save_pairing(&mut self, record: &SyncPairingRecord) -> AppResult<()> {
@@ -793,18 +821,18 @@ impl LibraryStore {
         })
     }
 
-    pub fn sync_peers(&self) -> Vec<SyncPeerRecord> {
-        let mut stmt = match self.conn.prepare(
-            "SELECT device_id, name, public_key, tcp_port, last_seen, address
+    pub fn sync_peers(&self) -> AppResult<Vec<SyncPeerRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT device_id, name, public_key, tcp_port, last_seen, address
              FROM sync_peers ORDER BY last_seen DESC",
-        ) {
-            Ok(stmt) => stmt,
-            Err(_) => return Vec::new(),
-        };
+            )
+            .map_err(|e| AppError::Library(format!("准备同步设备查询失败: {e}")))?;
         let rows = stmt
             .query_map([], Self::sync_peer_from_row)
-            .expect("query sync_peers");
-        rows.flatten().collect()
+            .map_err(|e| AppError::Library(format!("查询同步设备失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 按设备 ID 取单条记忆记录：重启后发现广播不通时，`connect_peer`
@@ -895,11 +923,11 @@ impl LibraryStore {
         Ok(())
     }
 
-    fn play_events_since(&self, sql: &str, key: &str, since: i64) -> Vec<PlayEvent> {
-        let mut stmt = match self.conn.prepare(sql) {
-            Ok(stmt) => stmt,
-            Err(_) => return Vec::new(),
-        };
+    fn play_events_since(&self, sql: &str, key: &str, since: i64) -> AppResult<Vec<PlayEvent>> {
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| AppError::Library(format!("准备播放事件查询失败: {e}")))?;
         let rows = stmt
             .query_map(params![key, since], |row| {
                 Ok(PlayEvent {
@@ -911,12 +939,12 @@ impl LibraryStore {
                     bypass: row.get::<_, i64>(5)? != 0,
                 })
             })
-            .expect("query play_events");
-        rows.flatten().collect()
+            .map_err(|e| AppError::Library(format!("查询播放事件失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 某上下文在 `since` 之后收口的播放事件（上下文隔离作用域用）。
-    pub fn play_events_in_context(&self, context_key: &str, since: i64) -> Vec<PlayEvent> {
+    pub fn play_events_in_context(&self, context_key: &str, since: i64) -> AppResult<Vec<PlayEvent>> {
         self.play_events_since(
             "SELECT track_id, context_key, ended_at, played_ms, completed, bypass
              FROM play_events
@@ -927,7 +955,7 @@ impl LibraryStore {
     }
 
     /// 全部上下文在 `since` 之后收口的播放事件（全局作用域用）。
-    pub fn play_events_all_contexts(&self, since: i64) -> Vec<PlayEvent> {
+    pub fn play_events_all_contexts(&self, since: i64) -> AppResult<Vec<PlayEvent>> {
         self.play_events_since(
             "SELECT track_id, context_key, ended_at, played_ms, completed, bypass
              FROM play_events
@@ -938,15 +966,15 @@ impl LibraryStore {
     }
 
     /// 某曲目的最近播放事件（最多 `limit` 条，按结束时间倒序）。
-    pub fn play_events_for_track(&self, track_id: &str, limit: i64) -> Vec<PlayEvent> {
-        let mut stmt = match self.conn.prepare(
-            "SELECT track_id, context_key, ended_at, played_ms, completed, bypass
+    pub fn play_events_for_track(&self, track_id: &str, limit: i64) -> AppResult<Vec<PlayEvent>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT track_id, context_key, ended_at, played_ms, completed, bypass
              FROM play_events WHERE track_id = ?1
              ORDER BY ended_at DESC LIMIT ?2",
-        ) {
-            Ok(stmt) => stmt,
-            Err(_) => return Vec::new(),
-        };
+            )
+            .map_err(|e| AppError::Library(format!("准备曲目播放事件查询失败: {e}")))?;
         let rows = stmt
             .query_map(params![track_id, limit], |row| {
                 Ok(PlayEvent {
@@ -958,8 +986,8 @@ impl LibraryStore {
                     bypass: row.get::<_, i64>(5)? != 0,
                 })
             })
-            .expect("query play_events_for_track");
-        rows.flatten().collect()
+            .map_err(|e| AppError::Library(format!("查询曲目播放事件失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 裁剪超过保留期的播放事件，返回删除条数。
@@ -1058,6 +1086,112 @@ impl LibraryStore {
             )
             .map_err(|e| AppError::Library(format!("写入 ReplayGain 增益失败: {e}")))?;
         Ok(())
+    }
+
+    /// 响度分析覆盖率：`(已分析曲目数, 可分析曲目总数)`。
+    ///
+    /// 「已分析」= `replaygain_db` / `replaygain_peak` 齐备（内嵌标签或后台分析写回）。
+    /// 只统计**普通轨**：CUE / SACD 虚拟轨与 ISO 占位共享同一份音频，单独分析既
+    /// 重复又无意义，计入总数会让覆盖率永远到不了 100%。
+    pub fn replaygain_coverage(&self) -> (i64, i64) {
+        let total: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tracks \
+                 WHERE is_cue = 0 AND is_sacd = 0 AND iso_placeholder = 0 \
+                   AND file_path IS NOT NULL AND file_path <> ''",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let analyzed: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tracks \
+                 WHERE is_cue = 0 AND is_sacd = 0 AND iso_placeholder = 0 \
+                   AND file_path IS NOT NULL AND file_path <> '' \
+                   AND replaygain_db IS NOT NULL AND replaygain_peak IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        (analyzed, total)
+    }
+
+    /// 已分析曲目增益的中位数（dB）；无任何已分析曲目时返回 None。
+    ///
+    /// 供播放侧给「无标签且未分析」的曲目做临时兜底增益（见
+    /// [`crate::replaygain::median_gain_db`]），避免冷启动期音量忽大忽小。
+    pub fn replaygain_median_db(&self) -> Option<f32> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT replaygain_db FROM tracks \
+                 WHERE replaygain_db IS NOT NULL AND replaygain_peak IS NOT NULL \
+                 LIMIT 20000",
+            )
+            .ok()?;
+        let values: Vec<f32> = stmt
+            .query_map([], |row| row.get::<_, f64>(0))
+            .ok()?
+            .flatten()
+            .map(|v| v as f32)
+            .collect();
+        crate::replaygain::median_gain_db(&values)
+    }
+
+    /// 待分析响度的曲目 `(id, file_path)`：普通轨且增益 / 峰值均缺失。
+    ///
+    /// `limit` 约束单批数量，避免一次性把上万首塞进内存；调用方按批循环。
+    pub fn tracks_missing_replaygain(&self, limit: usize) -> Vec<(String, String)> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT id, file_path FROM tracks \
+             WHERE is_cue = 0 AND is_sacd = 0 AND iso_placeholder = 0 \
+               AND file_path IS NOT NULL AND file_path <> '' \
+               AND (replaygain_db IS NULL OR replaygain_peak IS NULL) \
+             ORDER BY id LIMIT ?1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map(params![limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            Ok(rows) => rows,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
+    }
+
+    /// 待「强制重新分析」的曲目 `(id, file_path)`：**不看**现有增益，覆盖内嵌标签值。
+    ///
+    /// 与 [`Self::tracks_missing_replaygain`] 的区别：那个只挑「没有数据」的曲目，
+    /// 因此扫描时从文件内嵌 ReplayGain 标签写入的值永远不会被自算 EBU R128 值覆盖，
+    /// 标签值（常来自第三方工具、参考响度各异）与自算值混源，是车机音量忽大忽小的
+    /// 主要残留原因。本方法把**全部普通轨**纳入候选，分析后统一写回自算增益。
+    ///
+    /// 排序保证反复调用能**持续向前推进**：先处理从未分析过（无 `track_loudness`
+    /// 行）的曲目，再按 `analyzed_at` 由旧到新，最后按 id 兜底。这样「重新分析全部」
+    /// 不会被同一批头部曲目反复占用配额，用户每点一次都覆盖到新的一批。
+    pub fn tracks_reanalyze_candidates(&self, limit: usize) -> Vec<(String, String)> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT t.id, t.file_path FROM tracks t \
+             LEFT JOIN track_loudness l ON l.track_id = t.id \
+             WHERE t.is_cue = 0 AND t.is_sacd = 0 AND t.iso_placeholder = 0 \
+               AND t.file_path IS NOT NULL AND t.file_path <> '' \
+             ORDER BY (l.analyzed_at IS NULL) DESC, l.analyzed_at ASC, t.id ASC \
+             LIMIT ?1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map(params![limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            Ok(rows) => rows,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
     }
 
     /// 设置用户星级评分（0~5；None 清除评分）。与收藏类似，仅写 DB，
@@ -1274,7 +1408,7 @@ impl LibraryStore {
         Ok(updated)
     }
 
-    pub fn tracks_of_album(&self, album_id: &str) -> Vec<Track> {
+    pub fn tracks_of_album(&self, album_id: &str) -> AppResult<Vec<Track>> {
         let sql = format!(
             "{}
              SELECT v.* FROM _vk v
@@ -1285,15 +1419,18 @@ impl LibraryStore {
             cue_cond_visible(),
             song_cond_visible()
         );
-        let mut stmt = self.conn.prepare(&sql).expect("prepare tracks_of_album");
-        stmt.query_map([album_id], row_to_track)
-            .expect("query tracks_of_album")
-            .flatten()
-            .collect()
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| AppError::Library(format!("准备专辑曲目查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([album_id], row_to_track)
+            .map_err(|e| AppError::Library(format!("查询专辑曲目失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 艺术家参与（任一阵位）的全部曲目，与前端 artists.includes 口径一致
-    pub fn tracks_of_artist(&self, artist: &str) -> Vec<Track> {
+    pub fn tracks_of_artist(&self, artist: &str) -> AppResult<Vec<Track>> {
         let sql = format!(
             "{}
              SELECT v.* FROM _vk v
@@ -1305,17 +1442,20 @@ impl LibraryStore {
             cue_cond_visible(),
             song_cond_visible()
         );
-        let mut stmt = self.conn.prepare(&sql).expect("prepare tracks_of_artist");
-        stmt.query_map([artist], row_to_track)
-            .expect("query tracks_of_artist")
-            .flatten()
-            .collect()
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| AppError::Library(format!("准备艺术家曲目查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([artist], row_to_track)
+            .map_err(|e| AppError::Library(format!("查询艺术家曲目失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     ///
     /// 分组封面候选曲目（封面聚合命令用）：
     /// 扫描期确认带内嵌封面的优先，其次音轨号升序，上限 30 首。
-    pub fn cover_candidates_of_album(&self, album_id: &str, limit: usize) -> Vec<Track> {
+    pub fn cover_candidates_of_album(&self, album_id: &str, limit: usize) -> AppResult<Vec<Track>> {
         let sql = format!(
             "{}
              SELECT v.* FROM _vk v
@@ -1328,14 +1468,14 @@ impl LibraryStore {
         let mut stmt = self
             .conn
             .prepare(&sql)
-            .expect("prepare cover_candidates_of_album");
-        stmt.query_map(params![album_id, limit as i64], row_to_track)
-            .expect("query cover_candidates_of_album")
-            .flatten()
-            .collect()
+            .map_err(|e| AppError::Library(format!("准备专辑封面候选查询失败: {e}")))?;
+        let rows = stmt
+            .query_map(params![album_id, limit as i64], row_to_track)
+            .map_err(|e| AppError::Library(format!("查询专辑封面候选失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
-    pub fn cover_candidates_of_artist(&self, artist: &str, limit: usize) -> Vec<Track> {
+    pub fn cover_candidates_of_artist(&self, artist: &str, limit: usize) -> AppResult<Vec<Track>> {
         let sql = format!(
             "{}
              SELECT DISTINCT v.* FROM _vk v
@@ -1349,34 +1489,34 @@ impl LibraryStore {
         let mut stmt = self
             .conn
             .prepare(&sql)
-            .expect("prepare cover_candidates_of_artist");
-        stmt.query_map(params![artist, limit as i64], row_to_track)
-            .expect("query cover_candidates_of_artist")
-            .flatten()
-            .collect()
+            .map_err(|e| AppError::Library(format!("准备艺术家封面候选查询失败: {e}")))?;
+        let rows = stmt
+            .query_map(params![artist, limit as i64], row_to_track)
+            .map_err(|e| AppError::Library(format!("查询艺术家封面候选失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 增量扫描基线：(id, file_path, modified_at, metadata_pending)
     ///
     /// `metadata_pending` 供扫描判定：占位（未解析）条目即使 mtime 未变也要重新解析，
     /// 避免历史遗留的 0:00 占位因「mtime 未变被跳过」而永远拿不到真实时长。
-    pub fn scan_snapshot(&self) -> Vec<(String, String, Option<String>, i64, bool)> {
+    pub fn scan_snapshot(&self) -> AppResult<Vec<(String, String, Option<String>, i64, bool)>> {
         let mut stmt = self
             .conn
             .prepare("SELECT id, file_path, cue_source, modified_at, metadata_pending FROM tracks")
-            .expect("prepare scan_snapshot");
-        stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)? != 0,
-            ))
-        })
-        .expect("query scan_snapshot")
-        .flatten()
-        .collect()
+            .map_err(|e| AppError::Library(format!("准备扫描基线查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                ))
+            })
+            .map_err(|e| AppError::Library(format!("查询扫描基线失败: {e}")))?;
+        Ok(rows.flatten().collect())
 }
 
 /// 扫描根目录指纹清单（`meta.scan_roots_mtime`）的键名。
@@ -1493,14 +1633,14 @@ pub fn load_scan_roots(&self) -> Option<Vec<(String, i64)>> {
     /// 一次查询返回全部聚合数据（专辑 / CUE / SACD / 艺术家 / 统计）。
     /// 前端 `refreshAggregates()` 改为调用单一命令，避免 5 次独立 IPC
     /// 在大曲库下重复执行相似的去重 SQL。
-    pub fn aggregates(&self) -> LibraryAggregates {
-        LibraryAggregates {
-            albums: self.albums(),
-            cue_albums: self.cue_albums(),
-            sacd_albums: self.sacd_albums(),
-            artists: self.artists(),
+    pub fn aggregates(&self) -> AppResult<LibraryAggregates> {
+        Ok(LibraryAggregates {
+            albums: self.albums()?,
+            cue_albums: self.cue_albums()?,
+            sacd_albums: self.sacd_albums()?,
+            artists: self.artists()?,
             stats: self.stats(),
-        }
+        })
     }
 
     /// 按专辑聚合：每组取音轨号最小者为代表（artists/year）。
@@ -1508,7 +1648,7 @@ pub fn load_scan_roots(&self) -> Option<Vec<(String, i64)>> {
     /// 二者互不重叠（由 tracks.is_cue 区分）。
     /// 专辑聚合模式：normal=普通专辑（排除 CUE / SACD 虚拟专辑），
     /// cue=CUE 分轨专辑，sacd=SACD ISO 分轨专辑（三者互不重叠）。
-    fn albums_filtered(&self, mode: &str) -> Vec<Album> {
+    fn albums_filtered(&self, mode: &str) -> AppResult<Vec<Album>> {
         // normal 模式额外排除「被 CUE 分轨引用的整碟大文件」所在专辑，
         // 避免同一张碟既出现在分轨专辑页、又以整碟形式出现在普通专辑页。
         // 同一首歌跨目录重复副本只计一次（格式不同则都计）
@@ -1557,50 +1697,53 @@ pub fn load_scan_roots(&self) -> Option<Vec<(String, i64)>> {
             ORDER BY album
             "#
         );
-        let mut stmt = self.conn.prepare(&sql).expect("prepare albums");
-        stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let artists_json: String = row.get(2)?;
-            let year: Option<i64> = row.get(3)?;
-            let is_cue: i64 = row.get(4)?;
-            let is_sacd: i64 = row.get(5)?;
-            let track_count: i64 = row.get(6)?;
-            let has_cover: i64 = row.get(7)?;
-            let artists = serde_json::from_str::<Vec<String>>(&artists_json).unwrap_or_default();
-            Ok(Album {
-                id,
-                name,
-                artists,
-                year: year.map(|y| y as u32),
-                track_count: track_count as u32,
-                has_cover: has_cover != 0,
-                is_cue: is_cue != 0,
-                is_sacd: is_sacd != 0,
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| AppError::Library(format!("准备专辑聚合查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let artists_json: String = row.get(2)?;
+                let year: Option<i64> = row.get(3)?;
+                let is_cue: i64 = row.get(4)?;
+                let is_sacd: i64 = row.get(5)?;
+                let track_count: i64 = row.get(6)?;
+                let has_cover: i64 = row.get(7)?;
+                let artists = serde_json::from_str::<Vec<String>>(&artists_json).unwrap_or_default();
+                Ok(Album {
+                    id,
+                    name,
+                    artists,
+                    year: year.map(|y| y as u32),
+                    track_count: track_count as u32,
+                    has_cover: has_cover != 0,
+                    is_cue: is_cue != 0,
+                    is_sacd: is_sacd != 0,
+                })
             })
-        })
-        .expect("query albums")
-        .flatten()
-        .collect()
+            .map_err(|e| AppError::Library(format!("查询专辑聚合失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     /// 普通专辑（不含 CUE / SACD 分轨专辑；虚拟专辑由独立入口承载）
-    pub fn albums(&self) -> Vec<Album> {
+    pub fn albums(&self) -> AppResult<Vec<Album>> {
         self.albums_filtered("normal")
     }
 
     /// CUE 分轨专辑（整盘镜像拆出的虚拟专辑）
-    pub fn cue_albums(&self) -> Vec<Album> {
+    pub fn cue_albums(&self) -> AppResult<Vec<Album>> {
         self.albums_filtered("cue")
     }
 
     /// SACD ISO 分轨专辑（整张 ISO 拆出的虚拟多轨专辑）
-    pub fn sacd_albums(&self) -> Vec<Album> {
+    pub fn sacd_albums(&self) -> AppResult<Vec<Album>> {
         self.albums_filtered("sacd")
     }
 
     /// 按艺术家聚合（曲目数 / 去重专辑数）
-    pub fn artists(&self) -> Vec<Artist> {
+    pub fn artists(&self) -> AppResult<Vec<Artist>> {
         let multich_cond = not_sacd_multich("v");
         let sql = format!(
             r#"
@@ -1620,34 +1763,37 @@ pub fn load_scan_roots(&self) -> Option<Vec<(String, i64)>> {
             multich_cond,
             song_cond_visible()
         );
-        let mut stmt = self.conn.prepare(&sql).expect("prepare artists");
-        stmt.query_map([], |row| {
-            let name: String = row.get(0)?;
-            let track_count: i64 = row.get(1)?;
-            let album_count: i64 = row.get(2)?;
-            Ok(Artist {
-                id: format!("artist:{}", name),
-                name,
-                album_count: album_count as u32,
-                track_count: track_count as u32,
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| AppError::Library(format!("准备艺术家聚合查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let name: String = row.get(0)?;
+                let track_count: i64 = row.get(1)?;
+                let album_count: i64 = row.get(2)?;
+                Ok(Artist {
+                    id: format!("artist:{}", name),
+                    name,
+                    album_count: album_count as u32,
+                    track_count: track_count as u32,
+                })
             })
-        })
-        .expect("query artists")
-        .flatten()
-        .collect()
+            .map_err(|e| AppError::Library(format!("查询艺术家聚合失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     // ---- 收藏 ----
 
-    pub fn favorite_ids(&self) -> Vec<String> {
+    pub fn favorite_ids(&self) -> AppResult<Vec<String>> {
         let mut stmt = self
             .conn
             .prepare("SELECT track_id FROM favorites ORDER BY added_at")
-            .expect("prepare favorites");
-        stmt.query_map([], |row| row.get::<_, String>(0))
-            .expect("query favorites")
-            .flatten()
-            .collect()
+            .map_err(|e| AppError::Library(format!("准备收藏查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| AppError::Library(format!("查询收藏失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     pub fn set_favorite(&mut self, track_id: &str, favorite: bool) -> AppResult<()> {
@@ -1695,20 +1841,20 @@ pub fn load_scan_roots(&self) -> Option<Vec<(String, i64)>> {
 
     // ---- 最近播放 ----
 
-    pub fn recent(&self) -> Vec<RecentEntry> {
+    pub fn recent(&self) -> AppResult<Vec<RecentEntry>> {
         let mut stmt = self
             .conn
             .prepare("SELECT track_id, played_at FROM recent ORDER BY played_at DESC LIMIT 200")
-            .expect("prepare recent");
-        stmt.query_map([], |row| {
-            Ok(RecentEntry {
-                track_id: row.get(0)?,
-                played_at: row.get(1)?,
+            .map_err(|e| AppError::Library(format!("准备最近播放查询失败: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RecentEntry {
+                    track_id: row.get(0)?,
+                    played_at: row.get(1)?,
+                })
             })
-        })
-        .expect("query recent")
-        .flatten()
-        .collect()
+            .map_err(|e| AppError::Library(format!("查询最近播放失败: {e}")))?;
+        Ok(rows.flatten().collect())
     }
 
     pub fn record_played(&mut self, track_id: &str) -> AppResult<()> {
@@ -1738,40 +1884,43 @@ pub fn load_scan_roots(&self) -> Option<Vec<(String, i64)>> {
 
     // ---- 歌单 ----
 
-    pub fn playlists(&self) -> Vec<Playlist> {
-        let mut list: Vec<Playlist> = self
-            .conn
-            .prepare(
-                "SELECT id, name, description, created_at, updated_at, is_system, is_smart, rule_json
+    pub fn playlists(&self) -> AppResult<Vec<Playlist>> {
+        let mut list: Vec<Playlist> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, name, description, created_at, updated_at, is_system, is_smart, rule_json
                  FROM playlists ORDER BY created_at, id",
-            )
-            .expect("prepare playlists")
-            .query_map([], |row| {
-                Ok(PlaylistRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    description: row.get(2)?,
-                    created_at: row.get(3)?,
-                    updated_at: row.get(4)?,
-                    is_system: row.get::<_, i64>(5)? != 0,
-                    is_smart: row.get::<_, i64>(6).unwrap_or(0) != 0,
-                    rule_json: row.get(7).unwrap_or(None),
+                )
+                .map_err(|e| AppError::Library(format!("准备歌单查询失败: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PlaylistRow {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        description: row.get(2)?,
+                        created_at: row.get(3)?,
+                        updated_at: row.get(4)?,
+                        is_system: row.get::<_, i64>(5)? != 0,
+                        is_smart: row.get::<_, i64>(6).unwrap_or(0) != 0,
+                        rule_json: row.get(7).unwrap_or(None),
+                    })
                 })
-            })
-            .expect("query playlists")
-            .flatten()
-            .map(|row| Playlist {
-                id: row.id,
-                name: row.name,
-                description: row.description,
-                track_ids: Vec::new(),
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-                is_system: row.is_system,
-                is_smart: row.is_smart,
-                rule_json: row.rule_json,
-            })
-            .collect();
+                .map_err(|e| AppError::Library(format!("查询歌单失败: {e}")))?;
+            rows.flatten()
+                .map(|row| Playlist {
+                    id: row.id,
+                    name: row.name,
+                    description: row.description,
+                    track_ids: Vec::new(),
+                    created_at: row.created_at,
+                    updated_at: row.updated_at,
+                    is_system: row.is_system,
+                    is_smart: row.is_smart,
+                    rule_json: row.rule_json,
+                })
+                .collect()
+        };
 
         // 单次查询取出所有歌单的曲目映射，避免每个歌单一条 SQL（N+1）
         let mut by_playlist: std::collections::HashMap<String, Vec<String>> =
@@ -1790,7 +1939,7 @@ pub fn load_scan_roots(&self) -> Option<Vec<(String, i64)>> {
         for playlist in &mut list {
             playlist.track_ids = by_playlist.remove(&playlist.id).unwrap_or_default();
         }
-        list
+        Ok(list)
     }
 
     /// 创建歌单。ID 用纳秒时间戳 + 进程内自增序号，避免同一秒内连点/并发创建
@@ -2284,8 +2433,15 @@ fn upsert_track(
             codec       = excluded.codec,
             codec_profile = excluded.codec_profile,
             has_cover   = excluded.has_cover,
-            replaygain_db   = excluded.replaygain_db,
-            replaygain_peak = excluded.replaygain_peak,
+            -- 自算响度优先：已有 track_loudness 行（后台 EBU R128 分析结果）时，
+            -- 重扫不回灌文件内嵌标签值，避免「标签值 / 自算值」混源（两者参考
+            -- 响度不同）导致车机音量忽大忽小；从未分析过的曲目仍按标签值入库。
+            replaygain_db   = CASE WHEN EXISTS(
+                                 SELECT 1 FROM track_loudness WHERE track_id = excluded.id)
+                               THEN replaygain_db ELSE excluded.replaygain_db END,
+            replaygain_peak = CASE WHEN EXISTS(
+                                 SELECT 1 FROM track_loudness WHERE track_id = excluded.id)
+                               THEN replaygain_peak ELSE excluded.replaygain_peak END,
             replaygain_album_db = excluded.replaygain_album_db,
             replaygain_album_peak = excluded.replaygain_album_peak,
             modified_at = excluded.modified_at,
@@ -2537,6 +2693,54 @@ mod tests {
         );
     }
 
+    /// 启动清理 WebDAV 回收站死曲目：群晖 WebDAV 把 `#` 编码成 `%23`，
+    /// 路径分段为 `%23recycle`。解码后必须被识别为垃圾路径并删除，
+    /// 否则这类曲目会长期留在列表里显示 0:00（占位无法回填）。
+    #[test]
+    fn purge_junk_webdav_tracks_removes_percent_encoded_recycle() {
+        let mut store = test_store();
+        insert_track(
+            &store,
+            "wd-junk",
+            "webdav://172.18.0.21:5005/sound/%23recycle/Music/a.flac",
+            "x",
+            false,
+        );
+        insert_track(
+            &store,
+            "wd-junk-upper",
+            "webdav://172.18.0.21:5005/sound/%23RECYCLE/Music/b.flac",
+            "x",
+            false,
+        );
+        insert_track(
+            &store,
+            "wd-junk-eadir",
+            "webdav://172.18.0.21:5005/music/%40eaDir/c.flac",
+            "x",
+            false,
+        );
+        insert_track(
+            &store,
+            "wd-ok",
+            "webdav://172.18.0.21:5005/music/Music/d.flac",
+            "x",
+            false,
+        );
+        // 本地回收站曲目不在本次清理范围（只处理 webdav:// 前缀）
+        insert_track(&store, "local-junk", r"E:\$RECYCLE.BIN\e.mp3", "x", false);
+
+        let removed = store.purge_junk_webdav_tracks().expect("purge");
+        assert_eq!(removed, 3, "应删除 3 条百分号编码的 WebDAV 回收站曲目");
+        let remaining: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(remaining, 2, "正常 WebDAV 曲目与本地曲目应保留");
+        // 幂等
+        assert_eq!(store.purge_junk_webdav_tracks().expect("purge again"), 0);
+    }
+
     /// W-03 入库兜底：upsert 拒绝垃圾路径，不产生任何行。
     #[test]
     fn upsert_track_rejects_junk_path() {
@@ -2607,28 +2811,28 @@ mod tests {
             )
             .expect("insert track");
         // 中文子串（trigram）："稻香" 与 "周杰伦" 都应命中。
-        assert_eq!(store.search("稻香", 10).len(), 1);
-        assert_eq!(store.search("周杰伦", 10).len(), 1);
+        assert_eq!(store.search("稻香", 10, "fuzzy").len(), 1);
+        assert_eq!(store.search("周杰伦", 10, "fuzzy").len(), 1);
         // 英文 / 专辑名
-        assert_eq!(store.search("叶惠美", 10).len(), 1);
-        assert!(store.search("不存在的歌", 10).is_empty());
+        assert_eq!(store.search("叶惠美", 10, "fuzzy").len(), 1);
+        assert!(store.search("不存在的歌", 10, "fuzzy").is_empty());
 
         // UPDATE 触发器：改名后旧词不命中、新词命中。
         store
             .conn
             .execute("UPDATE tracks SET title = '晴天' WHERE id = 't1'", [])
             .expect("update title");
-        assert!(store.search("稻香", 10).is_empty());
-        assert_eq!(store.search("晴天", 10).len(), 1);
+        assert!(store.search("稻香", 10, "fuzzy").is_empty());
+        assert_eq!(store.search("晴天", 10, "fuzzy").len(), 1);
 
         // DELETE 触发器：删除后不再命中。
         store.conn.execute("DELETE FROM tracks WHERE id = 't1'", []).expect("delete");
-        assert!(store.search("晴天", 10).is_empty());
+        assert!(store.search("晴天", 10, "fuzzy").is_empty());
     }
 
     /// 「全部歌曲」查询应隐藏整碟镜像
     fn visible_ids(store: &LibraryStore) -> Vec<String> {
-        store.tracks().into_iter().map(|t| t.id).collect()
+        store.tracks().expect("tracks").into_iter().map(|t| t.id).collect()
     }
 
     /// 插入一条带完整键（标题/艺人/专辑/格式）的曲目
@@ -2843,7 +3047,7 @@ mod tests {
         insert(&store.conn, "n1", "NormalAlbum", "Solo", 0, "album:NormalAlbum:Solo", 2023);
         insert(&store.conn, "c1", "CueAlbum", "Solo", 1, "album:CueAlbum:Solo", 2023);
 
-        let agg = store.aggregates();
+        let agg = store.aggregates().expect("aggregates");
         assert_eq!(agg.albums.len(), 1, "普通专辑应聚合出 1 张");
         assert_eq!(agg.cue_albums.len(), 1, "CUE 专辑应聚合出 1 张");
         assert_eq!(agg.artists.len(), 1, "艺术家应聚合出 1 位");
@@ -2888,14 +3092,14 @@ mod tests {
         let store = test_store();
         insert_cue(&store.conn, "cA", "Concert", "D:\\RootA", "ArtistA");
         insert_cue(&store.conn, "cB", "Concert", "E:\\RootB", "ArtistB");
-        let agg = store.aggregates();
+        let agg = store.aggregates().expect("aggregates");
         assert_eq!(agg.cue_albums.len(), 2, "不同目录的同名 CUE 专辑应各保留一张");
 
         // 同一目录同名 → 仍合并为一张（验证不会过度分裂，合辑等场景不受影响）
         let store2 = test_store();
         insert_cue(&store2.conn, "cC", "Concert", "D:\\Same", "ArtistA");
         insert_cue(&store2.conn, "cD", "Concert", "D:\\Same", "ArtistB");
-        let agg2 = store2.aggregates();
+        let agg2 = store2.aggregates().expect("aggregates");
         assert_eq!(agg2.cue_albums.len(), 1, "同一目录的同名 CUE 专辑应合并为一张");
     }
 
@@ -3316,7 +3520,7 @@ mod tests {
             "「全部歌曲」结果应与旧实现完全一致"
         );
 
-        let new_albums = store.albums();
+        let new_albums = store.albums().expect("albums");
         let new_albums_rows: Vec<_> = new_albums
             .iter()
             .map(|a| {
@@ -3338,6 +3542,7 @@ mod tests {
 
         let new_cue: Vec<_> = store
             .cue_albums()
+            .expect("cue_albums")
             .iter()
             .map(|a| {
                 (
@@ -3358,6 +3563,7 @@ mod tests {
 
         let new_sacd: Vec<_> = store
             .sacd_albums()
+            .expect("sacd_albums")
             .iter()
             .map(|a| {
                 (
@@ -3378,6 +3584,7 @@ mod tests {
 
         let new_artists: Vec<_> = store
             .artists()
+            .expect("artists")
             .iter()
             .map(|a| (a.name.clone(), a.track_count, a.album_count))
             .collect();
@@ -3403,6 +3610,7 @@ mod tests {
         for album_id in ["album:Album:ArtistA", "album:Opera:Queen", "sacd:disc"] {
             let new_ids: Vec<String> = store
                 .tracks_of_album(album_id)
+                .expect("tracks_of_album")
                 .into_iter()
                 .map(|t| t.id)
                 .collect();
@@ -3415,6 +3623,7 @@ mod tests {
         for artist in ["ArtistA", "Queen", "Nobody"] {
             let new_ids: Vec<String> = store
                 .tracks_of_artist(artist)
+                .expect("tracks_of_artist")
                 .into_iter()
                 .map(|t| t.id)
                 .collect();
@@ -3470,7 +3679,7 @@ mod tests {
         };
         store.apply_scan(&[track], &[]).expect("apply_scan");
 
-        let agg = store.aggregates();
+        let agg = store.aggregates().expect("aggregates");
         assert_eq!(agg.albums.len(), 1, "扫描后应聚合出 1 张普通专辑");
         assert_eq!(agg.artists.len(), 1, "扫描后应聚合出 1 位艺术家");
         assert_eq!(agg.albums[0].name, "AlbumA");
@@ -3493,13 +3702,13 @@ mod tests {
             .expect("insert legacy track");
 
         // 回填前：album_id 为 NULL、track_artists 为空 → 三列表空
-        let before = store.aggregates();
+        let before = store.aggregates().expect("aggregates");
         assert_eq!(before.albums.len(), 0, "回填前普通专辑应为空");
         assert_eq!(before.artists.len(), 0, "回填前艺术家应为空");
 
         crate::library::db::backfill_aggregates(&store.conn).expect("backfill");
 
-        let after = store.aggregates();
+        let after = store.aggregates().expect("aggregates");
         assert_eq!(after.albums.len(), 1, "回填后普通专辑应恢复 1 张");
         assert_eq!(after.artists.len(), 1, "回填后艺术家应恢复 1 位");
         assert_eq!(after.albums[0].name, "OldAlbum");
@@ -3586,7 +3795,19 @@ mod tests {
         let track = store.get_track("t1").unwrap();
         assert_eq!(track.file_path, r"D:\M\New Name.flac");
         assert_eq!(track.rating, Some(5));
-        assert!(store.favorite_ids().contains(&"t1".to_string()));
+        assert!(store.favorite_ids().expect("favorite_ids").contains(&"t1".to_string()));
+    }
+
+    /// R-05 回归：SQL 失败（表缺失 / DB 损坏）必须返回可展示错误，绝不 panic。
+    #[test]
+    fn sql_failure_returns_error_instead_of_panicking() {
+        let store = test_store();
+        store.conn.execute("DROP TABLE favorites", []).expect("drop favorites");
+        store.conn.execute("DROP TABLE recent", []).expect("drop recent");
+        let err = store.favorite_ids().expect_err("缺表应返回错误而非 panic");
+        assert!(matches!(err, AppError::Library(_)), "应为可展示的曲库错误: {err:?}");
+        let err = store.recent().expect_err("缺表应返回错误而非 panic");
+        assert!(matches!(err, AppError::Library(_)), "应为可展示的曲库错误: {err:?}");
     }
 
     /// 播放统计四元组落库 / 整组覆盖 / 合并（阶段 1 数据层闭环）。
@@ -3635,5 +3856,100 @@ mod tests {
         };
         store.save_playback_stats(&other).expect("save other");
         assert_eq!(store.all_playback_stats().len(), 2);
+    }
+
+    /// 响度统一增益源（一）：强制重分析候选 = **全部普通轨**，包含「已有内嵌
+    /// ReplayGain 标签值」的曲目——旧的缺失筛选会漏掉它们，导致标签值与自算值混源。
+    /// 顺序约定：未分析优先 → 已分析按 analyzed_at 由旧到新，保证反复调用持续推进。
+    #[test]
+    fn reanalyze_candidates_include_tagged_tracks_and_advance_by_age() {
+        let store = test_store();
+        insert_track(&store, "tagged", r"D:\M\tagged.flac", "a", false);
+        insert_track(&store, "fresh", r"D:\M\fresh.flac", "a", false);
+        insert_track(&store, "old", r"D:\M\old.flac", "a", false);
+        insert_track(&store, "cue", r"D:\M\cd.cue", "a", true);
+        insert_track(&store, "sacd", r"D:\M\disc.iso", "a", false);
+        store
+            .conn
+            .execute(
+                "UPDATE tracks SET replaygain_db = -3.0, replaygain_peak = 0.9 WHERE id = 'tagged'",
+                [],
+            )
+            .expect("tag");
+        store
+            .conn
+            .execute("UPDATE tracks SET is_sacd = 1 WHERE id = 'sacd'", [])
+            .expect("sacd");
+        for (id, at) in [("old", 10_i64), ("fresh", 90)] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO track_loudness(track_id, lufs, lra, peak_db, analyzed_at)
+                     VALUES(?1, -14.0, 5.0, -0.2, ?2)",
+                    params![id, at],
+                )
+                .expect("loudness");
+        }
+
+        // 缺失筛选：已有标签值的 tagged 被跳过（正是要修的漏项）
+        let missing: Vec<String> = store
+            .tracks_missing_replaygain(20)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!missing.contains(&"tagged".to_string()));
+        assert_eq!(missing.len(), 2);
+
+        // 重分析候选：普通轨全收，CUE / SACD 虚拟轨仍排除
+        let all: Vec<String> = store
+            .tracks_reanalyze_candidates(20)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(all, vec!["tagged", "old", "fresh"]);
+
+        // 分批推进：第一批吃掉未分析的 tagged + 最旧的 old，不重复占用配额
+        let first: Vec<String> = store
+            .tracks_reanalyze_candidates(2)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(first, vec!["tagged", "old"]);
+    }
+
+    /// 响度统一增益源（二）：重扫入库不得用内嵌标签值覆盖自算分析结果，
+    /// 否则库内增益又会混源；从未分析过的曲目仍按标签值入库。
+    #[test]
+    fn upsert_keeps_self_computed_gain_over_embedded_tag() {
+        let mut store = test_store();
+        insert_track(&store, "t1", r"D:\M\t1.flac", "a", false);
+        let mut track = store.get_track("t1").expect("track");
+        track.replaygain_db = Some(-3.0);
+        track.replaygain_peak = Some(0.90);
+
+        // 首次入库：无响度分析结果 → 采用内嵌标签值
+        {
+            let tx = store.conn.transaction().expect("tx");
+            upsert_track(&tx, &track).expect("upsert tag");
+            tx.commit().expect("commit");
+        }
+        let stored = store.get_track("t1").expect("track");
+        assert_eq!(stored.replaygain_db, Some(-3.0));
+
+        // 后台分析写回自算增益
+        store.set_loudness("t1", -20.0, 6.0, Some(-0.1)).expect("loudness");
+        store
+            .update_replaygain("t1", Some(7.0), Some(0.891_250_9))
+            .expect("update rg");
+
+        // 再扫一次（标签值仍是 -3.0）：自算值必须保留
+        {
+            let tx = store.conn.transaction().expect("tx");
+            upsert_track(&tx, &track).expect("upsert again");
+            tx.commit().expect("commit");
+        }
+        let kept = store.get_track("t1").expect("track");
+        assert_eq!(kept.replaygain_db, Some(7.0));
+        assert!((kept.replaygain_peak.unwrap() - 0.891_250_9).abs() < 1e-6);
     }
 }

@@ -114,8 +114,10 @@ watch(
 const currentLine = computed(() => {
   const l = lyricsStore.lyrics
   if (!l) return { text: '', translation: '' }
-  const idx = l.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1
-  const line = idx >= 0 ? l.lines[idx] : undefined
+  const idx = lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs)
+  // 未命中（静态歌词 / 进度还没到第一行）时回退首句，与触屏外壳、Android 原生悬浮窗
+  // 一致；否则「有歌词但没时间轴」的曲目会被误判成「无歌词」。
+  const line = l.lines[idx >= 0 ? idx : 0]
   return {
     text: toSingleLineLyric(line?.text ?? ''),
     translation: toSingleLineLyric(line?.translation ?? ''),

@@ -16,7 +16,6 @@ import { useLibraryStore } from '../../stores/library'
 import { useSettingsStore } from '../../stores/settings'
 import { PLATFORM_CAPS, isAndroid } from '../../utils/platform'
 import { importLocalDirs, listStorageRoots, syncLibraryTrees } from '../../services/androidLibrary'
-import { libraryService } from '../../services/library'
 import BaseButton from '../common/BaseButton.vue'
 import Icon from '../common/Icon.vue'
 import { t } from '../../i18n'
@@ -64,7 +63,7 @@ async function useDefaultMusic(): Promise<void> {
     } catch {
       // importLocalDirs 已入库，sync 失败不阻断扫描
     }
-    await libraryService.scan(true)
+    await libraryStore.scan(true)
   } catch {
     error.value = t('library.setup.defaultMusicFailed')
     // 默认目录不可用 / 用户拒绝：回退到设置页的目录选择流程，让用户自选

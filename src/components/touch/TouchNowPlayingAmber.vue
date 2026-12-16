@@ -420,7 +420,8 @@ function onTouchEnd(event: TouchEvent): void {
 .touch-npa {
   position: fixed;
   inset: 0;
-  z-index: var(--z-dropdown, 100);
+  /* 壳内整屏层：低于全屏接管（驾驶模式）与全局浮层（菜单 / 模态 / Toast） */
+  z-index: var(--z-shell-overlay, 100);
   display: flex;
   flex-direction: column;
   padding-top: var(--app-inset-top, 0px);

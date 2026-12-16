@@ -19,6 +19,7 @@ pub mod exclusive_sink;
 pub mod fade_gain;
 pub mod handle;
 pub mod adaptive;
+pub mod auto_eq;
 pub mod limiter;
 pub mod net_guard;
 pub mod output_mode;

@@ -26,6 +26,7 @@ import { useLibraryStore } from './stores/library'
 import { useLabStore } from './stores/lab'
 import { applyAmberUi } from './skins/amber'
 import { applyPenpotUi } from './skins/penpot'
+import { applyProUi } from './skins/pro'
 import { useUiThemeStore } from './stores/uiTheme'
 import { useFloatingLyrics } from './lab/features/floating-lyrics'
 import CarShell from './components/car/CarShell.vue'
@@ -104,7 +105,8 @@ import DepsSetupDialog from './components/common/DepsSetupDialog.vue'
 import ContextMenuHost from './components/common/ContextMenuHost.vue'
 import CommandPalette from './components/common/CommandPalette.vue'
 import Icon from './components/common/Icon.vue'
-import { initI18n, localizeStableCode, t } from './i18n'
+import ModernShell from './ui-pro/ModernShell.vue'
+import { initI18n, t } from './i18n'
 import { useWorkspaceWindow } from './services/workspaceWindow'
 import { ensureVisibleDesktopWidgets, restoreVisibleDesktopWidgets } from './lab/workspace/restoreWidgets'
 
@@ -376,6 +378,23 @@ watch(
 let insetsTimer: ReturnType<typeof setTimeout> | null = null
 /** 曲库后台补解析合帧定时器（在 onMounted 内赋值，卸载时统一清理） */
 let resolvedFlushTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 等主外壳完成一次真实绘制。
+ *
+ * 首屏 `/songs` 的空壳先绘制出来，再把 7000+ 条曲目注入响应式列表；
+ * 否则「曲库 IPC 回包 → 全量 computed → 虚拟列表首次挂载」会挤在同一帧，
+ * 用户看到的第一次主界面就是掉帧画面。
+ */
+function afterFirstPaint(): Promise<void> {
+  if (typeof requestAnimationFrame !== 'function') {
+    return new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  })
+}
+
 function onViewportResize(): void {
   if (caps.desktopLayout) return
   if (insetsTimer !== null) clearTimeout(insetsTimer)
@@ -554,22 +573,32 @@ async function bootstrapAndroidLibrary(): Promise<void> {
 
 /**
  * 实验室·触屏交互外壳（'touch-ui'）：移动端默认启用，桌面端不展示。
- * 默认只在用户从未设置过该开关时写入；用户主动退回经典界面后不再被启动覆盖。
- */
-
-const touchUiOn = computed(
-  () => isAndroid() && !caps.desktopLayout && labStoreForBackdrop.isEnabled('touch-ui'),
-)
-/** 车机主题：仅非桌面平台（Android/车机）通过实验室开关启用，桌面不显示入口 */
-const carShellOn = computed(
-  () => !caps.desktopLayout && labStoreForBackdrop.isEnabled('car-ui'),
-)
-
-/**
- * 统一界面主题（经典 / 琥珀金 / 多主题）：三者严格互斥，同一时刻仅一个激活。
  *
- * 两套新主题的令牌撤销 / 应用必须在**同一个 watch** 里成对执行：
- * 切换时先撤旧、再上新，避免出现两套令牌短暂共存造成的残留样式。
+ * 安卓车机强制 TouchShell：
+ *   经典桌面三栏侧栏(240px)+列表+右侧面板，在车机横屏上严重浪费空间；
+ *   PlayerBar 封面 40px、TrackRow 行高 36px 对车机触控完全不可达。
+ *   因此 Android 平台除非用户**显式**切回经典（localStorage 里有
+ *   'tplayer:force-classic' 标记），否则一律走 TouchShell。
+ *
+ * 同时保留 lab 开关：用户若手动关掉 touch-ui lab，也会回经典。
+ */
+const FORCE_CLASSIC_KEY = 'tplayer:force-classic'
+const forceClassic = computed(() => {
+  try { return localStorage.getItem(FORCE_CLASSIC_KEY) === '1' } catch { return false }
+})
+const isAndroidCarLike = computed(() => isAndroid() && !caps.desktopLayout)
+const touchUiOn = computed(
+  () => isAndroidCarLike.value && !forceClassic.value,
+)
+/** 车机主题：仅非桌面平台 + 实验室开关 + 经典强制标记不成立 */
+const carShellOn = computed(
+  () => isAndroidCarLike.value && !forceClassic.value && labStoreForBackdrop.isEnabled('car-ui'),
+)
+/**
+ * 统一界面主题（经典 / 琥珀金 / 多主题 / 现代）：四者严格互斥，同一时刻仅一个激活。
+ *
+ * 三套新主题的令牌撤销 / 应用必须在**同一个 watch** 里成对执行：
+ * 切换时先撤旧、再上新，避免出现多套令牌短暂共存造成的残留样式。
  */
 const uiThemeStore = useUiThemeStore()
 const activeUiTheme = computed(() => uiThemeStore.active)
@@ -579,6 +608,7 @@ watch(
   (theme) => {
     applyAmberUi(theme === 'amber')
     applyPenpotUi(theme === 'penpot')
+    applyProUi(theme === 'pro')
   },
   { immediate: true },
 )
@@ -587,6 +617,8 @@ watch(
 const penpotShellOn = computed(() => activeUiTheme.value === 'penpot' && caps.desktopLayout)
 /** 琥珀金界面·控制台外壳（仅桌面布局）：甲板常驻右侧取代底部播放条，交互模型全新 */
 const amberShellOn = computed(() => activeUiTheme.value === 'amber' && caps.desktopLayout)
+/** 现代界面·替代外壳（仅桌面布局）：大封面 + 品牌色传输 + 圆润控件 */
+const proShellOn = computed(() => activeUiTheme.value === 'pro' && caps.desktopLayout)
 
 /**
  * 琥珀金界面·宽屏右栏（Web/平板双栏自适应）：≥1080px 时在内容与右面板之间
@@ -755,27 +787,15 @@ watch(
   () => {
     const l = androidLyricsStore.lyrics
     if (!l) return ''
-    if (!l.synced) return l.lines[0]?.text ?? ''
-    const idx = androidLyricsStore.activeLineIndexAt(playerStore.snapshot.positionMs)
+    const idx = androidLyricsStore.currentLineIndexAt(
+      playerStore.snapshot.positionMs,
+      playerStore.snapshot.durationMs,
+    )
     return idx >= 0 ? l.lines[idx]?.text ?? '' : ''
   },
   (line) => syncAndroidLyric(line),
   { immediate: true },
 )
-
-/**
- * SACD ISO 分轨按失败阶段返回稳定错误码，逐条映射到 i18n。
- * 过去所有阶段都收敛成「内置解码问题」，用户与开发者都无法定位是 ISO 读不到、
- * 缓存写不了、分轨导不出，还是导出后的 DSF/DFF 缺少解码器。
- */
-const SACD_ERROR_KEYS: Record<string, string> = {
-  SACD_ISO_UNREADABLE: 'android.decode.sacdIsoUnreadable',
-  SACD_CACHE_WRITE_FAILED: 'android.decode.sacdCacheWriteFailed',
-  SACD_TRACK_EXPORT_FAILED: 'android.decode.sacdTrackExportFailed',
-  SACD_STREAM_OPEN_FAILED: 'android.decode.sacdStreamOpenFailed',
-  SACD_DECODER_UNAVAILABLE: 'android.decode.sacdDecoderUnavailable',
-  SACD_DST_UNSUPPORTED: 'android.decode.sacdDstUnsupported',
-}
 
 /**
  * 当前曲目变化时把封面路径上报给 Windows SMTC（锁屏/任务栏缩略图）。
@@ -825,20 +845,17 @@ watch(
     if (raw === lastPlaybackToast.key && now - lastPlaybackToast.at < 2000) return
     lastPlaybackToast = { key: raw, at: now }
 
-    const sacdKey = Object.entries(SACD_ERROR_KEYS).find(([code]) => raw.includes(code))?.[1]
-    // 稳定错误码（NETWORK_NOT_CACHED / DEPENDENCY_MISSING 等）统一走 errors.* 词条；
-    // 没有登记的码才退回原文或通用文案。
-    const stable = localizeStableCode(raw)
-    const localized = sacdKey
-      ? t(sacdKey)
-      : raw.includes('BUILTIN_DECODE_FAILED')
-        ? t('android.decode.failed')
-        : raw.includes('BUILTIN_DECODE_UNSUPPORTED')
-          ? t('android.decode.unsupported')
-          : stable ?? (import.meta.env.DEV ? raw : t('app.playbackUnavailable'))
-    toastStore.error(t('app.playbackFailed', { error: localized }))
-    // Android 已内置无损解码、无第三方解码包体系，不弹安装引导
-    if (caps.nativeDeps && playerStore.snapshot.errorCode === 'DEPENDENCY_MISSING') {
+    const code = playerStore.snapshot.errorCode ?? ''
+    const isDepMissing = code === 'DEPENDENCY_MISSING' || raw.includes('DEPENDENCY_MISSING')
+
+    // 仅在需要用户主动介入时弹 toast（缺少解码组件），其余静默
+    // 后端 handle.rs 已自动跳过坏曲推进队列，真跳不动时界面停在 error 态即可
+    if (isDepMissing) {
+      toastStore.error(t('app.playbackFailed', { error: t('app.playbackUnavailable') }))
+    } else {
+      console.warn('[player] 播放失败（后端已尝试自动跳过）：', raw)
+    }
+    if (isDepMissing && caps.nativeDeps) {
       depsStore.openGuide()
     }
   },
@@ -1034,7 +1051,8 @@ onMounted(async () => {
   watch(() => settingsStore.skin, applySkin)
   // 2.06~3) 皮肤 / i18n / 实验室 / 限制器 / 数据初始化互不依赖（均已过 settings 恢复），
   //   并行执行：串行 await 曾让「语言 fetch → lab IPC → 曲库扫描」逐段等待，
-  //   大库冷启动首屏明显滞后。悬浮歌词仍放在数据就绪之后。
+  //   大库冷启动首屏明显滞后。曲库注入额外等一次首帧绘制，避免与列表首次挂载抢帧；
+  //   悬浮歌词仍放在数据就绪之后。
   await Promise.all([
     Promise.resolve().then(() => useSkinsStore().applyAllOnBoot()),
     initI18n(),
@@ -1051,7 +1069,7 @@ onMounted(async () => {
       }
     }),
     Promise.resolve().then(() => useLimiter()),
-    libraryStore.refresh(),
+    afterFirstPaint().then(() => libraryStore.refresh()),
     playlistStore.refresh(),
     playerStore.init(),
   ])
@@ -1255,7 +1273,7 @@ void router
     右面板关闭时其列宽为 0（而非 display:none），面板实例始终保留，开合不重建、不丢内部状态。
   -->
   <div
-    v-if="!touchUiOn && !carShellOn && !penpotShellOn && !amberShellOn"
+    v-if="!proShellOn && !touchUiOn && !carShellOn && !penpotShellOn && !amberShellOn"
     ref="appShellRef"
     class="app-shell"
     :data-layout="layoutTier"
@@ -1332,6 +1350,12 @@ void router
 
   <!-- 实验室·车机主题外壳：仅非桌面平台、仅开关开启时生效 -->
   <CarShell v-else-if="carShellOn" :backdrop="skinBackdropOn" />
+
+  <!--
+    现代界面（ui-pro）：与琥珀金 / 多主题并列的正式界面主题，由设置页「界面主题」切换。
+    切换回其它主题即完全回滚（令牌由 skins/pro.ts 成对撤销）。
+  -->
+  <ModernShell v-else-if="proShellOn" :backdrop="skinBackdropOn" />
 
   <!--
     实验室·触屏交互外壳：仅移动端、仅开关开启时生效；默认关闭，
@@ -1467,7 +1491,7 @@ void router
   top: var(--size-titlebar-h);
   right: 0;
   bottom: var(--size-playerbar-h);
-  z-index: 40;
+  z-index: var(--z-titlebar);
   width: min(var(--size-panel-w), calc(100vw - var(--size-sidebar-collapsed)));
   border-left: 1px solid var(--color-border-subtle);
 }
@@ -1483,7 +1507,7 @@ void router
 .drag-overlay {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: var(--z-drag-overlay);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1590,7 +1614,7 @@ void router
   right: var(--app-inset-right, 0px);
   bottom: var(--app-inset-bottom, 16px);
   left: var(--app-inset-left, 0px);
-  z-index: 40;
+  z-index: var(--z-titlebar);
   border-left: none;
   box-shadow: var(--shadow-elevation-2);
 }

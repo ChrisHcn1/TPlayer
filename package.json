@@ -1,7 +1,7 @@
 {
   "name": "tplayer-next",
   "private": true,
-  "version": "2.0.6",
+  "version": "2.0.7",
   "description": "TPlayer - redesigned desktop music player (Tauri 2 + Vue 3 + TypeScript)",
   "license": "GPL-3.0-only",
   "type": "module",
@@ -24,8 +24,8 @@
   "dependencies": {
     "@ffmpeg/core": "^0.12.10",
     "@ffmpeg/ffmpeg": "^0.12.15",
-    "@tauri-apps/api": "^2.12.0",
-    "@tauri-apps/plugin-dialog": "^2.8.0",
+    "@tauri-apps/api": "2.12.0",
+    "@tauri-apps/plugin-dialog": "2.8.0",
     "@tauri-apps/plugin-fs": "2.6.0",
     "@tauri-apps/plugin-global-shortcut": "^2.4.1",
     "@tauri-apps/plugin-process": "^2.4.0",

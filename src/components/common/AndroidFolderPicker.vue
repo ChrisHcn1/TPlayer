@@ -222,7 +222,8 @@ watch(
 .folder-picker {
   position: fixed;
   inset: 0;
-  z-index: 1000;
+  /* 模态层：高于全屏接管与菜单，低于 Toast（提示不应被整屏选择器吞掉） */
+  z-index: var(--z-modal, 610);
   display: flex;
   align-items: center;
   justify-content: center;

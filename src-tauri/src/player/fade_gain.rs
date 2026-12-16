@@ -225,27 +225,122 @@ where
 /// 与 [`FadeGain`] 分开：淡变增益限定 0..=1，响度增益可放大到 4.0。
 /// 播放链中两者逐样本相乘，互不干扰：响度增益是常量（目标 LUFS 变化时平滑更新），
 /// 淡变增益负责切歌包络。
+/// 响度增益斜坡状态：只在目标 LUFS / 开关变化时短暂存在。
+struct LoudnessRamp {
+    from: f32,
+    to: f32,
+    started: Instant,
+    duration: Duration,
+}
+
+struct LoudnessState {
+    value: f32,
+    ramp: Option<LoudnessRamp>,
+}
+
 #[derive(Clone)]
 pub struct LoudnessGain {
-    bits: Arc<AtomicU32>,
+    /// 常态增益（f32 位模式）。热路径只读这一个原子量。
+    steady: Arc<AtomicU32>,
+    /// 是否存在正在进行的响度增益斜坡。
+    ramping: Arc<AtomicBool>,
+    ramp_seq: Arc<AtomicU64>,
+    state: Arc<RwLock<LoudnessState>>,
 }
 
 impl LoudnessGain {
+    /// 目标 LUFS 变化后的平滑过渡时长：车机上避免跨曲/切模式时音量台阶。
+    const RAMP_MS: u64 = 200;
+
     pub fn new(initial: f32) -> Self {
+        let safe = Self::clamp_gain(initial);
         Self {
-            bits: Arc::new(AtomicU32::new(Self::clamp_gain(initial).to_bits())),
+            steady: Arc::new(AtomicU32::new(safe.to_bits())),
+            ramping: Arc::new(AtomicBool::new(false)),
+            ramp_seq: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(RwLock::new(LoudnessState {
+                value: safe,
+                ramp: None,
+            })),
         }
     }
 
     #[inline]
     pub fn set(&self, gain: f32) {
-        self.bits
-            .store(Self::clamp_gain(gain).to_bits(), Ordering::Relaxed);
+        let safe = Self::clamp_gain(gain);
+        self.steady.store(safe.to_bits(), Ordering::Relaxed);
+        self.ramping.store(false, Ordering::Release);
+        self.ramp_seq.fetch_add(1, Ordering::AcqRel);
+        let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+        g.value = safe;
+        g.ramp = None;
+    }
+
+    /// 在 200ms 内从当前值平滑走到目标值，避免车机切曲时响度跳变。
+    #[inline]
+    pub fn ramp_to(&self, gain: f32) {
+        let safe = Self::clamp_gain(gain);
+        let now = Instant::now();
+        let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let from = Self::value_at(&g, now);
+        if (from - safe).abs() < 0.001 {
+            // 目标与当前几乎相同：无需斜坡，直接落到稳态。
+            // 必须先释放写锁——RwLock 不可重入，持锁调用 set()（内部再次
+            // state.write()）会让音频/引擎同一线程自死锁，切歌卡死在
+            // apply_loudness_gain()（归一化关闭时增益恒为 1.0，必现）。
+            drop(g);
+            self.set(safe);
+            return;
+        }
+        g.value = safe;
+        g.ramp = Some(LoudnessRamp {
+            from,
+            to: safe,
+            started: now,
+            duration: Duration::from_millis(Self::RAMP_MS),
+        });
+        self.steady.store(safe.to_bits(), Ordering::Relaxed);
+        self.ramp_seq.fetch_add(1, Ordering::AcqRel);
+        self.ramping.store(true, Ordering::Release);
     }
 
     #[inline]
     pub fn get(&self) -> f32 {
-        f32::from_bits(self.bits.load(Ordering::Relaxed))
+        if !self.ramping.load(Ordering::Acquire) {
+            return f32::from_bits(self.steady.load(Ordering::Relaxed));
+        }
+        let seq = self.ramp_seq.load(Ordering::Acquire);
+        let now = Instant::now();
+        let (value, finished) = {
+            let g = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let finished = match &g.ramp {
+                Some(r) => now.duration_since(r.started) >= r.duration,
+                None => true,
+            };
+            (Self::value_at(&g, now), finished)
+        };
+        if finished && self.ramp_seq.load(Ordering::Acquire) == seq {
+            let _ = self.ramping.compare_exchange(
+                true,
+                false,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        value
+    }
+
+    #[inline]
+    fn value_at(state: &LoudnessState, now: Instant) -> f32 {
+        match &state.ramp {
+            Some(r) => {
+                let t = (now.duration_since(r.started).as_secs_f32()
+                    / r.duration.as_secs_f32())
+                .clamp(0.0, 1.0);
+                r.from + (r.to - r.from) * t
+            }
+            None => state.value,
+        }
     }
 
     #[inline]
@@ -253,19 +348,57 @@ impl LoudnessGain {
         if !gain.is_finite() {
             return 1.0;
         }
-        gain.clamp(0.05, 4.0)
+        // 与引擎 ±18/+12 dB 增益范围对应，避免极端曲目把听感推到失真/静音两端。
+        gain.clamp(0.125, 4.0)
     }
 }
 
-/// 逐样本应用响度归一化增益（`Source<Item = i16>`）。
+/// 峰值限幅门限：-1 dBFS（线性满刻度约 0.89125）。
+///
+/// 归一化增益不再按峰值 1/peak 硬压（那会把 +6dB 压回 +1dB，等于取消归一化），
+/// 因此削波保护下移到逐样本限幅：只有真正越过 -1dBFS 的采样被瞬时压低。
+pub const PEAK_LIMIT_LINEAR: f32 = 0.891_250_9;
+
+/// 与 i16 采样域对应的实际门限。
+/// 归一化阈值 0.891 只能和 0..=1 的浮点采样比较；本链路是 i16 整数采样，
+/// 必须换算到满刻度，否则任意非零采样都会被误判为超限并被压到接近静音。
+const PEAK_LIMIT_CEILING: f32 = PEAK_LIMIT_LINEAR * i16::MAX as f32;
+
+/// 限幅后的恢复时间（毫秒）：超限瞬时压低，之后在这段时间内线性回到目标增益。
+/// 60ms 足够短（听感上接近瞬时，不会把整段音乐压低）也足够长（避免逐样本抖动
+/// 产生失真/调制噪声）。
+const PEAK_LIMIT_RECOVERY_MS: f32 = 60.0;
+
+/// 限幅系数下限：极端叠加（增益 4x + 满刻度源）时最多压到 5%，
+/// 再低已是静默边缘，无实际意义。
+const MIN_LIMIT_FACTOR: f32 = 0.05;
+
+/// 逐样本应用响度归一化增益（`Source<Item = i16>`），并内置峰值限幅。
 pub struct LoudnessGainSource<S> {
     inner: S,
     gain: LoudnessGain,
+    /// 限幅器当前附加系数（0.05..=1.0）。1.0 表示未限幅，可走零开销旁路。
+    limit: f32,
+    /// 每个采样允许恢复的系数增量（60ms 线性恢复，已按采样率与声道数换算）。
+    recovery_step: f32,
 }
 
-impl<S> LoudnessGainSource<S> {
+impl<S> LoudnessGainSource<S>
+where
+    S: Source<Item = i16>,
+{
     pub fn new(inner: S, gain: LoudnessGain) -> Self {
-        Self { inner, gain }
+        // sample_rate() 是每声道帧率，而 next() 每次吐一个交错采样，
+        // 故乘上声道数才是每秒被调用的次数。
+        let rate = inner.sample_rate().max(1) as f32;
+        let channels = inner.channels().max(1) as f32;
+        let samples_per_recovery = rate * channels * (PEAK_LIMIT_RECOVERY_MS / 1000.0);
+        Self {
+            inner,
+            gain,
+            limit: 1.0,
+            recovery_step: 1.0 / samples_per_recovery.max(1.0),
+        }
     }
 }
 
@@ -279,13 +412,26 @@ where
     fn next(&mut self) -> Option<i16> {
         let sample = self.inner.next()?;
         let gain = self.gain.get();
-        // 常态 gain=1.0：直接透传（未启用 ReplayGain 时绝大多数样本走这里）。
+        // 零开销旁路：未启用归一化（gain==1.0）且限幅器已完全恢复，直接透传。
         // 注意 LoudnessGain 可放大到 >1.0，必须精确等于 1.0 才旁路。
-        if gain == 1.0 {
+        if gain == 1.0 && self.limit == 1.0 {
             return Some(sample);
         }
-        let scaled = (sample as f32 * gain).round() as i32;
-        Some(scaled.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
+        // 恢复：限幅压下去之后按每采样步长线性回升（60ms 内回到 1.0）
+        if self.limit < 1.0 {
+            self.limit = (self.limit + self.recovery_step).min(1.0);
+        }
+        let scaled = sample as f32 * gain * self.limit;
+        let level = scaled.abs();
+        if level > PEAK_LIMIT_CEILING {
+            // 瞬时压低：把本采样恰好压到门限，并把限幅系数记下来供后续恢复
+            let over = PEAK_LIMIT_CEILING / level;
+            self.limit = (self.limit * over).clamp(MIN_LIMIT_FACTOR, 1.0);
+            let limited = scaled * over;
+            let rounded = limited.round();
+            return Some(rounded.clamp(i16::MIN as f32, i16::MAX as f32) as i16);
+        }
+        Some(scaled.round() as i16)
     }
 }
 
@@ -428,9 +574,68 @@ mod tests {
         assert_eq!(out, vec![2000, -2000]);
 
         gain.set(0.0);
-        assert_eq!(gain.get(), 0.05, "loudness gain must stay in safe range");
+        assert_eq!(gain.get(), 0.125, "loudness gain must stay in safe range");
         gain.set(99.0);
         assert_eq!(gain.get(), 4.0, "loudness gain must stay in safe range");
+    }
+
+    #[test]
+    fn loudness_limiter_never_exceeds_peak_ceiling() {
+        // 满刻度源 + 4x 增益（极限放大）：必须被限幅器压在 -1dBFS 门限内，
+        // 不允许出现接近 i16::MAX 的削波样本。
+        let gain = LoudnessGain::new(4.0);
+        let src = rodio::buffer::SamplesBuffer::new(
+            1,
+            44100,
+            vec![i16::MAX, i16::MIN, 32000, -32000, 0],
+        );
+        let out: Vec<i16> = LoudnessGainSource::new(src, gain).collect();
+        let ceiling = (PEAK_LIMIT_LINEAR * i16::MAX as f32).ceil() as i32 + 1;
+        for s in &out {
+            assert!(
+                (*s as i32).abs() <= ceiling,
+                "limited sample must stay under -1dBFS ceiling: {out:?}"
+            );
+        }
+        assert_eq!(out[4], 0, "silence must stay silent: {out:?}");
+    }
+
+    #[test]
+    fn loudness_gain_above_one_does_not_overflow() {
+        // gain > 1.0 且源已接近满刻度：不得溢出为反相噪声（wrapping）或贴死 i16 边界
+        let gain = LoudnessGain::new(2.0);
+        let src = rodio::buffer::SamplesBuffer::new(1, 44100, vec![i16::MAX, i16::MIN]);
+        let out: Vec<i16> = LoudnessGainSource::new(src, gain).collect();
+        assert!(out[0] > 0, "positive sample must stay positive: {out:?}");
+        assert!(out[1] < 0, "negative sample must stay negative: {out:?}");
+        assert!(out[0] < i16::MAX, "amplified loud sample must be limited: {out:?}");
+    }
+
+    #[test]
+    fn loudness_limiter_recovers_within_recovery_window() {
+        // 一次超限后，紧邻的后续样本应仍被压低（限幅系数未恢复），
+        // 而在恢复窗口结束后应回到正常增益。
+        let gain = LoudnessGain::new(2.0);
+        // 2000 * 2 = 4000 远低于门限；用 20000*2=40000 触发限幅
+        let mut samples = vec![20000i16];
+        samples.extend(std::iter::repeat(1000i16).take(20));
+        let src = rodio::buffer::SamplesBuffer::new(1, 44100, samples);
+        let out: Vec<i16> = LoudnessGainSource::new(src, gain).collect();
+        // 触发限幅后的第一个样本（1000 * 2 * limit）必须小于 2000
+        assert!(out[1] < 2000, "post-limit sample must be ducked: {out:?}");
+        // 恢复窗口很短（60ms @44.1k ≈ 2646 采样），这里样本数远小于窗口，
+        // 因此仍应处于恢复中：单调不减但仍小于目标值
+        assert!(out[20] > out[1], "limit factor must recover: {out:?}");
+    }
+
+    #[test]
+    fn loudness_source_bypasses_when_unity_gain() {
+        // gain == 1.0 且未限幅：逐样本精确透传（零开销旁路）
+        let gain = LoudnessGain::new(1.0);
+        let samples = vec![0i16, 1234, -1234, i16::MAX, i16::MIN];
+        let src = rodio::buffer::SamplesBuffer::new(1, 44100, samples.clone());
+        let out: Vec<i16> = LoudnessGainSource::new(src, gain).collect();
+        assert_eq!(out, samples, "unity gain must pass through verbatim");
     }
 
     #[test]
@@ -476,5 +681,38 @@ mod tests {
         // from<1（淡入中途被切歌）：旧曲起点被 from 缩放，新曲不受影响
         let (oh, nh) = crossfade_gains(0.0, 0.4);
         assert!((oh - 0.4).abs() < 1e-6 && nh.abs() < 1e-6, "from=0.4: {oh},{nh}");
+    }
+
+    #[test]
+    fn loudness_gain_ramp_is_smooth_and_clamped() {
+        let g = LoudnessGain::new(1.0);
+        g.ramp_to(2.0);
+        let v = g.get();
+        assert!(v >= 1.0 && v <= 2.0, "ramp must stay inside: {v}");
+        g.set(f32::NAN);
+        assert_eq!(g.get(), 1.0, "non-finite gain falls back to unity");
+        g.set(100.0);
+        assert_eq!(g.get(), 4.0, "upper gain is clamped");
+        g.set(-100.0);
+        assert_eq!(g.get(), 0.125, "lower gain is clamped");
+    }
+
+    #[test]
+    fn loudness_ramp_to_same_value_does_not_deadlock() {
+        // 归一化关闭时增益恒为 1.0，切歌调用 ramp_to(1.0) 走「目标≈当前」分支。
+        // 旧实现在持有 state 写锁时调用 set()（内部再次写锁）→ 同一线程自死锁。
+        // 放到独立线程 + 超时，避免回归时挂死整个测试进程。
+        let g = LoudnessGain::new(1.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = g.clone();
+        std::thread::spawn(move || {
+            worker.ramp_to(1.0);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "ramp_to(same value) must not deadlock on the state lock"
+        );
+        assert_eq!(g.get(), 1.0);
     }
 }

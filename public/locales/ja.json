@@ -83,6 +83,7 @@
     "theme-to-light": "ライト",
     "theme-to-dark": "ダーク",
     "collapse": "折りたたむ",
+    "moreBrowse": "その他を表示",
     "expand": "展開",
     "collapse-hint": "サイドバーを折りたたむ（Ctrl+B）",
     "expand-hint": "サイドバーを展開（Ctrl+B）",
@@ -155,6 +156,8 @@
     "favoriteHint": "お気に入り（F）",
     "unfavoriteHint": "お気に入りから削除（F）",
     "sleepTimer": "スリープタイマー",
+    "moreMenu": "その他の再生オプション",
+    "moreMenuHint": "スリープタイマー、再生速度、イコライザー、信号チェーン",
     "sleepAfterTrack": "現在の曲を再生し終えてから停止",
     "sleepRemaining": "残り {minutes}:{seconds} で一時停止",
     "sleepRemainingSec": "残り {seconds} 秒で一時停止",
@@ -210,6 +213,18 @@
       "car": "カーオーディオ"
     },
     "eqBypass": "A/B バイパス",
+    "eqAutoTitle": "自動 EQ（LMS 適応）",
+    "eqAutoEnable": "自動追跡を有効にする",
+    "eqAutoTarget": "目標カーブ",
+    "eqAutoTargetFlat": "フラット",
+    "eqAutoTargetWarmth": "ウォーム",
+    "eqAutoTargetClarity": "明瞭",
+    "eqAutoTargetCustom": "カスタム",
+    "eqAutoStrength": "目標強度",
+    "eqAutoStep": "収束ステップ",
+    "eqAutoOrder": "フィルタ次数",
+    "eqAutoInterval": "更新間隔（ミリ秒）",
+    "eqAutoHint": "リアルタイムの帯域エネルギーから LMS で目標カーブを追跡します。パラメータは再生を止めずに熱更新されます。",
     "eqFilter": {
       "peaking": "ピーキング",
       "lowShelf": "ローシェルフ",
@@ -249,6 +264,23 @@
     "lyricsLater": "歌詞を 0.5 秒遅らせる"
   },
   "settings": {
+    "modeLabel": "設定モード",
+    "modeSimple": "標準",
+    "modeAdvanced": "詳細",
+    "modeSimpleHint": "日常の再生とライブラリ管理に必要な項目だけを表示し、専門項目は詳細にまとめます。",
+    "modeAdvancedHint": "診断・ラボ・プロ向け音声オプションを含むすべての設定を表示します。",
+    "loudnessCoverageLabel": "ラウドネス解析の網羅率",
+    "loudnessCoverage": "{analyzed}/{total} 曲を解析済み。未解析の曲はタグのゲインまたはライブラリ中央値で再生します",
+    "loudnessAnalyze": "未解析の曲を解析",
+    "loudnessAnalyzeRunning": "解析中…",
+    "loudnessAnalyzeDone": "{count} 曲を解析しました。次回の再生から反映されます",
+    "loudnessAnalyzeEmpty": "解析が必要な曲はありません",
+    "loudnessAnalyzeFailed": "ラウドネス解析に失敗しました。しばらくしてから再試行してください",
+    "loudnessReanalyzeHint": "「すべて再解析」は自前の EBU R128 結果で埋め込み ReplayGain タグを上書きし、ライブラリ内のゲインを単一の出所に統一します。全曲を再デコードするため、空闲時に実行してください",
+    "loudnessReanalyze": "すべて再解析（タグを上書き）",
+    "loudnessReanalyzeRunning": "再解析中…",
+    "loudnessReanalyzeDone": "{count} 曲を再解析しました。埋め込みタグは上書きされました",
+    "loudnessReanalyzeEmpty": "再解析が必要な曲はありません",
     "navLabel": "設定タブ",
     "group": {
       "preferences": "環境設定",
@@ -310,6 +342,7 @@
     "lyrics": "歌詞",
     "tools": "ツール",
     "lab": "ラボ",
+    "advanced": "高度な機能",
     "diagnostics": "診断とベンチマーク",
     "update": "アップデート",
     "about": "このアプリについて",
@@ -548,7 +581,7 @@
     "outputModeAsioExperimental": "ASIO は試験的な出力です。公開インターフェース経由で直接 ASIO を駆動するため、まず通常の曲で再生確認してください。",
     "dsdModeTitle": "DSD ネイティブ出力（DoP）",
     "dsdModeDesc": ".dsf / .dff を DoP で直接出力し、PCM 変換をバイパスします（WASAPI 排他または ASIO が必要で、EQ / クロスフィードはオフにしてください）。",
-    "dsdModeHint": "条件を満たさない場合は自動的に PCM デコードへフォールバックし、その理由を状態に表示します。DoP は 1-bit ビットストリームのため、音量は 100% かつミュート解除である必要があります。",
+    "dsdModeHint": "デバイスが DoP を搬送できない場合は自動的に PCM デコードへフォールバックし、その理由を状態に表示します。DoP は 1-bit ビットストリームのため、アプリの音量と DSP はバイパスされます。DAC またはハードウェア音量で調整してください。",
     "dsdModeOn": "DSD DoP 出力を有効にしました",
     "dsdModeOff": "DSD ネイティブ出力を無効にしました",
     "dsdModeFailed": "DSD 出力の切り替えに失敗しました",
@@ -561,7 +594,11 @@
     "outputStatusNotBitPerfect": "非 Bit-Perfect",
     "outputStatusIdle": "まだ再生を開始していません",
     "outputStatusFrames": "{frames} フレームを出力済み",
-    "workspace": "ワークスペース"
+    "workspace": "ワークスペース",
+    "trackCoverTitle": "トラックカバー",
+    "trackCoverDesc": "トラックリストの各行のタイトル前にカバーサムネイル（角丸の矩形）を表示します。オフにするとリストがコンパクトになり、長いリストのスクロールも軽くなります。",
+    "trackCoverEnable": "トラックカバーを表示",
+    "trackCoverEnableHint": "オフにするとトラック行のカバーサムネイルが非表示になります。プレイヤーバーと車載の大カバーは影響を受けません"
   },
   "empty": {
     "playlists": "プレイリストはまだありません。作成して音楽を整理しましょう。",
@@ -685,7 +722,10 @@
     "filterPlaceholder": "タイトル / アーティスト / アルバムを検索",
     "emptyTitle": "ライブラリを検索",
     "emptyDescription": "上部に曲名、アーティスト名、アルバム名を入力してください。いつでも Ctrl+K でグローバル検索に直接移動できます",
-    "noMatchDescription": "別のキーワードを試すか、コマンドパネル（Ctrl+K）でアルバムとアーティストを確認してください"
+    "noMatchDescription": "別のキーワードを試すか、コマンドパネル（Ctrl+K）でアルバムとアーティストを確認してください",
+    "matchModeLabel": "マッチモード",
+    "modeFuzzy": "ファジー",
+    "modeExact": "完全一致"
   },
   "converter": {
     "title": "オーディオ変換",
@@ -868,7 +908,7 @@
     }
   },
   "lab": {
-    "intro": "ラボモード：さらに多くの機能を準備中です。お楽しみに。ラボ機能は既定でオフで、既存機能とは切り離されています。有効にするとすぐに体験でき、成熟後は正式版に統合されます。",
+    "intro": "高度な機能：低頻度・専門的な機能をカテゴリ別にまとめています。実験機能は既定でオフで、既存機能とは切り離されています。有効にするとすぐに体験でき、成熟後は正式版に統合されます。",
     "custom": "カスタム",
     "devSuffix": "（開発中）",
     "feature": {
@@ -927,6 +967,10 @@
       "penpotUi": {
         "name": "フレッシュ UI",
         "description": "4 つのブランドカラー（ミント / スカイ / コーラル / ラベンダー）× ライト・ダーク = 8 テーマのデザインシステム：統一されたカラー・角丸・影の階層で全画面をスキン変更。スイッチをオフにすれば元の画面に戻ります"
+      },
+      "proUi": {
+        "name": "モダン UI",
+        "description": "大きなカバーの没入型レイアウト、ブランドカラーの再生コントロール、丸みを帯びたカード階層。アンバー / フレッシュと並ぶ独立テーマで、別のテーマに切り替えると元の画面に戻ります"
       },
       "cdCoverflow": {
         "name": "CD カバーフロー",
@@ -1122,6 +1166,16 @@
     "metaVerifyIdle": "アイドル",
     "metaVerifyDesc": "不足している情報のみを補完し、あなたが入力した内容を上書きしません。誤認識がある場合は右クリックの「メタデータを識別」で曲ごとに修正できます。",
     "wip": "機能は開発中です。お楽しみに。",
+    "section": {
+      "aria": "高度な機能のカテゴリ",
+      "output": "オーディオ出力",
+      "sync": "マルチデバイス同期",
+      "network": "ネットワークとオンライン",
+      "library": "ライブラリ管理",
+      "ui": "インターフェースとモード",
+      "system": "システムとパフォーマンス",
+      "empty": "このプラットフォームではこのカテゴリの機能はまだありません"
+    },
     "workspace": {
       "title": "モジュール式ワークスペース",
       "experimental": "実験機能",
@@ -1574,7 +1628,9 @@
     "trackNumber": "トラック",
     "lyrics": "歌詞",
     "noLyricsFound": "歌詞が見つかりません",
-    "columnIndex": "番号"
+    "columnIndex": "番号",
+    "columnsMenu": "列表の表示",
+    "cover": "カバー"
   },
   "quality": {
     "label": {
@@ -1609,7 +1665,10 @@
     "play": "{title} を再生"
   },
   "emptyState": {
-    "defaultTitle": "コンテンツはありません"
+    "defaultTitle": "コンテンツはありません",
+    "loading": "読み込み中…",
+    "error": "読み込みに失敗しました",
+    "retry": "再試行"
   },
   "searchBox": {
     "placeholder": "曲 / アルバム / アーティストを検索"
@@ -1678,7 +1737,7 @@
     "dLibrary": "メディアライブラリ設定タブを開く",
     "cLyrics": "歌詞設定",
     "dLyrics": "歌詞設定タブを開く",
-    "cLab": "ラボ",
+    "cLab": "高度な機能",
     "dLab": "ラボタブを開く",
     "cUpdate": "アップデート設定",
     "dUpdate": "アップデート設定タブを開く",

@@ -188,18 +188,55 @@ fn parse_peak_dbfs(stderr: &str) -> Option<f32> {
 
 /// 由实测综合响度与峰值换算建议增益；异常（过小/过大）返回 None。
 fn gain_and_peak(integrated: f32, peak_db: Option<f32>) -> Option<(f32, f32)> {
-    // 建议增益 = 目标响度 - 实测综合响度（目标默认 -14 LUFS，与主流流媒体一致）
-    let gain_db = TARGET_LUFS - integrated;
-    if gain_db < -24.0 || gain_db > 24.0 {
-        // 明显异常（静音或失真数据）不给建议，避免把音量推到极端
+    if !integrated.is_finite() || integrated <= -70.0 {
+        // 静音/无效分析：不给出建议增益
         return None;
     }
+    // 建议增益 = 目标响度 - 实测综合响度。
+    // 极端曲目一律 clamp 到安全区间：旧实现直接返回 None → 播放侧 fallback 1.0，
+    // 反而让最需要修正的曲目保持原始音量，车机上就是「忽大忽小」的主因之一。
+    let gain_db = (TARGET_LUFS - integrated).clamp(-18.0, 12.0);
 
     let peak = match peak_db {
-        Some(db) => (10.0_f32).powf(db / 20.0).clamp(0.0, 1.0),
-        None => 1.0,
+        Some(db) if db.is_finite() => (10.0_f32).powf(db / 20.0).clamp(0.0001, 1.0),
+        // 没有峰值标签时用保守值：-1 dBFS。播放侧已改为峰值不硬压增益，
+        // 这里只作为展示/调试信息，不再决定增益大小。
+        _ => 0.891_250_9,
     };
     Some((gain_db, peak))
+}
+
+/// 由一份分析详情换算「建议增益(dB) + 采样峰值(线性)」。
+///
+/// 供命令层在把 `LoudnessDetail` 写入 `track_loudness` 的同时，一并写回
+/// `tracks.replaygain_db / replaygain_peak`——否则分析结果只存在响度表里，
+/// 播放增益读不到，曲目仍会被当作「无数据」而落到兜底值。
+pub fn suggestion_from_detail(detail: &LoudnessDetail) -> Option<(f32, f32)> {
+    gain_and_peak(detail.lufs, detail.peak_db)
+}
+
+/// 曲库已分析曲目增益的中位数（dB）。
+///
+/// 用途：曲目既没有内嵌 ReplayGain 标签、也还没被分析时，用曲库整体中位数
+/// 作为**临时增益**兜底——冷启动期（绝大多数曲目尚无响度数据）也能避免
+/// 「部分曲目几乎无声、部分曲目炸响」。中位数比平均值稳健：少数极端曲目
+/// （超安静现场录音 / 超响压缩母带）不会把兜底值带偏。
+///
+/// 空输入返回 None（由调用方回落 0dB）。非有限值（NaN / inf）直接忽略。
+pub fn median_gain_db(values: &[f32]) -> Option<f32> {
+    let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    finite.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = finite.len();
+    let median = if n % 2 == 1 {
+        finite[n / 2]
+    } else {
+        // 偶数个取中间两值均值：避免中位数在高斯分布上跳变
+        (finite[n / 2 - 1] + finite[n / 2]) / 2.0
+    };
+    Some(median)
 }
 
 /// K 加权 + 门限统计（EBU R128 / ITU-R BS.1770），进程内解码，不派生外部进程。
@@ -407,5 +444,55 @@ fn k_highpass(rate: f64) -> Biquad {
         b2: 1.0 / a0,
         a1: 2.0 * (k * k - 1.0) / a0,
         a2: (1.0 - k / q + k * k) / a0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::median_gain_db;
+
+    #[test]
+    fn median_returns_none_for_empty_input() {
+        assert_eq!(median_gain_db(&[]), None);
+    }
+
+    #[test]
+    fn median_ignores_non_finite_values() {
+        let values = [f32::NAN, 2.0, f32::INFINITY, 4.0, 6.0];
+        assert_eq!(median_gain_db(&values), Some(4.0));
+        // 全为非有限值时等同于空输入，调用方回落 0dB
+        assert_eq!(median_gain_db(&[f32::NAN, f32::INFINITY]), None);
+    }
+
+    #[test]
+    fn median_odd_and_even_counts() {
+        // 奇数个：取正中间
+        assert_eq!(median_gain_db(&[6.0, -2.0, 1.0]), Some(1.0));
+        // 偶数个：中间两值均值
+        assert_eq!(median_gain_db(&[1.0, 2.0, 3.0, 10.0]), Some(2.5));
+        // 输入顺序无关（内部排序）
+        assert_eq!(median_gain_db(&[10.0, 1.0, 3.0, 2.0]), Some(2.5));
+    }
+
+    #[test]
+    fn median_is_robust_against_outliers() {
+        // 一首极响（+20dB）与一首极静（-20dB）不应把兜底增益带偏
+        let stabilized = [-20.0, 0.5, 1.0, 1.5, 2.0, 2.5, 20.0];
+        assert_eq!(median_gain_db(&stabilized), Some(1.5));
+    }
+}
+
+#[cfg(test)]
+mod loudness_tests {
+    use super::*;
+
+    #[test]
+    fn gain_and_peak_clamps_extreme_loudness() {
+        let (gain, peak) = gain_and_peak(-40.0, None).expect("valid analysis");
+        assert_eq!(gain, 12.0, "very quiet track is capped at +12 dB");
+        assert!((peak - 0.891_250_9).abs() < 1e-6);
+        let (gain, _) = gain_and_peak(0.0, None).expect("valid analysis");
+        assert_eq!(gain, -14.0);
+        assert!(gain_and_peak(-80.0, None).is_none(), "silence has no gain");
     }
 }

@@ -36,7 +36,7 @@ watch(
 
 /** 当前播放位置对应的歌词行下标 */
 const activeIndex = computed(() =>
-  lyrics.value?.synced ? lyricsStore.activeLineIndexAt(snapshot.value.positionMs) : -1,
+  lyricsStore.currentLineIndexAt(snapshot.value.positionMs, snapshot.value.durationMs),
 )
 
 /** 当前歌词行文本 */

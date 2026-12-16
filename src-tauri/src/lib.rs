@@ -185,6 +185,17 @@ pub fn run() {
                 Ok(n) => crate::player::trace::log(format!("已清理 {n} 条 WebDAV 回收站死曲目")),
                 Err(e) => crate::player::trace::log(format!("清理 WebDAV 回收站死曲目失败: {e}")),
             }
+            // 启动后台预探测网络共享：不可达的共享进 net_guard 黑名单，播放/预加载
+            // 路径即可零网络访问跳过，避免持 player 锁的 SMB stat 拖垮界面。
+            // 后台线程执行，不阻塞启动。
+            if let Ok(tracks) = library.tracks() {
+                let net_paths: Vec<String> = tracks
+                    .into_iter()
+                    .map(|t| t.file_path)
+                    .filter(|p| crate::player::net_guard::is_network_path(p))
+                    .collect();
+                crate::player::net_guard::preprobe(&net_paths);
+            }
 
             // 启动预热用采样率：优先取断点曲目（多数场景首个播放的就是它），
             // 无断点 / SACD 虚拟轨（DSD 率不能作 PCM 独占格式）时按设备原生协商（0）。
@@ -200,9 +211,15 @@ pub fn run() {
             let engine_handle = player::spawn_engine();
             // 应用持久化的输出模式（共享 / 独占）：启动期无曲目，仅设置模式，
             // 首次播放时按该模式创建独占客户端；失败会在引擎内回退共享。
-            let persisted_output_mode =
-                crate::player::PlayerConfig::load(&player_config_path).output_mode;
+            let persisted_player_config = crate::player::PlayerConfig::load(&player_config_path);
+            let persisted_output_mode = persisted_player_config.output_mode;
             let _ = engine_handle.set_output_mode(persisted_output_mode, 0);
+            // DSD 输出模式只影响后续 DSD 起播：启动时把平台换算后的实际值下发引擎。
+            engine_handle.set_dsd_mode(
+                persisted_player_config
+                    .dsd_mode
+                    .effective(crate::player::platform_backend::dop_supported()),
+            );
 
             let player_handle = Arc::new(Mutex::new(PlayerHandle::new(engine_handle.clone())));
             // 同步请求的输出模式到状态机（决定独占端自动连播是否提前换曲）。
@@ -277,6 +294,11 @@ pub fn run() {
                 app_handle.clone(),
             )?;
 
+            // 冷启动期的音量归一化兜底：用曲库已分析曲目的增益中位数作为
+            // 「无响度数据曲目」的临时增益，避免绝大多数曲目尚未分析时整库
+            // 打回 1.0 增益（车机上表现为部分曲目几乎无声、部分炸响）。
+            crate::player::handle::refresh_loudness_fallback(&library);
+
             let state = AppState {
                 player: player_handle.clone(),
                 library: Mutex::new(library),
@@ -312,6 +334,16 @@ pub fn run() {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2000));
                     let _ = crate::website::open_welcome_once(&data_dir);
+                });
+            }
+
+            // R-08：清理历史版本遗留的旧封面缓存目录（cover-cache / cover-cache-v2，
+            // 历史实测合计约 1 GB）。后台线程执行、幂等，失败只记日志不阻断启动；
+            // 现役 cover-cache-v3 不在清理范围内。
+            {
+                let data_dir = app_data_dir.clone();
+                std::thread::spawn(move || {
+                    commands::library::cleanup_legacy_cover_caches(&data_dir);
                 });
             }
 
@@ -595,6 +627,10 @@ pub fn run() {
             #[cfg(windows)]
             smtc::init(app_handle.clone());
 
+            // 启动播放卡死看门狗：与进度时钟独立线程，每 1s 检查 player 锁持有时长，
+            // 超过 3s 持续写 [watchdog] 到 playback.log，定位"播放几首后未响应"的真正持锁点。
+            crate::player::trace::spawn_watchdog();
+
             // 启动进度时钟
             spawn_progress_clock(player_handle, app_handle.clone());
 
@@ -632,6 +668,7 @@ pub fn run() {
             commands::diagnostics::player_diagnostics,
             commands::player::player_set_eq,
             commands::player::player_get_eq,
+            commands::player::player_set_auto_eq,
             commands::player::player_set_limiter,
             commands::player::player_get_limiter,
             commands::player::player_set_sleep_timer,
@@ -672,6 +709,9 @@ pub fn run() {
             commands::library::library_set_rating,
             commands::library::library_get_loudness,
             commands::library::library_analyze_loudness,
+            commands::library::library_analyze_loudness_missing,
+            commands::library::library_analyze_loudness_reanalyze,
+            commands::library::library_loudness_coverage,
             commands::library::library_set_favorites,
             commands::library::library_recent,
             commands::library::library_record_played,

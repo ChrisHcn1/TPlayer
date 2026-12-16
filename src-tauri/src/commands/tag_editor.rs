@@ -301,7 +301,7 @@ pub async fn library_preview_rename(
                 .filter_map(|id| library.get_track(id))
                 .collect();
             let cue_paths: Vec<String> = library
-                .cue_tracks()
+                .cue_tracks()?
                 .into_iter()
                 .map(|t| t.file_path)
                 .collect();
@@ -404,7 +404,7 @@ pub async fn library_apply_rename(
                 .library
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            library.cue_tracks().into_iter().map(|t| t.file_path).collect()
+            library.cue_tracks()?.into_iter().map(|t| t.file_path).collect()
         };
 
         let mut moved: Vec<(PathBuf, PathBuf, Option<(PathBuf, PathBuf)>)> = Vec::new();

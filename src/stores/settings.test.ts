@@ -78,4 +78,34 @@ describe('settings store 持久化', () => {
       config: expect.objectContaining({ libraryDirs: [] }),
     })
   })
+
+  it('设置模式默认常规，切换后持久化并随设置一起保存', async () => {
+    const store = useSettingsStore()
+    expect(store.settingsMode).toBe('simple')
+
+    store.setSettingsMode('advanced')
+    expect(store.settingsMode).toBe('advanced')
+
+    await store.persist()
+    expect(invokeMock).toHaveBeenCalledWith(
+      'settings_save',
+      { config: expect.objectContaining({ settingsMode: 'advanced' }) },
+    )
+
+    store.setSettingsMode('simple')
+    expect(store.settingsMode).toBe('simple')
+  })
+
+  it('持久化的设置模式为脏值时回落常规模式', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'settings_load') {
+        return Promise.resolve({ settingsMode: 'expert' })
+      }
+      return Promise.resolve({})
+    })
+
+    const store = useSettingsStore()
+    await store.restore()
+    expect(store.settingsMode).toBe('simple')
+  })
 })

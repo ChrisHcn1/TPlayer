@@ -188,8 +188,14 @@ fn flush_batch(handle: &AppHandle, state: &Arc<WatchState>, batch: &[PathBuf]) {
             Ok(g) => g,
             Err(_) => return,
         };
-        library
-            .tracks()
+        let tracks = match library.tracks() {
+            Ok(list) => list,
+            Err(e) => {
+                eprintln!("[watch] 读取曲目失败: {e}");
+                return;
+            }
+        };
+        tracks
             .iter()
             .map(|t| (t.file_path.to_lowercase(), t.id.clone()))
             .collect()

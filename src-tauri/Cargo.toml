@@ -8,7 +8,7 @@
 
 [package]
 name = "tplayer-next"
-version = "2.0.6"
+version = "2.0.7"
 description = "TPlayer Next —— 本地优先的桌面音乐播放器（Tauri 2 后端）"
 authors = ["TPlayer Next Contributors"]
 edition = "2021"
@@ -120,6 +120,8 @@ windows = { version = "0.54", features = [
     "Win32_Graphics_Dwm",
     # GetDriveTypeW：识别映射的网络盘符（后台补解析需跳过网络 IO）
     "Win32_Storage_FileSystem",
+    # WNetGetUniversalNameW：映射盘符反查底层 UNC（preflight 做 TCP 探测需主机名）
+    "Win32_NetworkManagement_WNet",
     # 注：ICoreWebView2* 接口由 wry 的 webview2-com 依赖链提供（见 wry 直接依赖），
     # 不在 windows crate 的 feature 体系中，此处不启用任何 Win32_Web_WebView2 feature。
 ] }

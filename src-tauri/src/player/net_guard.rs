@@ -114,8 +114,20 @@ fn probe_target(path: &str) -> Option<(String, Vec<u16>)> {
 /// 只做 TCP 握手，不打开文件、不发起 SMB 请求——这是与 `File::open` 的关键区别：
 /// 断网 / 共享掉线时 SMB 打开可能阻塞数分钟，而 TCP 连接最多等一个连接超时。
 /// DNS 解析同样在探测线程内执行，最坏情况由 `recv_timeout` 截断。
+///
+/// Windows 映射盘符（Y:\music）：先用 `WNetGetUniversalNameW` 反查到底层 UNC
+/// （如 `\\172.18.0.21\music`），再做 TCP 探测；反查失败说明盘已断开，直接 false。
 fn tcp_probe(path: &str) -> bool {
-    let Some((host, ports)) = probe_target(path) else {
+    // Windows 映射盘符：尝试反查 UNC 路径；反查失败（盘已断开）直接 false
+    #[cfg(target_os = "windows")]
+    let path = match mapped_drive_to_unc(path) {
+        Some(unc) => unc,
+        None => return false,
+    };
+    #[cfg(not(target_os = "windows"))]
+    let path = path.to_string();
+
+    let Some((host, ports)) = probe_target(&path) else {
         return false;
     };
     let (tx, rx) = mpsc::channel();
@@ -139,16 +151,162 @@ fn tcp_probe(path: &str) -> bool {
     matches!(rx.recv_timeout(PROBE_TIMEOUT), Ok(true))
 }
 
-/// 是否为需要预检的网络路径：`smb://` / `webdav://` / `upnp://` 或 Windows UNC。
+/// Windows：把映射盘符路径转换成底层 UNC 路径。
+///
+/// - `Y:\music\a.flac` → `\\172.18.0.21\music`（实际主机/共享取决于映射）
+/// - 盘已断开 / 非网络盘 → None
+///
+/// 使用 `WNetGetUniversalNameW`（信息级 UNIVERSAL_NAME_INFO_LEVEL）。
+/// 返回的缓冲区布局：前 8 字节（x64）是 `UNIVERSAL_NAME_INFO.pUniversalName`
+/// 指针，后续是 UNC 宽字符字符串（指针指向缓冲区内部该位置）。
+#[cfg(target_os = "windows")]
+fn mapped_drive_to_unc(path: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, NO_ERROR};
+    use windows::Win32::NetworkManagement::WNet::{
+        WNetGetUniversalNameW, UNIVERSAL_NAME_INFO_LEVEL,
+    };
+
+    // 只处理盘符路径（Y:\...），UNC/URI 不用转换
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+
+    // 输入路径转 UTF-16，确保有 null terminator
+    let input_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // 先查所需缓冲区大小
+    let mut size: u32 = 0;
+    let rc = unsafe {
+        WNetGetUniversalNameW(
+            PCWSTR(input_wide.as_ptr()),
+            UNIVERSAL_NAME_INFO_LEVEL,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if rc != ERROR_MORE_DATA {
+        return None; // 盘已断开或不是映射盘
+    }
+
+    // 分配缓冲区再查一次（分配 size 字节；API 内部会填 UNC 字符串到缓冲区）
+    let mut buf: Vec<u8> = vec![0u8; size as usize];
+    let rc = unsafe {
+        WNetGetUniversalNameW(
+            PCWSTR(input_wide.as_ptr()),
+            UNIVERSAL_NAME_INFO_LEVEL,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut size,
+        )
+    };
+    if rc != NO_ERROR {
+        return None;
+    }
+
+    // UNIVERSAL_NAME_INFO 在缓冲区起始处，只有一个 PWSTR 字段（8 字节 on x64）。
+    // 但该指针指向的是**进程内地址**——在当前进程中，API 实际把 UNC 字符串
+    // 放在 buf 内部，指针值就是 buf.as_ptr() + offset。
+    // 我们把 buf 当作 [u16] 扫描：跳过前 8 字节（结构体头），
+    // 从第一个非零宽字符开始读，直到遇到 null terminator。
+    let wide = unsafe {
+        std::slice::from_raw_parts(
+            buf.as_ptr() as *const u16,
+            buf.len() / 2,
+        )
+    };
+    // 前 4 个 u16 = 8 字节（PWSTR 指针），跳过；从 buf 内部找首个 '\'
+    // 实际上更简单：从头扫描，跳过零值，找非零起始
+    let mut start = 0;
+    while start < wide.len() && wide[start] == 0 {
+        start += 1;
+    }
+    if start >= wide.len() {
+        return None;
+    }
+    let mut end = start;
+    while end < wide.len() && wide[end] != 0 {
+        end += 1;
+    }
+    if end <= start {
+        return None;
+    }
+    String::from_utf16(&wide[start..end]).ok()
+}
+
+/// 是否为需要预检的网络路径。
+///
+/// - URI scheme：`smb://` / `webdav://` / `upnp://`；
+/// - Windows UNC：`\\server\share`；
+/// - Windows 映射盘符（关键！）：`Y:\music` 实际指向网络共享，按
+///   `GetDriveTypeW` 返回 `DRIVE_REMOTE`(=4) 判定——否则「把共享映射成盘符」
+///   的用户会被当成本地盘，所有 preflight 链路完全不触发，SMB stat
+///   / File::open 照常卡死；
+/// - Linux：`//host/share` / `/mnt/` / `/run/media/`。
+///
+/// 此函数在扫描、预加载、播放、engine 解码四条路径上统一调用，保证
+/// 同一映射盘符在所有环节都走「preflight → 拉黑 → 静默跳过」策略。
 pub fn is_network_path(path: &str) -> bool {
-    crate::library::scan::is_network_uri(path) || path.starts_with("\\\\")
+    // 先处理 URI scheme（跨平台，不依赖系统 API）
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("smb://") || lower.starts_with("webdav://") || lower.starts_with("upnp://") {
+        return true;
+    }
+    // UNC 前缀（跨平台：Windows \\ 与 Linux/macOS //）
+    if path.starts_with("\\\\") || path.starts_with("//") {
+        return true;
+    }
+    // Linux：/mnt/、/run/media/ 等非常驻挂载
+    #[cfg(target_os = "linux")]
+    {
+        if path.starts_with("/mnt/") || path.starts_with("/run/media/") {
+            return true;
+        }
+    }
+    // Windows：映射盘符检测（Y:\ 实际指向网络共享 → GetDriveTypeW DRIVE_REMOTE=4）
+    #[cfg(target_os = "windows")]
+    {
+        if is_windows_remote_drive(path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Windows：路径带盘符且该盘是「网络驱动器」时为 true。
+///
+/// 识别规则：首字符是 ASCII 字母、次字符是 ':'、后跟 '\\' 或 '/'。
+/// `GetDriveTypeW` 的返回值：DRIVE_FIXED=3（本地盘）、DRIVE_REMOTE=4（网络盘）。
+#[cfg(target_os = "windows")]
+fn is_windows_remote_drive(path: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let bytes = path.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let root: Vec<u16> = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase())
+        .encode_utf16()
+        .collect();
+    // DRIVE_REMOTE = 4；别写成 3（那是 DRIVE_FIXED，会误判本地盘）
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == 4 }
 }
 
 /// 提取共享级键：同一共享下的所有曲目共享冷却状态。
 ///
 /// - `\\server\share\dir\a.flac` → `\\server\share`
 /// - `smb://host/share/a.flac` → `smb://host`
+/// - Windows 映射盘符 `Y:\music\a.flac` → `Y:\`（同一盘符下所有曲目共享冷却）
 fn share_key(path: &str) -> String {
+    // 映射盘符：提取盘符根（Y:\），同一盘符下所有曲目都在同一网络共享上
+    #[cfg(target_os = "windows")]
+    {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        }
+    }
     if let Some(rest) = path.strip_prefix("\\\\") {
         let mut parts = rest.splitn(3, '\\');
         let server = parts.next().unwrap_or("");

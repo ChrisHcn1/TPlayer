@@ -11,11 +11,19 @@
  * 所有方法都对「桥不存在」（非 Android / 旧构建）做了空值守卫，调用方无需判平台。
  */
 
+/** 逐字歌词时间点（QRC / YRC / TTML 等格式才有；LRC 普通行无此字段） */
+export interface FloatingLyricWord {
+  timeMs: number
+  text: string
+}
+
 /** 单行歌词：timeMs 为毫秒时间戳（0 表示非同步歌词）；translation 为可选译文 */
 export interface FloatingLyricsLine {
   timeMs: number
   text: string
   translation?: string
+  /** 逐字时间轴；缺失表示普通整行同步歌词 */
+  words?: FloatingLyricWord[]
 }
 
 /** 悬浮窗样式：纯文字，仅字号与颜色可配置 */
@@ -35,6 +43,8 @@ interface AndroidFloatingLyricsBridge {
   setLyrics(json: string): void
   setPlayback(positionMs: number, playing: boolean): void
   setStyle(json: string): void
+  /** 新增：曲目总时长（毫秒），供 Layer 3 纯静态歌词降级用 */
+  setTrackDuration(durationMs: number): void
 }
 
 function bridge(): AndroidFloatingLyricsBridge | null {
@@ -83,5 +93,8 @@ export const androidFloatingLyrics = {
     } catch (e) {
       console.error('[floating-lyrics] setStyle failed:', e)
     }
+  },
+  setTrackDuration(durationMs: number): void {
+    bridge()?.setTrackDuration(Math.max(0, Math.round(durationMs)))
   },
 }

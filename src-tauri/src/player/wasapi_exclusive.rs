@@ -179,12 +179,32 @@ pub fn is_sample_rate_supported(rate: u32) -> bool {
         .is_ok()
 }
 
+/// 查询默认输出设备是否支持 DoP 所需的 24-bit 独占格式。
+///
+/// DoP 把 DSD 字节装进 24-bit PCM 容器，因此 `IsFormatSupported` 必须按
+/// 2ch/24bit 探测；按设备原生位深探测会把 16-bit-only 设备误判为可用。
+pub fn is_dop_format_supported(rate: u32) -> bool {
+    if rate == 0 {
+        return false;
+    }
+    let _com = match ComGuard::enter() {
+        Ok(com) => com,
+        Err(_) => return false,
+    };
+    let client = match open_default_client() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let fmt = ExclusiveFormat::new(rate, 2, 24);
+    unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, fmt.as_ptr(), None) }.is_ok()
+}
+
 /// 本平台能否交付 DoP 直通（false = 不能，命令层据此把请求换算成 PCM）。
 ///
-/// WASAPI 独占渲染线程仍只搬运 PCM，尚未填充 `DopPacker` 帧，本身不承载 DoP。
-/// Windows 上 DoP 可通过 ASIO 直通：若系统有可加载的 ASIO 驱动，则平台能力
-/// 为 true，前端 DSD 开关可开启；实际 DoP 输出走 ASIO 回调（`player/asio.rs`）。
-/// 判定条件为「独占 DoP 渲染已生效 或 ASIO 已可用」，而不是无条件放开。
+/// Windows 主路径是 WASAPI 独占 24-bit 容器；另保留可加载 ASIO 驱动的分支。
+/// 探测任一常用 DSD 倍率对应的 PCM 采样率即可让开关可用；实际播放时若当前
+/// 设备不接受目标采样率，`ExclusiveSink::start_dop` 会明确失败并回退 PCM。
 pub fn dop_supported() -> bool {
-    super::asio::is_available()
+    const DOP_RATES: [u32; 4] = [176_400, 352_800, 705_600, 1_411_200];
+    DOP_RATES.iter().copied().any(is_dop_format_supported) || super::asio::is_available()
 }

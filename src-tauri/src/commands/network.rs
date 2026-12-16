@@ -712,8 +712,7 @@ mod enabled {
             track_ids: vec![track.id.clone()],
             remote_only: Vec::new(),
             played: Vec::new(),
-            remote_only: Vec::new(),
-            played: Vec::new(),
+            start_index: None,
         });
 
         let track_for_player = track.clone();

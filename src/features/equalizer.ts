@@ -51,6 +51,67 @@ export interface EqConfig {
   bypass: boolean
   /** 交叉馈送（Bauer 式）：缓解耳机头中效应；低性能档自动旁通 */
   crossfeed?: { enabled: boolean; level: number }
+  /** 自动 EQ（LMS 自适应跟踪），与 Rust `AutoEqConfig` 对齐 */
+  autoEq?: AutoEqConfig
+}
+
+/** 自动 EQ 配置与收敛参数（与 Rust `AutoEqConfig` 字段一一对应） */
+export interface AutoEqConfig {
+  enabled: boolean
+  /** LMS 步长 μ（0.0005~0.25） */
+  stepSize: number
+  /** 滤波器抽头数（1~16） */
+  filterOrder: number
+  /** 泄漏系数（0~0.05） */
+  leak: number
+  /** 目标曲线强度（0~1） */
+  strength: number
+  /** 单段最大增益偏移（dB） */
+  maxGainDb: number
+  /** 单段最小增益偏移（dB） */
+  minGainDb: number
+  /** 自适应周期（ms，20~1000） */
+  adaptIntervalMs: number
+  /** 每段目标曲线（dB），空数组 = 平直 */
+  targetCurveDb: number[]
+}
+
+function defaultAutoEq(): AutoEqConfig {
+  return {
+    enabled: false,
+    stepSize: 0.02,
+    filterOrder: 4,
+    leak: 0.0005,
+    strength: 0.6,
+    maxGainDb: 6,
+    minGainDb: -6,
+    adaptIntervalMs: 100,
+    targetCurveDb: [],
+  }
+}
+
+function clampNum(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(min, Math.min(max, value))
+    : fallback
+}
+
+function normalizeAutoEq(src?: Partial<AutoEqConfig> | null): AutoEqConfig {
+  const base = defaultAutoEq()
+  if (!src) return base
+  return {
+    enabled: Boolean(src.enabled),
+    stepSize: clampNum(src.stepSize, 0.0005, 0.25, base.stepSize),
+    filterOrder: Math.round(clampNum(src.filterOrder, 1, 16, base.filterOrder)),
+    leak: clampNum(src.leak, 0, 0.05, base.leak),
+    strength: clampNum(src.strength, 0, 1, base.strength),
+    maxGainDb: clampNum(src.maxGainDb, 0, 15, base.maxGainDb),
+    minGainDb: clampNum(src.minGainDb, -15, 0, base.minGainDb),
+    adaptIntervalMs: Math.round(clampNum(src.adaptIntervalMs, 20, 1000, base.adaptIntervalMs)),
+    targetCurveDb: Array.isArray(src.targetCurveDb)
+      ? src.targetCurveDb.map((db) => clampNum(db, -15, 15, 0))
+      : [],
+  }
 }
 
 /** 预设场景 */
@@ -132,6 +193,7 @@ function defaultConfig(): EqConfig {
     outputGainDb: 0,
     bypass: false,
     crossfeed: { enabled: false, level: 30 },
+    autoEq: defaultAutoEq(),
     bands: defaultBands(),
   }
 }
@@ -207,6 +269,7 @@ export async function loadEqualizer(): Promise<void> {
         enabled: Boolean(cfg.crossfeed?.enabled),
         level: Math.max(0, Math.min(100, cfg.crossfeed?.level ?? 30)),
       },
+      autoEq: normalizeAutoEq(cfg.autoEq),
     }
     preset.value = matchPreset(bands.map((b) => b.gainDb))
     error.value = null
@@ -249,6 +312,7 @@ async function commit(): Promise<void> {
       outputGainDb: config.value.outputGainDb,
       bypass: config.value.bypass,
       crossfeed: config.value.crossfeed,
+      autoEq: normalizeAutoEq(config.value.autoEq),
     })
     error.value = null
   } catch (cause) {
@@ -308,6 +372,28 @@ export function setCrossfeed(patch: { enabled?: boolean; level?: number }): void
   commitDebounced()
 }
 
+/**
+ * 热更新自动 EQ 参数：只调用 `player_set_auto_eq`，不重建播放链、不改写用户曲线。
+ * 后端复用既有 SetEq 引擎命令，Biquad 系数走 1024 样本斜坡，音频流不中断。
+ */
+export async function setAutoEq(patch: Partial<AutoEqConfig>): Promise<void> {
+  config.value.autoEq = normalizeAutoEq({ ...config.value.autoEq, ...patch })
+  if (!isTauriRuntime()) return
+  try {
+    await callCommand('player_set_auto_eq', config.value.autoEq)
+    error.value = null
+  } catch (cause) {
+    error.value = cause instanceof Error ? cause.message : String(cause)
+  }
+}
+
+/** 自动模式开关：开启时同时确保 EQ 主开关打开（否则自适应结果不会进入音频链）。 */
+export async function setAutoEqEnabled(enabled: boolean): Promise<void> {
+  if (enabled) config.value.enabled = true
+  await setAutoEq({ enabled })
+  if (enabled) await commit()
+}
+
 /** 设置总开关（立即下发——开关需要即时听感反馈） */
 export async function setEqEnabled(enabled: boolean): Promise<void> {
   config.value.enabled = enabled
@@ -327,6 +413,8 @@ export function getEqConfig(): EqConfig {
     outputGainDb: config.value.outputGainDb,
     bypass: false,
     bands: config.value.bands.map((b) => ({ ...b })),
+    crossfeed: config.value.crossfeed ? { ...config.value.crossfeed } : undefined,
+    autoEq: normalizeAutoEq(config.value.autoEq),
   }
 }
 
@@ -342,6 +430,8 @@ export async function applyEqConfig(target: EqConfig): Promise<void> {
     Math.min(OUTPUT_GAIN_MAX, target.outputGainDb ?? 0),
   )
   config.value.bypass = false
+  // DSP 预设是静态曲线，切换时关闭自动跟踪避免与用户选定曲线叠加。
+  config.value.autoEq = normalizeAutoEq(target.autoEq ?? { enabled: false })
   preset.value = matchPreset(end)
   await tweenGains(start, end, q, filters)
   await commit()
@@ -392,6 +482,7 @@ export async function resetEqualizer(): Promise<void> {
   preset.value = 'flat'
   config.value.enabled = false
   config.value.bypass = false
+  config.value.autoEq = defaultAutoEq()
   await commit()
 }
 

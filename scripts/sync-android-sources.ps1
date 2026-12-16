@@ -141,6 +141,41 @@ if ($text -notmatch 'SYSTEM_ALERT_WINDOW') {
     Write-Host 'SYSTEM_ALERT_WINDOW permission already present'
 }
 
+# 2a-2. WAKE_LOCK: 防止 Doze/Deep Sleep 冻结 native Rust CPU 线程（progress-clock tick
+# 在 Android 低功耗模式下仍需持续运行以检测曲末、驱动自动换曲；无 wake lock 时
+# 系统会拉长 native 线程的 sleep，导致曲末判定窗口被错过 → 曲目播完卡住不跳下一首）。
+if ($text -notmatch 'WAKE_LOCK') {
+    $anchor = '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />'
+    $extra = @(
+        $anchor,
+        '    <uses-permission android:name="android.permission.WAKE_LOCK" />'
+    ) -join "`r`n"
+    if (-not $text.Contains($anchor)) { throw "Manifest anchor not found: $anchor" }
+    $text = $text.Replace($anchor, $extra)
+    [System.IO.File]::WriteAllText($manifest, $text, [System.Text.UTF8Encoding]::new($false))
+    Write-Host 'added WAKE_LOCK permission (prevents Doze from freezing native audio thread)'
+} else {
+    Write-Host 'WAKE_LOCK permission already present'
+}
+
+# 2a-3. MODIFY_AUDIO_SETTINGS: 车机插拔音频线 / 切换蓝牙输出源时，AudioManager 的
+# setMode / setSpeakerphoneOn / setVolumeControlStream 等 API 需要此权限才能生效。
+# 没它时 MediaSessionController 的 AudioDeviceCallback 虽然能监听到路由变化，
+# 但 AAudio 路由不会自动跟随系统切换——拔耳机后车机扬声器不出声就是这个原因。
+if ($text -notmatch 'MODIFY_AUDIO_SETTINGS') {
+    $anchor = '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />'
+    $extra = @(
+        $anchor,
+        '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />'
+    ) -join "`r`n"
+    if (-not $text.Contains($anchor)) { throw "Manifest anchor not found: $anchor" }
+    $text = $text.Replace($anchor, $extra)
+    [System.IO.File]::WriteAllText($manifest, $text, [System.Text.UTF8Encoding]::new($false))
+    Write-Host 'added MODIFY_AUDIO_SETTINGS permission (car audio route switching)'
+} else {
+    Write-Host 'MODIFY_AUDIO_SETTINGS permission already present'
+}
+
 # 2b-2. MANAGE_EXTERNAL_STORAGE + tools 命名空间。
 #       车机/精简 ROM 没有 DocumentsUI 时，应用改用 MediaStore + 存储卷直读来建立曲库；
 #       声明该权限后，若用户在系统设置（或车机已预授权）授予「所有文件访问」，

@@ -170,7 +170,7 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = build([
   { key: 'Playback', name: 'playback', group: 'navigation', action: nav('/settings/playback') },
   { key: 'Library', name: 'library', group: 'navigation', keywords: ['媒体库', '扫描', 'scan'], action: nav('/settings/library') },
   { key: 'Lyrics', name: 'lyrics', group: 'navigation', action: nav('/settings/lyrics') },
-  { key: 'Lab', name: 'lab', group: 'navigation', action: nav('/settings/lab') },
+  { key: 'Lab', name: 'lab', group: 'navigation', keywords: ['高级功能', 'advanced', '实验室'], action: nav('/settings/lab') },
   { key: 'Update', name: 'update', group: 'navigation', keywords: ['升级', 'upgrade'], action: nav('/settings/update') },
   { key: 'About', name: 'about', group: 'navigation', action: nav('/settings/about') },
   // 格式转换 / 分轨导出的入口默认不注册（CONVERTER_UI_ENABLED=false），这样在

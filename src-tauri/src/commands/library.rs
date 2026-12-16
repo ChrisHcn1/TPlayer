@@ -54,50 +54,94 @@ fn scan_library_sync(app: &AppHandle, force: bool) -> AppResult<()> {
     }
 
     // 扫描前先校验每个根目录是否可达：网络盘未挂载 / 路径非法（如
-    // SMB 共享未使用 UNC 格式，或写成相对路径）都会被
-    // 静默吞掉导致「扫完 0 文件」。这里显式报错让用户看到真实原因。
+    // SMB 共享未使用 UNC 格式，或写成相对路径）。
     //
-    // Linux 补充：NTFS 分区（ntfs-3g / ntfs3）按挂载选项决定归属，目录可 stat
-    // 但当前用户无读权限时 read_dir 返回 EACCES——metadata 探测不到这一点，
-    // 会在扫描阶段被逐目录跳过。Linux 追加一次 read_dir 预检，把「挂载点存在
-    // 但不可读」与「挂载点不存在」区分开；错误文案按平台分支，Windows 保持
-    // 原有 SMB 提示逐字不变。
-    let mut inaccessible = Vec::new();
+    // ——— 静默策略（与播放阶段对齐）———
+    // 网络路径不可达 → 加入 net_guard 黑名单 + 跳过，扫描只处理可达的本地
+    // 根目录，**不整体报错**。用户拔掉 NAS 后，下次扫描自动跳过不可达
+    // 共享，恢复插入时由 net_guard 看门狗自动解除黑名单。
+    // 本地路径不可达（盘损坏/删除）仍报错，提示用户检查。
+    //
+    // 不可达网络根目录计数通过 progress.error 的 __TPLAYER_NETWORK_ROOTS_SKIPPED__
+    // 机器码上报，前端决定是否轻提示（目前前端 resolveScanError 会解析）。
+    let mut skipped_network_roots = 0usize;
+    let mut local_inaccessible = Vec::new();
+    let mut active_roots: Vec<PathBuf> = Vec::with_capacity(roots.len());
     for root in &roots {
-        if std::fs::metadata(root).is_err() {
-            inaccessible.push(root.to_string_lossy().to_string());
-            continue;
-        }
-        #[cfg(target_os = "linux")]
-        if let Err(e) = std::fs::read_dir(root) {
-            inaccessible.push(format!(
-                "{}：目录不可读（{}）。NTFS 分区请检查挂载选项：\
-                 以 root 挂载并指定 uid/gid（当前用户），或为 ntfs-3g 启用 permissions 选项",
-                root.display(),
-                e
+        let is_net = crate::player::net_guard::is_network_path(
+            root.to_string_lossy().as_ref(),
+        );
+        let stage = std::time::Instant::now();
+        let reachable = if is_net {
+            // 网络路径走 preflight（带超时 TCP 探测，最多 ~1.6s），
+            // 失败即拉黑，后续曲目零等待跳过。
+            match crate::player::net_guard::preflight(
+                root.to_string_lossy().as_ref(),
+            ) {
+                Ok(_) => true,
+                Err(_) => {
+                    crate::player::trace::log(format!(
+                        "[library] 网络根目录不可达，已拉黑并跳过: {}",
+                        root.display()
+                    ));
+                    false
+                }
+            }
+        } else {
+            std::fs::metadata(root).is_ok()
+        };
+        let reach_ms = stage.elapsed().as_millis();
+        if reach_ms >= 500 {
+            crate::player::trace::log(format!(
+                "[library] 根目录可达性检查耗时 {reach_ms}ms: {}",
+                root.display()
             ));
         }
+        if reachable {
+            active_roots.push(root.clone());
+        } else if is_net {
+            skipped_network_roots += 1;
+        } else {
+            local_inaccessible.push(root.to_string_lossy().to_string());
+        }
     }
-    if !inaccessible.is_empty() {
-        #[cfg(target_os = "linux")]
+    if !local_inaccessible.is_empty() {
+        // 本地盘不可达才是真问题（盘损坏/路径被删），提示用户
         let message = format!(
-            "以下曲库目录无法访问（未挂载 / 无读取权限 / 路径非法；\
-             请确认分区已挂载且当前用户有读取权限）：{}",
-            inaccessible.join("；")
-        );
-        #[cfg(not(target_os = "linux"))]
-        let message = format!(
-            "以下曲库目录无法访问（网络盘未挂载 / 凭据缺失 / 路径非法；Windows SMB 共享需以 \\\\host\\share 形式，如 \\\\172.18.0.21\\songs，或将共享映射为盘符如 Y:\\songs）：{}",
-            inaccessible.join("；")
+            "以下曲库目录无法访问（路径非法 / 已删除 / 无读取权限）：{}",
+            local_inaccessible.join("；")
         );
         return Err(AppError::Library(message));
+    }
+    if active_roots.is_empty() {
+        // 全部根目录都是不可达的网络盘 → 静默跳过的网络根可能被之前的扫描已入库，
+        // 不整体报错，让 DB 里已有曲目继续可用；但首次启动就无可扫目录时，
+        // 返回一个可解释的错误（不是"加载失败"，引导用户检查 NAS）
+        if skipped_network_roots > 0 {
+            crate::player::trace::log(format!(
+                "[library] 全部 {} 个根目录均为不可达的网络共享，跳过扫描，保留已入库曲目",
+                skipped_network_roots
+            ));
+            // 直接从 DB 装载已有曲目到播放器，用户看到的是「上次扫描的快照」
+            let tracks = {
+                let g = state.library.lock().unwrap_or_else(|e| e.into_inner());
+                g.tracks().unwrap_or_default()
+            };
+            state
+                .player
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_tracks(tracks);
+            return Ok(());
+        }
+        return Err(AppError::Library("未配置可达的曲库目录".into()));
     }
 
     // 计算各根目录的「目录树指纹」：递归收集每一层子目录的 mtime。
     // 只 stat 根目录自身是错的——目录 mtime 仅在**直接子项**增删 / 改名时变化，
     // `Root/Artist/Album/新歌.flac` 这类深层增删改完全不会体现，会让新歌永不入库、
     // 已删的歌一直显示。指纹只遍历目录项、不读取音频内容，仍远快于完整扫描。
-    let cur_roots: Vec<(String, i64)> = roots
+    let cur_roots: Vec<(String, i64)> = active_roots
         .iter()
         .map(|r| {
             let fingerprint = scan::tree_fingerprint(r).unwrap_or_else(|| {
@@ -136,7 +180,7 @@ fn scan_library_sync(app: &AppHandle, force: bool) -> AppResult<()> {
             // 前端因此不进入「扫描中」态——用户无感知地即时可用，免去等候。
             let tracks = {
                 let g = state.library.lock().unwrap_or_else(|e| e.into_inner());
-                g.tracks()
+                g.tracks()?
             };
             // 调试期曾在此按根目录统计曲目并打印完整路径；正式构建既不该外泄
             // 曲库结构，也不必为「未变更直接复用」这条快路径做 O(曲目×根目录) 遍历。
@@ -150,7 +194,7 @@ fn scan_library_sync(app: &AppHandle, force: bool) -> AppResult<()> {
             // 触发 SACD 解析线程 —— 这是「曲库没变就不浪费系统资源」的关键一环。
             let has_pending_sacd = {
                 let g = state.library.lock().unwrap_or_else(|e| e.into_inner());
-                g.pending_tracks().iter().any(|t| t.iso_placeholder)
+                g.pending_tracks()?.iter().any(|t| t.iso_placeholder)
             };
             if has_pending_sacd {
                 spawn_sacd_resolve(app);
@@ -166,8 +210,12 @@ fn scan_library_sync(app: &AppHandle, force: bool) -> AppResult<()> {
     // force = 真正的全量重解析（传标志，基线仍保留）：逐文件 mtime 跳过全部失效，
     // 否则 lab 开关切换后的强扫不会重新解析未变更文件，增强解析与入队都不生效。
     // 基线保留 → 删除检测照常；ISO 的 unchanged 仍按 mtime 判定 → 不触发重复拆轨。
-    let snapshot = state.library.lock().unwrap_or_else(|e| e.into_inner()).scan_snapshot();
-    let result = scan_directory(&roots, &snapshot, app, force, &state.scan_cancel);
+    let snapshot = state
+        .library
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .scan_snapshot()?;
+    let result = scan_directory(&active_roots, &snapshot, app, force, &state.scan_cancel);
     let changed = result.changed_count;
 
     let mut library = state.library.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,7 +223,7 @@ fn scan_library_sync(app: &AppHandle, force: bool) -> AppResult<()> {
 
     // 刷新播放器曲目缓存（占位轨道同样进入缓存，列表立即可渲染）。
     // 先取曲目并释放曲库锁，让 UI 尽快可用；磁盘密集的快照 / 指纹写入放到后面。
-    let tracks = library.tracks();
+    let tracks = library.tracks()?;
     drop(library);
     state
         .player
@@ -226,11 +274,13 @@ pub(crate) fn spawn_sacd_resolve(app: &AppHandle) {
         };
         let isos: Vec<Track> = {
             let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
-            library
-                .pending_tracks()
-                .into_iter()
-                .filter(|t| t.iso_placeholder)
-                .collect()
+            match library.pending_tracks() {
+                Ok(list) => list.into_iter().filter(|t| t.iso_placeholder).collect(),
+                Err(e) => {
+                    eprintln!("[sacd] 读取占位曲目失败: {e}");
+                    Vec::new()
+                }
+            }
         };
         let total = isos.len() as u32;
         let mut done = 0u32;
@@ -345,7 +395,13 @@ pub(crate) fn spawn_lazy_backfill(
 
         // 待解析条目：本地优先（让用户尽快看到 CUE / SACD 分轨），网络随后
         let pending = match app_state.library.lock() {
-            Ok(g) => g.pending_tracks(),
+            Ok(g) => match g.pending_tracks() {
+                Ok(list) => list,
+                Err(e) => {
+                    eprintln!("[library] 读取待解析曲目失败: {e}");
+                    return;
+                }
+            },
             Err(_) => return,
         };
         if pending.is_empty() {
@@ -360,7 +416,13 @@ pub(crate) fn spawn_lazy_backfill(
         // 库内已入库的 CUE 分轨（增量局部发现时用于清理失效分轨）
         let known_cue_tracks = {
             let library = app_state.library.lock().unwrap_or_else(|e| e.into_inner());
-            library.cue_tracks()
+            match library.cue_tracks() {
+                Ok(list) => list,
+                Err(e) => {
+                    eprintln!("[library] 读取 CUE 分轨失败: {e}");
+                    return;
+                }
+            }
         };
         let mut ctx = ResolveContext::new(known_cue_tracks, true);
 
@@ -943,7 +1005,14 @@ pub async fn library_resolve_tracks(app: AppHandle, ids: Vec<String>) -> AppResu
 fn resolve_one(app_state: &AppState, id: &str) -> Vec<Track> {
     let (placeholder, known_cue_tracks) = {
         let library = app_state.library.lock().unwrap_or_else(|e| e.into_inner());
-        (library.get_track(id), library.cue_tracks())
+        let cue = match library.cue_tracks() {
+            Ok(list) => list,
+            Err(e) => {
+                eprintln!("[library] 读取 CUE 分轨失败: {e}");
+                Vec::new()
+            }
+        };
+        (library.get_track(id), cue)
     };
     let Some(placeholder) = placeholder else {
         return Vec::new();
@@ -1006,16 +1075,25 @@ pub fn library_cancel_scan(state: State<'_, AppState>) -> AppResult<()> {
     Ok(())
 }
 
-/// 全文搜索（FTS5 trigram，支持中文子串与英文片段）；limit 默认 200，上限 500。
+/// 全文搜索；limit 默认 200，上限 500。
+///
+/// # match_mode
+/// - `"fuzzy"`（默认 / None）：FTS5 trigram，中文子串 + 英文片段都覆盖；短于 3 字符退 LIKE
+/// - `"exact"`：精确子串 LIKE COLLATE NOCASE，title 命中优先排序
 #[tauri::command]
-pub async fn library_search(app: AppHandle, query: String, limit: Option<usize>) -> AppResult<Vec<Track>> {
+pub async fn library_search(
+    app: AppHandle,
+    query: String,
+    limit: Option<usize>,
+    match_mode: Option<String>,
+) -> AppResult<Vec<Track>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
         Ok(state
             .library
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .search(&query, limit.unwrap_or(200)))
+            .search(&query, limit.unwrap_or(200), match_mode.as_deref().unwrap_or("fuzzy")))
     })
     .await
     .map_err(|e| AppError::Library(format!("全文搜索任务失败: {e}")))?
@@ -1026,7 +1104,7 @@ pub async fn library_tracks(app: AppHandle) -> AppResult<Vec<Track>> {
     // 重查询放到阻塞线程池，避免加载期间阻塞主线程 / 事件循环导致界面卡住
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        Ok(state.library.lock().unwrap_or_else(|e| e.into_inner()).tracks())
+        state.library.lock().unwrap_or_else(|e| e.into_inner()).tracks()
     })
     .await
     .map_err(|e| AppError::Library(format!("查询曲目失败: {e}")))?
@@ -1136,23 +1214,55 @@ impl Drop for CoverFlightGuard {
 /// 磁盘缓存可能出现的扩展名（与 cover::resolve_cover 嗅探结果对齐）
 const CACHE_EXTS: &[&str] = &["jpg", "png", "webp", "gif", "bmp"];
 
-/// track_id → 磁盘缓存文件名（sha256 十六进制，避免非法路径字符）
-fn cache_stem(track_id: &str) -> String {
+/// track_id / group key → 磁盘缓存文件名（sha256 十六进制，避免非法路径字符）。
+/// 尺寸后缀让不同 coverMaxSize 的缩略图互不覆盖：用户调小后不会继续命中旧的大图。
+fn cache_stem(cache_key: &str, thumb_max: u32) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(track_id.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hasher.update(cache_key.as_bytes());
+    format!("{:x}-t{}", hasher.finalize(), thumb_max)
+}
+
+/// 当前配置里的封面缩略图上限（已归一化，脏值不会进入解码/缓存路径）。
+fn cover_thumb_max(state: &State<'_, AppState>) -> u32 {
+    state
+        .config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cover_max_size
+}
+
+/// 配置变化时清空内存封面缓存；磁盘缓存按尺寸后缀天然隔离，无需删除。
+pub fn clear_cover_caches() {
+    cover_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    group_cover_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// 写磁盘缓存（内嵌/边车/在线任一来源成功后都落盘，下次启动免解析免联网）
 ///
 /// 缓存是纯优化：写失败（目录不可写 / 磁盘满）不影响本次取封面，但会打印一行诊断日志，
 /// 便于定位「封面文件缺失」类问题（历史上曾因缓存目录换名而 asset scope 未同步放行）。
-fn write_disk_cache(cache_dir: &std::path::Path, track_id: &str, mime: &str, data: &[u8]) {
+fn write_disk_cache(
+    cache_dir: &std::path::Path,
+    track_id: &str,
+    mime: &str,
+    data: &[u8],
+    thumb_max: u32,
+) {
     if let Err(e) = std::fs::create_dir_all(cache_dir) {
         eprintln!("[cover] 创建封面缓存目录失败 {}: {e}", cache_dir.display());
         return;
     }
-    let path = cache_dir.join(format!("{}.{}", cache_stem(track_id), cover::ext_for_mime(mime)));
+    let path = cache_dir.join(format!(
+        "{}.{}",
+        cache_stem(track_id, thumb_max),
+        cover::ext_for_mime(mime)
+    ));
     if let Err(e) = std::fs::write(&path, data) {
         eprintln!("[cover] 写入封面缓存失败 {}: {e}", path.display());
     } else {
@@ -1242,7 +1352,7 @@ fn prune_disk_cache(cache_dir: &std::path::Path) -> std::io::Result<()> {
          let track = library.get_track(&track_id);
          let (album_id, album_tracks) = if let Some(ref t) = track {
              if let Some(ref aid) = t.album_id {
-                 (Some(aid.clone()), library.cover_candidates_of_album(aid, 30))
+                 (Some(aid.clone()), library.cover_candidates_of_album(aid, 30)?)
              } else {
                  (None, Vec::new())
              }
@@ -1269,7 +1379,8 @@ fn prune_disk_cache(cache_dir: &std::path::Path) -> std::io::Result<()> {
      }
 
      // 4) 曲目级磁盘缓存（无专辑或专辑未命中时的回退，同样走 asset 协议）
-     if let Some(path) = find_disk_cache_path(&cache_dir, &track_id) {
+     let tm = cover_thumb_max(&state);
+     if let Some(path) = find_disk_cache_path(&cache_dir, &track_id, tm) {
          let p = path.to_string_lossy().to_string();
          cover_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(track_id, Some(p.clone()));
          return Ok(Some(p));
@@ -1280,9 +1391,9 @@ fn prune_disk_cache(cache_dir: &std::path::Path) -> std::io::Result<()> {
      let result = cover::resolve_cover(&track, online_enabled).await;
      let url = match result {
          Some((mime, data)) => {
-             let (mime, data) = cover::to_thumbnail(&data, mime, cover::COVER_THUMB_MAX);
-             write_disk_cache(&cache_dir, &track_id, &mime, &data);
-             find_disk_cache_path(&cache_dir, &track_id).map(|p| p.to_string_lossy().to_string())
+             let (mime, data) = cover::to_thumbnail(&data, mime, cover_thumb_max(&state));
+             write_disk_cache(&cache_dir, &track_id, &mime, &data, cover_thumb_max(&state));
+             find_disk_cache_path(&cache_dir, &track_id, cover_thumb_max(&state)).map(|p| p.to_string_lossy().to_string())
          }
          None => None,
      };
@@ -1324,6 +1435,24 @@ fn cover_cache_dir(state: &State<'_, AppState>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cover-cache-v3"))
 }
 
+/// R-08：删除历史版本遗留的旧封面缓存目录 `cover-cache`（v1）与 `cover-cache-v2`。
+///
+/// v3 重构后只有 `cover-cache-v3` 会被读写，旧目录（历史实测合计约 1 GB）既不再
+/// 被命中，也没有任何清理逻辑覆盖，只会一直占盘。启动时在后台线程调用一次：
+/// 目录名精确匹配才删（绝不递归到数据根之外），幂等，失败只记日志不阻断启动。
+pub(crate) fn cleanup_legacy_cover_caches(data_dir: &std::path::Path) {
+    for name in ["cover-cache", "cover-cache-v2"] {
+        let dir = data_dir.join(name);
+        if !dir.is_dir() {
+            continue;
+        }
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => eprintln!("[cover] 已清理旧封面缓存 {}", dir.display()),
+            Err(e) => eprintln!("[cover] 清理旧封面缓存 {} 失败: {e}", dir.display()),
+        }
+    }
+}
+
 /// 分组封面路径内存缓存（含负缓存）；分组封面走 asset 文件 URL，不占 base64 内存。
 /// 超 GROUP_COVER_CACHE_MAX_ENTRIES 条目时按先进先出淘汰。
 fn group_cover_cache() -> &'static Mutex<LruMap<String, Option<PathBuf>>> {
@@ -1332,8 +1461,12 @@ fn group_cover_cache() -> &'static Mutex<LruMap<String, Option<PathBuf>>> {
 }
 
 /// 找到分组/单曲键对应的磁盘缓存文件路径（按扩展名探测）
-fn find_disk_cache_path(cache_dir: &std::path::Path, cache_key: &str) -> Option<PathBuf> {
-    let stem = cache_stem(cache_key);
+fn find_disk_cache_path(
+    cache_dir: &std::path::Path,
+    cache_key: &str,
+    thumb_max: u32,
+) -> Option<PathBuf> {
+    let stem = cache_stem(cache_key, thumb_max);
     CACHE_EXTS
         .iter()
         .map(|ext| cache_dir.join(format!("{}.{}", stem, ext)))
@@ -1375,9 +1508,10 @@ async fn load_group_cover_path(
     }
 
     let cache_dir = cover_cache_dir(state);
+    let tm = cover_thumb_max(state);
 
     // 2. 分组磁盘缓存（上一次启动已落盘）
-    if let Some(path) = find_disk_cache_path(&cache_dir, group_key) {
+    if let Some(path) = find_disk_cache_path(&cache_dir, group_key, tm) {
         group_cover_cache()
             .lock()
             .unwrap()
@@ -1395,9 +1529,9 @@ async fn load_group_cover_path(
 
     // 3. 成员曲目磁盘缓存：单曲播放/查看时已解析过（可能来自在线），复制镜像到分组键
     for track in tracks.iter().take(30) {
-        if let Some(src) = find_disk_cache_path(&cache_dir, &track.id) {
+        if let Some(src) = find_disk_cache_path(&cache_dir, &track.id, tm) {
             if let Some(ext) = src.extension().and_then(|ext| ext.to_str()) {
-                let dest = cache_dir.join(format!("{}.{}", cache_stem(group_key), ext));
+                let dest = cache_dir.join(format!("{}.{}", cache_stem(group_key, tm), ext));
                 if std::fs::copy(&src, &dest).is_ok() {
                     group_cover_cache()
                         .lock()
@@ -1414,9 +1548,9 @@ async fn load_group_cover_path(
     let path = match resolved {
         Some((mime, data)) => {
             // 落盘前缩略化（与单曲封面一致），覆盖专辑/艺术家聚合封面
-            let (mime, data) = cover::to_thumbnail(&data, mime, cover::COVER_THUMB_MAX);
-            write_disk_cache(&cache_dir, group_key, &mime, &data);
-            let path = find_disk_cache_path(&cache_dir, group_key);
+            let (mime, data) = cover::to_thumbnail(&data, mime, cover_thumb_max(state));
+            write_disk_cache(&cache_dir, group_key, &mime, &data, cover_thumb_max(state));
+            let path = find_disk_cache_path(&cache_dir, group_key, cover_thumb_max(state));
             if path.is_none() {
                 // 落盘后仍找不到文件：多为目录不可写或扩展名映射不一致，打印以便定位
                 eprintln!(
@@ -1449,7 +1583,7 @@ pub async fn library_album_cover(
         let enabled = config.online.enabled
             && !config.online.provider.is_empty()
             && config.online.provider != "none";
-        (library.cover_candidates_of_album(&album_id, 30), enabled)
+        (library.cover_candidates_of_album(&album_id, 30)?, enabled)
     };
     load_group_cover_path(&state, &album_id, tracks, online_enabled).await
 }
@@ -1466,7 +1600,7 @@ pub async fn library_artist_cover(
         let enabled = config.online.enabled
             && !config.online.provider.is_empty()
             && config.online.provider != "none";
-        (library.cover_candidates_of_artist(&artist, 30), enabled)
+        (library.cover_candidates_of_artist(&artist, 30)?, enabled)
     };
     load_group_cover_path(&state, &format!("artist:{artist}"), tracks, online_enabled).await
 }
@@ -1478,7 +1612,7 @@ pub async fn library_artist_cover(
 pub async fn library_aggregates(app: AppHandle) -> AppResult<crate::library::store::LibraryAggregates> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>().inner();
-        Ok(state.library.lock().unwrap_or_else(|e| e.into_inner()).aggregates())
+        state.library.lock().unwrap_or_else(|e| e.into_inner()).aggregates()
     })
     .await
     .map_err(|e| AppError::Library(format!("查询聚合失败: {e}")))?
@@ -1489,7 +1623,7 @@ pub async fn library_aggregates(app: AppHandle) -> AppResult<crate::library::sto
 #[tauri::command]
 pub async fn library_favorite_ids(app: AppHandle) -> AppResult<Vec<String>> {
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(app.state::<AppState>().inner().library.lock().unwrap_or_else(|e| e.into_inner()).favorite_ids())
+        app.state::<AppState>().inner().library.lock().unwrap_or_else(|e| e.into_inner()).favorite_ids()
     })
     .await
     .map_err(|e| AppError::Library(format!("读取收藏任务执行失败: {e}")))?
@@ -1554,7 +1688,7 @@ pub async fn library_set_favorites(
 #[tauri::command]
 pub async fn library_recent(app: AppHandle) -> AppResult<Vec<RecentEntry>> {
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(app.state::<AppState>().inner().library.lock().unwrap_or_else(|e| e.into_inner()).recent())
+        app.state::<AppState>().inner().library.lock().unwrap_or_else(|e| e.into_inner()).recent()
     })
     .await
     .map_err(|e| AppError::Library(format!("读取最近播放任务执行失败: {e}")))?
@@ -1656,7 +1790,7 @@ pub async fn library_remove_dir(app: AppHandle, path: String) -> AppResult<()> {
 #[tauri::command]
 pub async fn library_list_playlists(app: AppHandle) -> AppResult<Vec<Playlist>> {
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(app.state::<AppState>().inner().library.lock().unwrap_or_else(|e| e.into_inner()).playlists())
+        app.state::<AppState>().inner().library.lock().unwrap_or_else(|e| e.into_inner()).playlists()
     })
     .await
     .map_err(|e| AppError::Library(format!("读取歌单任务执行失败: {e}")))?
@@ -1813,7 +1947,7 @@ pub async fn library_import_files(app: AppHandle, paths: Vec<String>) -> AppResu
         // 写入曲库并刷新播放器曲目缓存（与 library_scan 同构）
         let mut library = state.library.lock().unwrap_or_else(|e| e.into_inner());
         library.apply_scan(&upserts, &[])?;
-        let tracks = library.tracks();
+        let tracks = library.tracks()?;
         drop(library);
         state
             .player
@@ -2190,7 +2324,7 @@ pub async fn library_export_playlist(
         let playlist = {
             let lib = state.library.lock()
                 .map_err(|e| AppError::Library(format!("曲库锁不可用: {e}")))?;
-            lib.playlists().into_iter().find(|pl| pl.id == playlist_id)
+            lib.playlists()?.into_iter().find(|pl| pl.id == playlist_id)
                 .ok_or_else(|| AppError::Library("歌单不存在".into()))?
         };
         let paths = {
@@ -2280,10 +2414,24 @@ pub async fn library_analyze_loudness(
         return Ok(None);
     };
 
-    {
+    let replaygain_suggestion = {
         let state = app.state::<AppState>();
         let mut library = state.library.lock().unwrap_or_else(|e| e.into_inner());
         library.set_loudness(&track_id, detail.lufs, detail.lra, detail.peak_db)?;
+        // 同时写回播放增益：否则结果只落在响度表里，播放侧读不到仍按兜底值走
+        let suggestion = crate::replaygain::suggestion_from_detail(&detail);
+        if let Some((gain_db, peak)) = suggestion {
+            library.update_replaygain(&track_id, Some(gain_db), Some(peak))?;
+        }
+        crate::player::handle::refresh_loudness_fallback(&library);
+        suggestion
+    }; // library 锁在此释放，避免持 library 再拿 player 形成 AB-BA 死锁
+    // player 更新放到 library 锁释放之后；拿不到 player 时放弃本次内存同步（下次读取会从库里拿最新值）
+    if let Some((gain_db, peak)) = replaygain_suggestion {
+        let state = app.state::<AppState>().inner();
+        if let Ok(mut player) = state.player.lock() {
+            player.update_track_replaygain(&track_id, gain_db, peak);
+        }
     }
 
     Ok(Some(LoudnessDto {
@@ -2291,6 +2439,177 @@ pub async fn library_analyze_loudness(
         lra: detail.lra,
         peak_db: detail.peak_db,
     }))
+}
+
+/// 曲库响度分析覆盖率：`analyzed` 已分析曲目数 / `total` 可分析曲目总数。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoudnessCoverageDto {
+    /// 已具备响度数据（内嵌标签或后台分析写回）的曲目数
+    pub analyzed: i64,
+    /// 可分析曲目总数（不含 CUE / SACD 虚拟轨与 ISO 占位）
+    pub total: i64,
+}
+
+/// 读取曲库响度分析覆盖率（设置页「音量归一化」卡片展示）。
+#[tauri::command]
+pub fn library_loudness_coverage(app: AppHandle) -> LoudnessCoverageDto {
+    let state = app.state::<AppState>();
+    let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+    let (analyzed, total) = library.replaygain_coverage();
+    LoudnessCoverageDto { analyzed, total }
+}
+
+/// 批量响度分析的候选来源模式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoudnessBatchMode {
+    /// 只处理「缺失响度数据」的曲目（已有内嵌标签或分析结果即跳过）
+    Missing,
+    /// 强制重新分析全部普通轨：覆盖内嵌 ReplayGain 标签值，库内增益统一来自自算
+    Reanalyze,
+}
+
+impl LoudnessBatchMode {
+    /// 单批默认上限：重分析要逐首覆盖已有数据，批次更小以便更早让出 CPU
+    fn default_limit(self) -> usize {
+        match self {
+            Self::Missing => 500,
+            Self::Reanalyze => 300,
+        }
+    }
+
+    /// 进度事件里的模式标记，前端据此区分两种入口的进度文案
+    fn event_value(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Reanalyze => "reanalyze",
+        }
+    }
+}
+
+/// 批量响度分析的共用实现：`Missing` 与 `Reanalyze` 只在候选集合上不同。
+///
+/// 行为约定（两个入口一致）：
+/// - **后台串行**：逐首分析，不一次性 fan-out；每首都需要先拿到
+///   `player::handle::acquire_loudness_slot()`（与播放期后台分析共享同一
+///   `RG_SEM` 并发上限，合计不超过 4 个解码任务），不会把车机 CPU 打满。
+/// - 只处理**普通轨**（排除 CUE / SACD 虚拟轨与 ISO 占位），单批上限
+///   `limit`（`Missing` 默认 500 / `Reanalyze` 默认 300），返回本次**成功分析
+///   并写回**的数量；前端据返回值 + 覆盖率提示，用户可再次点击继续消化剩余曲目。
+/// - 每首分析完成后写回 `track_loudness` 与 `tracks.replaygain_db/peak`，
+///   并刷新兜底增益中位数——分析过的曲目**下次播放**即用真实增益。
+/// - 进度经 `library://loudness-analysis-progress` 上报（含 `mode`，前端显示 x/y）。
+/// - 扫描完成后**不**自动全量分析：避免扫描 + 全库解码叠加造成车机 CPU 峰值。
+async fn run_loudness_batch(
+    app: AppHandle,
+    mode: LoudnessBatchMode,
+    limit: Option<usize>,
+) -> AppResult<usize> {
+    let batch = limit.unwrap_or(mode.default_limit()).clamp(1, 5000);
+    let pending: Vec<(String, String)> = {
+        let state = app.state::<AppState>();
+        let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+        match mode {
+            LoudnessBatchMode::Missing => library.tracks_missing_replaygain(batch),
+            // 强制重分析：不看现有增益，覆盖内嵌标签值 → 库内增益统一来自自算
+            LoudnessBatchMode::Reanalyze => library.tracks_reanalyze_candidates(batch),
+        }
+    };
+    let total = pending.len();
+    if total == 0 {
+        return Ok(0);
+    }
+
+    let mut analyzed = 0usize;
+    for (index, (track_id, path)) in pending.into_iter().enumerate() {
+        // 扫描进行中时让出：全库解码与扫描同时跑会明显卡顿
+        let should_stop = {
+            let state = app.state::<AppState>();
+            state.scan_cancel.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        if should_stop {
+            break;
+        }
+
+        let task_path = path.clone();
+        let detail = tauri::async_runtime::spawn_blocking(move || {
+            // 槽位在阻塞线程内获取：占满并发时在这里排队，而不是卡住异步线程
+            let _slot = crate::player::handle::acquire_loudness_slot();
+            crate::replaygain::analyze_loudness_detail(&task_path)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(detail) = detail else {
+            // 单曲失败（坏文件 / 解码不支持）只跳过，不中断整批
+            continue;
+        };
+
+        {
+            let state = app.state::<AppState>();
+            let gain = crate::replaygain::suggestion_from_detail(&detail);
+            let mut library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+            library.set_loudness(&track_id, detail.lufs, detail.lra, detail.peak_db)?;
+            if let Some((gain_db, peak)) = gain {
+                library.update_replaygain(&track_id, Some(gain_db), Some(peak))?;
+            }
+            drop(library);
+            if let Some((gain_db, peak)) = gain {
+                if let Ok(mut player) = state.player.lock() {
+                    player.update_track_replaygain(&track_id, gain_db, peak);
+                }
+            }
+        }
+        analyzed += 1;
+
+        let _ = app.emit(
+            "library://loudness-analysis-progress",
+            serde_json::json!({
+                "done": index + 1,
+                "total": total,
+                "analyzed": analyzed,
+                "mode": mode.event_value(),
+            }),
+        );
+    }
+
+    {
+        let state = app.state::<AppState>();
+        let library = state.library.lock().unwrap_or_else(|e| e.into_inner());
+        crate::player::handle::refresh_loudness_fallback(&library);
+    }
+
+    Ok(analyzed)
+}
+
+/// 一键分析「曲库中缺失响度数据」的曲目（车机音量忽大忽小的根治入口）。
+///
+/// 只消化**还没有任何响度数据**的曲目；已有内嵌 ReplayGain 标签的曲目会被跳过，
+/// 需要覆盖标签值时用 [`library_analyze_loudness_reanalyze`]。
+#[tauri::command]
+pub async fn library_analyze_loudness_missing(
+    app: AppHandle,
+    limit: Option<usize>,
+) -> AppResult<usize> {
+    run_loudness_batch(app, LoudnessBatchMode::Missing, limit).await
+}
+
+/// 强制重新分析全部普通轨的响度（覆盖已有内嵌 ReplayGain 标签值）。
+///
+/// 背景：`tracks_missing_replaygain` 只挑「无数据」曲目，扫描时从文件标签写入的
+/// ReplayGain 值永远不会被自算 EBU R128 值覆盖；标签值来自第三方工具、参考响度
+/// 各异，与自算值混源会让车机音量忽大忽小。本命令按「未分析优先 + 分析时间由旧到新」
+/// 的顺序逐批覆盖，最终库内增益统一来自自算分析。
+///
+/// 与缺失分析的并发/节流约定完全一致（串行、共享 `RG_SEM`、扫描中让出、进度事件
+/// 带 `mode: "reanalyze"`），车机 CPU 不会被全库解码打满。
+#[tauri::command]
+pub async fn library_analyze_loudness_reanalyze(
+    app: AppHandle,
+    limit: Option<usize>,
+) -> AppResult<usize> {
+    run_loudness_batch(app, LoudnessBatchMode::Reanalyze, limit).await
 }
 
 // 解析 / 补解析的行为约束测试（拆到独立文件，避免主文件过长）

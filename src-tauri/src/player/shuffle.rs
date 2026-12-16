@@ -40,6 +40,46 @@ pub fn shuffle_indices(n: usize) -> Vec<usize> {
     order
 }
 
+/// 异常跳曲专用：从 `current` 在随机排列中的位置继续找下一首未尝试过的曲目。
+///
+/// 普通顺序模式按物理下标 `current+1, current+2, ...` 循环；
+/// 随机模式必须沿**当前 shuffle 排列**走，不能按物理队列顺序，否则加载失败后
+/// 会从物理相邻曲目（甚至回绕到队首）起播，破坏随机语义。
+///
+/// `tried(i)=true` 表示物理下标 i 已经尝试过（含当前失败曲目），会被跳过。
+/// 返回物理下标；队列为空 / 全部尝试过时返回 None。
+pub fn next_skippable_index<F>(
+    shuffle: bool,
+    current: usize,
+    n: usize,
+    order: &[usize],
+    tried: F,
+) -> Option<usize>
+where
+    F: Fn(usize) -> bool,
+{
+    if n == 0 {
+        return None;
+    }
+    if shuffle && order.len() == n {
+        let pos = order.iter().position(|&idx| idx == current).unwrap_or(0);
+        for step in 1..=n {
+            let idx = order[(pos + step) % n];
+            if idx != current && !tried(idx) {
+                return Some(idx);
+            }
+        }
+    } else {
+        for step in 1..=n {
+            let idx = (current + step) % n;
+            if idx != current && !tried(idx) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 /// 把 `start` 对应的元素旋到排列首位（其余相对顺序不变）。
 ///
 /// `start` 不在排列中时原样返回。
@@ -328,6 +368,41 @@ mod tests {
         for i in 0..n {
             assert!(set.contains(&i), "排列应包含下标 {}", i);
         }
+    }
+
+    // ——— 异常跳曲：随机模式必须沿 shuffle 排列，不再物理回绕 ———
+
+    #[test]
+    fn skippable_index_follows_shuffle_order_not_physical_index() {
+        let order = vec![2, 4, 1, 3, 0];
+        let tried: HashSet<usize> = [2].into_iter().collect();
+        // 随机：current=2 在排列首位，下一个应是 4（而非物理相邻 3）
+        assert_eq!(
+            next_skippable_index(true, 2, 5, &order, |i| tried.contains(&i)),
+            Some(4),
+        );
+        // 顺序：仍按物理下标向后取 3
+        assert_eq!(
+            next_skippable_index(false, 2, 5, &order, |i| tried.contains(&i)),
+            Some(3),
+        );
+    }
+
+    #[test]
+    fn skippable_index_wraps_and_skips_tried() {
+        // current=3 位于排列末尾：绕回开头，跳过已尝试的 0/1，落到 2
+        let order = vec![0, 1, 2, 4, 3];
+        let tried: HashSet<usize> = [3, 0, 1].into_iter().collect();
+        assert_eq!(
+            next_skippable_index(true, 3, 5, &order, |i| tried.contains(&i)),
+            Some(2),
+        );
+        // 全部尝试过必须返回 None，避免死循环
+        let all: HashSet<usize> = (0..5).collect();
+        assert_eq!(
+            next_skippable_index(true, 3, 5, &order, |i| all.contains(&i)),
+            None,
+        );
     }
 
     // ——— 默认随机：锁定历史行为 ———

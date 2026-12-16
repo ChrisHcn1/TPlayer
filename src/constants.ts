@@ -44,6 +44,8 @@ export const WEB_FAVORITES_STORAGE_KEY = 'tplayer-next.web.favorites'
 export const WEB_RECENT_STORAGE_KEY = 'tplayer-next.web.recent'
 export const WEB_PLAYLISTS_STORAGE_KEY = 'tplayer-next.web.playlists'
 export const WEB_REMOVED_STORAGE_KEY = 'tplayer-next.web.removed'
+/** Web 预览扫描进度事件名（与 Tauri `library://scan-progress` 同构） */
+export const WEB_LIBRARY_SCAN_PROGRESS_EVENT = 'tplayer-next.web.library-scan-progress'
 
 /** 默认主题 */
 export const DEFAULT_THEME = 'dark' as const

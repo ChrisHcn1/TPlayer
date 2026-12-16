@@ -14,6 +14,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -76,17 +77,45 @@ fn console_sink() -> Option<&'static Mutex<File>> {
     .as_ref()
 }
 
-/// 写一行播放诊断日志（终端 + playback.log）。
-pub fn log(msg: impl AsRef<str>) {
-    let now = chrono::Local::now();
-    let thread = std::thread::current();
-    let thread_name = thread.name().unwrap_or("-");
-    let line = format!(
-        "[{}][TPlayer][{}] {}",
-        now.format("%H:%M:%S%.3f"),
-        thread_name,
-        msg.as_ref()
-    );
+/// 后台日志队列容量：满时直接丢弃新日志，绝不阻塞调用方。
+/// 诊断日志只求"尽力留下线索"，丢失个别行好过让播放链路卡死。
+const LOG_QUEUE_CAP: usize = 2048;
+
+/// 日志发送端：首次 log() 时惰性启动一条专用后台线程，所有实际 IO（文件 +
+/// CONOUT$）都在该线程串行完成。
+///
+/// 关键：调用 log() 的线程（持 player 锁的进度时钟、看门狗等）只做一次
+/// `try_send`，不会走到 `console_sink()` / `log_file()` 的同步写与 flush。
+/// Windows 从终端启动时若控制台管道无人读取，`writeln!(CONOUT$)` 可能阻塞
+/// 数秒；旧实现里看门狗持 SINK 锁阻塞、持 player 锁的 tick 又等同一把锁，
+/// 直接放大成界面永久"未响应"。异步化后 IO 阻塞只影响日志线程本身。
+static LOG_TX: OnceLock<SyncSender<String>> = OnceLock::new();
+
+fn log_sender() -> &'static SyncSender<String> {
+    LOG_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(LOG_QUEUE_CAP);
+        let _ = std::thread::Builder::new()
+            .name("play-log".into())
+            .spawn(move || {
+                // log_dir()/log_file()/console_sink() 的首次惰性初始化也在这里完成；
+                // 之后每行只做内存排队 + 本线程的普通写，调用方零阻塞。
+                for line in rx {
+                    write_line(&line);
+                }
+            });
+        tx
+    })
+}
+
+/// 真正落盘 + 写终端，仅由 `play-log` 后台线程调用。
+fn write_line(line: &str) {
+    // 文件优先：先落 playback.log，再尽力写终端。
+    if let Ok(mut guard) = log_file().lock() {
+        if let Some(file) = guard.as_mut() {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
+        }
+    }
     // 终端：Windows 发布版写父控制台；无控制台（资源管理器启动）时退回 stderr。
     // 二者只取其一，否则同一行会在终端出现两遍（一遍乱码、一遍正常）。
     #[cfg(windows)]
@@ -101,14 +130,28 @@ pub fn log(msg: impl AsRef<str>) {
         }
     }
     #[cfg(not(windows))]
-    eprintln!("{line}");
-    // 文件兜底
-    if let Ok(mut guard) = log_file().lock() {
-        if let Some(file) = guard.as_mut() {
-            let _ = writeln!(file, "{line}");
-            let _ = file.flush();
-        }
+    {
+        eprintln!("{line}");
+        crate::paths::android_log(line);
     }
+}
+
+/// 写一行播放诊断日志（终端 + playback.log）。
+///
+/// 非阻塞：仅格式化后投递到后台日志线程；队列满时丢弃本行。任何持锁调用方
+/// 都不会因终端/文件 IO 卡住。
+pub fn log(msg: impl AsRef<str>) {
+    let now = chrono::Local::now();
+    let thread = std::thread::current();
+    let thread_name = thread.name().unwrap_or("-");
+    let line = format!(
+        "[{}][TPlayer][{}] {}",
+        now.format("%H:%M:%S%.3f"),
+        thread_name,
+        msg.as_ref()
+    );
+    // try_send：队列满立即返回 Err，不等待；日志可丢，播放不能卡。
+    let _ = log_sender().try_send(line);
 }
 
 /// 持锁操作守卫：进入时登记，离开（含 panic 展开）时注销。
@@ -168,4 +211,26 @@ pub fn spawn_watchdog() {
                 ));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_guard_is_detected_then_cleared() {
+        // CURRENT_OP 是全局单例，多个用例并行会互相干扰，故合并为一个用例。
+        assert!(current_op_held(Duration::from_millis(0)).is_none());
+        {
+            let guard = OpGuard::begin("test-lock-holder");
+            let detected = current_op_held(Duration::from_millis(0));
+            assert!(detected.is_some(), "持锁守卫存在时必须可被看门狗检测");
+            assert_eq!(detected.unwrap().0, "test-lock-holder");
+
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(guard.elapsed_ms() >= 20, "elapsed_ms 反映真实持锁时长");
+        }
+        // 守卫释放后（Drop 注销）不再报告。
+        assert!(current_op_held(Duration::from_millis(0)).is_none());
+    }
 }

@@ -23,6 +23,8 @@ import { useSettingsStore } from '../../stores/settings'
 import { useAmberUi } from '../../composables/useAmberUi'
 import { formatLabel, isDsdTrack } from '../../composables/useFormatChip'
 import { useTrackColumns } from '../../composables/useTrackColumns'
+import { useTrackCover } from '../../composables/useTrackCover'
+import defaultCover from '../../assets/default-cover.svg'
 
 interface Props {
   track: Track
@@ -131,6 +133,10 @@ const durationText = computed(() => {
 function onCheckboxClick(event: MouseEvent): void {
   emit('toggle-select', props.track, event)
 }
+
+/** 每行用 track id 加载小封面（与播放条 / 放大层共享同一张缓存）；封面开关关闭时不发起加载 */
+const showCover = computed(() => settingsStore.showTrackCover !== false)
+const { coverUrl: rowCover } = useTrackCover(() => (showCover.value ? props.track.id : undefined))
 </script>
 
 <template>
@@ -174,6 +180,14 @@ function onCheckboxClick(event: MouseEvent): void {
     </div>
 
     <div class="track-row__title">
+      <div v-if="showCover" class="track-row__cover" aria-hidden="true">
+        <img
+          :src="rowCover ?? defaultCover"
+          alt=""
+          loading="lazy"
+          draggable="false"
+        />
+      </div>
       <span class="track-row__title-text" :class="{ 'track-row__title-text--current': isCurrent }">
         {{ track.title }}
       </span>
@@ -481,6 +495,31 @@ function onCheckboxClick(event: MouseEvent): void {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 每行封面缩略图（100% 同专辑共享解码、lazy load 避免长列表抖动） */
+.track-row__cover {
+  flex: none;
+  width: var(--row-cover-size, 36px);
+  height: var(--row-cover-size, 36px);
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-secondary);
+}
+.track-row__cover img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* 小尺寸缩略图抗锯齿；默认值在高 DPI 屏幕上边缘易糊 */
+  image-rendering: -webkit-optimize-contrast;
+}
+/* 车机 / 平板（hover:none 且 min-width ≥ 720px）加大封面热区 */
+@media (hover: none) and (min-width: 720px) {
+  .track-row__cover { --row-cover-size: 52px; }
+}
+@media (hover: none) and (min-width: 1080px) {
+  .track-row__cover { --row-cover-size: 64px; }
 }
 
 .track-row__title-text {
